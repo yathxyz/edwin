@@ -340,7 +340,7 @@ class AsOmp implements Teller {
   get files() { return new Map([['/proc/10/stat', stat(10, 'omp', 1)], [`${HOME}/.omp/agent/sessions/-garden-/2026-01-05_0a1b.jsonl`, this.lines.map(l => l + '\n').join('')]]); }
   links = new Map([['/proc/10/fd/4', `${HOME}/.omp/agent/sessions/-garden-/2026-01-05_0a1b.jsonl`]]);
 }
-const ROOT = '01a2b3c4-0000-7000-8000-000000000001', HELPER = '01a2b3c4-0000-7000-8000-000000000002', OLDER = '01a2b3c4-0000-7000-8000-000000000003';
+const ROOT = '01a2b3c4-0000-7000-8000-000000000001', HELPER = '01a2b3c4-0000-7000-8000-000000000002', OLDER = '01a2b3c4-0000-7000-8000-000000000003', OTHER = '01a2b3c4-0000-7000-8000-000000000004';
 const rollout = (id: string, home = `${HOME}/.codex`) => `${home}/sessions/2026/01/05/rollout-2026-01-05T09-00-00-${id}.jsonl`, lock = (id: string) => `${HOME}/.codex/thread-writer-locks/${id}.lock`;
 const jsonl = (rows: Json[]) => rows.map(r => JSON.stringify(r) + '\n').join('');
 /** Codex as it is now: its model writes scripts that call the tools, and what those did is saved as items. */
@@ -513,6 +513,68 @@ test('Codex: its own session, not a helper’s, and none where more than one cou
   const apart = claude(new Claude()); apart.delete(`${HOME}/.claude/sessions/10.json`); apart.set('/proc/10/stat', stat(10, 'codex', 9)); apart.set('/proc/9/stat', stat(9, 'claude', 1)); apart.set(`${HOME}/.claude/sessions/9.json`, JSON.stringify({ sessionId: 's-1', cwd: CWD, procStart: '900' }));
   assert.equal((await prompt('direct', apart)).ev('prompt-window--session'), false);
 });
+
+/** Codex with its sessions in the server 50, made up, asked from its window 10. SESSIONS are what the server holds: an id with the
+ * first words of a session that has a file, or only the id. */
+const served = (sessions: { id: string; at?: string; cwd?: string; source?: unknown; asks?: string }[], args = ['codex'], ticks = 5000) => {
+  const files = new Map([['/proc/10/stat', stat(10, 'codex', 1)], ['/proc/10/cmdline', args.map(a => a + '\0').join('')], ['/proc/50/stat', stat(50, 'codex', 1)],
+    [`${HOME}/.codex/app-server-daemon/daemon.pid`, JSON.stringify({ pid: 50, processStartTime: 'Mon', processIdentity: { bootId: 'b', startTicks: ticks } })]]);
+  const links = new Map([['/proc/10/cwd', CWD]]);
+  for (const [i, { id, at = '2026-01-05T09:00:00Z', cwd = CWD, source = 'cli', asks }] of sessions.entries()) {
+    links.set(`/proc/50/fd/${2 * i}`, lock(id));
+    if (asks === undefined) continue;
+    const c = new AsCodex({ id, cwd, source, timestamp: at }); c.you(asks); c.says(`Done: ${asks}`);
+    files.set(rollout(id), jsonl(c.rows)); links.set(`/proc/50/fd/${2 * i + 1}`, rollout(id));
+  }
+  return { files, links };
+};
+const line = (s: { ev(code: string): unknown }) => String(s.ev('(prompt-window--named "")'));
+for (const mode of ['direct', 'gen'] as const) {
+  test(`${mode}: Codex in its server: the one session of this folder is taken, and its title seen`, async () => {
+    const helper = { subagent: { thread_spawn: { parent_thread_id: ROOT, depth: 1 } } };
+    const { files, links } = served([{ id: ROOT, asks: 'Water\nthe beds' }, { id: HELPER, source: helper, asks: 'Help' }, { id: OLDER, cwd: '/home/me/shed', asks: 'Sweep' }]);
+    // A session that is not open, however recent, is none to take.
+    files.set(rollout(OTHER), jsonl(new AsCodex({ id: OTHER }).rows));
+    const s = await prompt(mode, files, { links });
+    assert.deepEqual(s.bar(), ['Done: Water', 'the beds']); assert.match(line(s), /Water the beds/);
+    assert.equal(s.E.current.name, 'Prompt'); await s.press('i H i M-q'); assert.match(s.E.current.text, /^Hi\n\n> Done: Water/);
+  });
+
+  test(`${mode}: Codex in its server: of several sessions the person takes one, or none, and goes on typing`, async () => {
+    const several = () => served([{ id: ROOT, asks: 'Water the beds' }, { id: HELPER, at: '2026-01-06T09:00:00Z', asks: 'Plant beans' }, { id: OLDER, at: '2026-01-04T09:00:00Z', asks: 'Rest' }]);
+    const { files, links } = several(), s = await prompt(mode, files, { links });
+    const titles = () => s.pane().filter(l => /beds|beans|Rest|None/.test(l)).map(l => l.slice(2));
+    assert.deepEqual(titles(), ['Plant beans', 'Water the beds', 'Rest', 'None of these']); assert.equal(s.bar()[0], 'Plant beans');
+    assert.equal(s.ev('prompt-window--session'), false);
+    await s.press('i H i M-q'); assert.equal(s.E.current.text, 'Hi'); assert.match(s.E.echo, /M-i/);
+    await s.press('M-p M-? M-r M-i'); assert.equal(s.ev('prompt-window--session'), false, 'a pane that is not seen is shown first');
+    await s.press('C-<down> M-i'); assert.deepEqual(s.bar(), ['Done: Water the beds']); assert.match(line(s), /Water the beds/);
+    await s.press('!'); assert.equal(s.E.current.text, 'Hi!'); await s.press('M-i'); assert.deepEqual(s.prompts(), ['Water the beds']);
+    // In the pane, with RET.
+    const p = await prompt(mode, files, { links }); p.ev('(select-window prompt-window--pane)'); await p.press('RET'); assert.deepEqual(p.bar(), ['Done: Plant beans']);
+    const none = await prompt(mode, files, { links }); await none.press('i C-<down> C-<down> C-<down> M-i a');
+    assert.equal(none.ev('(length (window-list))'), 1); assert.equal(none.ev('prompt-window--session'), false); assert.equal(none.E.current.text, 'a');
+    // Asked again, it lets the person choose again.
+    none.ev("(call-interactively 'prompt-window)"); await none.settle(); assert.equal(none.bar()[0], 'Plant beans'); assert.equal(none.E.current.name, 'Prompt');
+  });
+
+  test(`${mode}: Codex in its server: what is not certain is asked, and with no session here the prompt stands alone`, async () => {
+    const one = { id: ROOT, asks: 'Water the beds' }, asked = async (given: ReturnType<typeof served>) => {
+      const s = await prompt(mode, given.files, { links: given.links });
+      assert.equal(s.ev('prompt-window--session'), false); assert.deepEqual(s.bar()[0], 'Water the beds');
+    };
+    await asked(served([one, { id: OLDER }]));   // one just begun could be the one, its folder is not known
+    for (const args of [['codex', '-C', '../shed'], ['codex', '-C../shed'], ['codex', '--cd=../shed'], ['codex', '--worktree'], ['codex', '--remote', 'unix:///x']]) await asked(served([one], args));
+    const alone = async ({ files, links }: ReturnType<typeof served>) => {
+      const s = await prompt(mode, files, { links });
+      assert.equal(s.ev('prompt-window--session'), false); assert.equal(s.ev('(length (window-list))'), 1); assert.match(s.E.echo, /--no-daemon/);
+      await s.press('i a M-i'); assert.equal(s.E.current.text, 'a');
+    };
+    await alone(served([])); await alone(served([{ id: OLDER }])); await alone(served([{ ...one, cwd: '/home/me/shed' }]));
+    await alone(served([one], ['codex'], 7));    // another process has the number of the server now
+    const other = served([one]); other.files.set('/proc/50/stat', stat(50, 'bash', 1)); await alone(other);
+  });
+}
 
 test('a pane that another text was put in is a window to go on in', async () => {
   const c = new Claude(); c.you('One'); c.says('First.');

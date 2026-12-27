@@ -30,7 +30,7 @@
 
 (define-record-type <agent-tree>
   (agent-tree--make agent buffer from rows under folds texts drawn tops ranges head revision total notice items new
-                    mail sent search fault busy? columns era seen replaced? day)
+                    mail sent search fault busy? columns era seen replaced? day level forks)
   agent-tree--tree?
   (agent agent-tree--agent)
   (buffer agent-tree--buffer)
@@ -57,7 +57,9 @@
   (era agent-tree--era agent-tree--era!)                ; counts the times that what was asked for was dropped
   (seen agent-tree--seen agent-tree--seen!)             ; the revision up to which every new row was taken in: polls go on from it
   (replaced? agent-tree--replaced? agent-tree--replaced!) ; the lines are of a history that was replaced since
-  (day agent-tree--day agent-tree--day!))               ; the day it was drawn on: a time of today is shown without its date
+  (day agent-tree--day agent-tree--day!)                ; the day it was drawn on: a time of today is shown without its date
+  (level agent-tree--level agent-tree--level!)          ; how far S-TAB opened everything, 1 to 3, or #f: as at first
+  (forks agent-tree--forks agent-tree--forks!))         ; the entries drawn as places where a new session would start
 
 (defvar-local agent-tree--state #f "The agent whose history this buffer shows.")
 (define agent-tree--page 256)
@@ -295,9 +297,14 @@
                      (append (map (lambda (a b) (list 'branch a (- b 1))) starts (append (cdr starts) (list at)))
                              (cons (list 'path at hi) out)))))))))
 
-;; The nodes to show, in order, each (ITEM SOURCE DRAW): DRAW gives its lines, and only SOURCE decides them.
+;; The level of S-TAB from which on every node of KIND is open.
+(define (agent-tree--opens kind) (case kind ((turn run) 2) ((step row crew branch) 3) (else 0)))
+;; Lines that say what went wrong.
+(define agent-tree--trouble (regexp "error|fail|fatal|panic|exception|cannot|can't|could not|unable to|no such|not found|denied|refused|exit code|×|✗"))
+;; The nodes to show, in order, each (ITEM SOURCE DRAW): DRAW gives its lines, and only SOURCE decides them. What was said
+;; is broken at 100 columns, since long lines are hard to read; titles, calls and output take all of WIDTH.
 (define (agent-tree--layout t width keep)
-  (let ((out '()) (now (* 1000 (current-time))) (newest (agent-tree--newest t)) (running? (agent-tree--running? t)) (told (agent-tree--told t)))
+  (let ((out '()) (prose (min 100 width)) (level (agent-tree--level t)) (now (* 1000 (current-time))) (newest (agent-tree--newest t)) (running? (agent-tree--running? t)) (told (agent-tree--told t)))
     (define (emit! key depth kind fold rows source draw)
       (set! out (cons (list (vector key depth kind fold rows) (cons* width depth fold source) draw) out)))
     (define (pad depth) (make-string (* 2 depth) #\space))
@@ -309,7 +316,7 @@
       (let ((said (agent-clip (agent-tree--one-line text) (max 12 (- width (size lead) (size tail))))))
         (append lead (list (if face (cons said face) said)) tail)))
     ;; Every line of TEXT, the first after LEAD, words without a face of their own in FACE.
-    (define (flow lead text face plain? tail) (flow-in width lead text face plain? tail))
+    (define (flow lead text face plain? tail) (flow-in prose lead text face plain? tail))
     (define (flow-in width lead text face plain? tail)
       (let* ((indent (size lead))
              (lines (map (lambda (l) (map (lambda (p) (if (and face (string? p)) (cons p face) p)) l)) (agent-prose text (- width indent) plain?))))
@@ -326,6 +333,13 @@
                       ((fits? (append end tail)) (list (append end tail)))
                       (else (list end (cons (make-string (size lead) #\space) tail)))))))
     (define (fits? line) (null? (cdr (agent-prose (apply string-append (map (lambda (p) (if (pair? p) (car p) p)) line)) width #t))))
+    ;; What went wrong in the row N, wrapped; HOW shows the rest of it.
+    (define (fault lead n how)
+      (title lead (agent-entry-text n) 'ba-over 6
+             (if (and (agent-entry-more? n) (string-suffix? "…" (agent-entry-text n))) (list (dim (string-append "  (" how ")"))) '())))
+    (define (opened? key kind rows default)
+      (agent-tree--open? t key rows keep
+                         (case level ((#f) default) ((1) (and default (not (eq? kind 'turn)))) (else (>= level (agent-tree--opens kind))))))
     (define (words n)
       (or (hash-table-ref/default (agent-tree--texts t) (agent-entry-key n) #f)
           ;; A note comes on one line; the receipt has the message as it was written.
@@ -351,13 +365,13 @@
             (loop (cdr ids))))))
     (define (branch lo hi depth)
       (let* ((key (format #f "branch:~a" lo)) (ids (agent-tree--headings t lo hi)) (n (and (pair? ids) (agent-tree--row t (car ids)))) (count (+ 1 (- hi lo)))
-             (fold (if (agent-tree--open? t key (filter-map (lambda (id) (agent-tree--row t id)) (iota count lo)) keep #f) 'open 'closed)))
+             (fold (if (opened? key 'branch (filter-map (lambda (id) (agent-tree--row t id)) (iota count lo)) #f) 'open 'closed)))
         (emit! key depth 'branch fold (list lo hi) (list count n)
                (lambda () (title (list (pad depth) (sign fold) (dim "└─ left at a fork: ")) (if n (plain (agent-entry-text n)) "the rest of the turn") 'dired-dim 4
                                  (list (dim (string-append "  " (agent-tree--count count "entry" "entries")))))))
         (when (eq? fold 'open) (span lo hi (+ depth 1)))))
     (define (turn n end depth)
-      (let* ((key (agent-entry-key n)) (fold (if (agent-tree--open? t key '() keep (eqv? (agent-entry-id n) newest)) 'open 'closed))
+      (let* ((key (agent-entry-key n)) (fold (if (opened? key 'turn '() (eqv? (agent-entry-id n) newest)) 'open 'closed))
              (time (agent-tree--clock (agent-entry-at n))) (lead (cons* (pad depth) (sign fold) (if (string=? time "") '() (list (dim time) "  "))))
              (count (- end (agent-entry-id n))))
         (emit! key depth 'turn fold (list n) (if (eq? fold 'open) (list time (words n)) (list time n count))
@@ -379,7 +393,7 @@
     (define (run! ps depth)
       (let* ((rows (append-map cdr ps)) (calls (filter (lambda (n) (agent-entry-is? n 'tool)) rows))
              (steps (length (filter (lambda (p) (eq? (car p) 'step)) ps)))
-             (key (string-append "run:" (agent-entry-key (car rows)))) (fold (if (agent-tree--open? t key rows keep #f) 'open 'closed))
+             (key (string-append "run:" (agent-entry-key (car rows)))) (fold (if (opened? key 'run rows #f) 'open 'closed))
              (says (if (null? calls) (agent-tree--count (length rows) "notice" "notices")
                        (string-append (agent-tree--sum calls) "  in " (agent-tree--count steps "step" "steps")))))
         (emit! key depth 'run fold rows (list says) (lambda () (list (list (pad depth) (sign fold) (dim says)))))
@@ -395,8 +409,8 @@
       (let* ((said (and (agent-entry-is? (car rows) 'message) (car rows))) (made (if said (cdr rows) rows))
              (calls (filter (lambda (n) (agent-entry-is? n 'tool)) made))
              (key (if said (agent-entry-key said) (string-append "step:" (agent-entry-key (car rows)))))
-             (fold (if (agent-tree--open? t key (append (agent-tree--kept t key rows) (append-map (lambda (n) (agent-tree--crew t n)) calls)) keep
-                                          (or last? (any (lambda (n) (and (agent-entry-is? n 'tool) (or (not (agent-entry-state n)) (> (agent-entry-open n) 0) (pair? (agent-tree--crew t n))))) made)))
+             (fold (if (opened? key 'step (append (agent-tree--kept t key rows) (append-map (lambda (n) (agent-tree--crew t n)) calls))
+                              (or last? (any (lambda (n) (and (agent-entry-is? n 'tool) (or (not (agent-entry-state n)) (> (agent-entry-open n) 0) (pair? (agent-tree--crew t n))))) made)))
                        'open 'closed))
              (sum (agent-tree--sum calls)) (failed (length (filter (lambda (n) (> (agent-entry-errors n) 0)) calls)))
              (tail (append (list (dim (string-append "  " sum))) (if (> failed 0) (list (cons (string-append "  " (number->string failed) " failed") 'ba-over)) '()))))
@@ -418,7 +432,7 @@
                ((string=? (agent-entry-label n) "Agent message") (saying n depth #f "From an agent: " #f))
                (else (quiet-line n depth))))
         ((error) (emit! (agent-entry-key n) depth 'row #f (list n) (list n)
-                        (lambda () (flow (list (pad depth) '("✗ " . ba-over)) (agent-entry-text n) 'ba-over #t '()))))
+                        (lambda () (fault (list (pad depth) '("✗ " . ba-over)) n "RET: all"))))
         (else (quiet-line n depth))))
     (define (quiet-line n depth)
       (emit! (agent-entry-key n) depth 'row #f (list n) (list n)
@@ -430,7 +444,7 @@
     (define (saying n depth open? from face)
       (let* ((key (agent-entry-key n))
              (long? (or (agent-entry-more? n) (string-index (words n) #\newline) (> (display-string-column (words n)) (- width (* 2 depth) 2 (string-length from)))))
-             (fold (and long? (if (agent-tree--open? t key (agent-tree--kept t key (list n)) keep open?) 'open 'closed))))
+             (fold (and long? (if (opened? key 'row (agent-tree--kept t key (list n)) open?) 'open 'closed))))
         (emit! key depth 'row fold (list n) (list (words n) from)
                (lambda ()
                  (let ((lead (append (list (pad depth) (sign fold)) (if (string=? from "") '() (list (dim from))))))
@@ -453,19 +467,23 @@
                                 (busy? (list (one (list (pad depth) '("● " . git-added)) name 'git-added tail)))
                                 ((agent-entry-state n) (list (one (list (pad depth) (sign fold)) name 'dired-dim tail)))
                                 (else (list (one (list (pad depth) (sign fold)) name 'dired-dim (list (dim "  no result"))))))
-                          (cond (details (append (excerpt (car details) (+ depth 1) #f 12) (excerpt (cadr details) (+ depth 1) (if failure 'ba-over 'dired-dim) 24)))
-                                (failure (list (one (list (pad (+ depth 1))) (agent-entry-text failure) 'ba-over '())))
+                          (cond (details (append (excerpt (car details) (+ depth 1) #f #f 12) (excerpt (cadr details) (+ depth 1) 'dired-dim failure 24)))
+                                (failure (fault (list (pad (+ depth 1))) failure (if fold "TAB: the rest" "RET: all")))
                                 (else '()))))))
               (when (pair? crew) (helpers! n crew (+ depth 1)))))))
-    ;; The first MOST lines of TEXT, taken as it is.
-    (define (excerpt text depth face most)
-      (let* ((lines (if (string=? (string-trim text) "") '() (flow (list (pad depth)) (string-trim-right text) face #t '()))) (n (length lines)))
+    ;; The first MOST lines of TEXT, taken as it is, those that say what went wrong marked when it FAILED?.
+    (define (excerpt text depth face failed? most)
+      (let* ((said (string-split (string-trim-right text) #\newline))
+             (lines (cond ((equal? said '("")) '())
+                          ((not failed?) (flow-in width (list (pad depth)) (string-trim-right text) face #t '()))
+                          (else (append-map (lambda (l) (flow-in width (list (pad depth)) l (if (or (null? (cdr said)) (regexp-match agent-tree--trouble (string-downcase l))) 'ba-over face) #t '())) said))))
+             (n (length lines)))
         (if (<= n most) lines
             (append (take lines most) (list (list (pad depth) (dim (string-append (agent-tree--count (- n most) "more line" "more lines") " (RET: all)"))))))))
     (define (helpers! n crew depth)
       (let ((over (filter (lambda (h) (equal? (agent-entry-state h) "done")) crew)))
         (if (<= (length over) 3) (for-each (lambda (h) (helper h depth)) crew)
-            (let* ((key (string-append "crew:" (agent-entry-key n))) (fold (if (agent-tree--open? t key over keep #f) 'open 'closed)))
+            (let* ((key (string-append "crew:" (agent-entry-key n))) (fold (if (opened? key 'crew over #f) 'open 'closed)))
               (for-each (lambda (h) (unless (memq h over) (helper h depth))) crew)
               (emit! key depth 'crew fold over (list (length over))
                      (lambda () (list (list (pad depth) (sign fold) (dim (agent-tree--count (length over) "finished helper" "finished helpers"))))))
@@ -505,7 +523,24 @@
     (when (pair? (agent-tree--tops t)) (span 1 (agent-tree--total t) 0))
     (for-each (lambda (c) (when (agent-tree--unseen? c) (mail #f (car c)))) told)
     (for-each (lambda (s) (mail (car s) (cdr s))) (agent-tree--sent t))
-    (reverse out)))
+    ;; Under the node each new session would start after, a line, while its first prompt is being written.
+    (let ((marked (filter-map (lambda (key) (agent-tree--fork-place t key (reverse (map car out)))) (agent-tree--forks t))) (says "╰──▸ a new session starts here "))
+      (reverse (map (lambda (x)
+                      (if (not (memq (car x) marked)) x
+                          (list (car x) (cons 'fork (cadr x))
+                                (lambda () (append ((caddr x)) (list (list (cons (string-pad-right says prose #\─) 'dired-mark))))))))
+                    out)))))
+;; The one of ITEMS after which a session that keeps the history up to the entry KEY goes on: before a prompt, which it
+;; replaces, and else after the round the entry is in.
+(define (agent-tree--fork-place t key items)
+  (define (owner n) (let ((up (and (agent-entry-parent n) (agent-tree--row t (agent-entry-parent n))))) (if (and up (agent-entry-is? n 'agent 'result)) up n)))
+  (define (start i) (let ((x (car (agent-item-rows i)))) (if (number? x) x (agent-tree--record-of t x))))
+  (let* ((n (find (lambda (n) (string=? (agent-entry-key n) key)) (agent-tree--all-rows t))) (step (and n (agent-entry-step (owner n))))
+         (end (cond ((not n) #f)
+                    ((agent-entry-is? n 'turn) (- (agent-entry-id n) 1))
+                    (step (apply max (filter-map (lambda (x) (and (eqv? (agent-entry-step (owner x)) step) (agent-tree--record-of t x))) (agent-tree--all-rows t))))
+                    (else (agent-tree--record-of t n)))))
+    (and end (last (cons (car items) (filter (lambda (i) (and (not (memq (agent-item-kind i) '(top mail))) (<= (start i) end))) items))))))
 (define (agent-tree--name t) (or (vector-ref (agent-tree--head t) 0) (agent-name (agent-tree--agent t))))
 (define (agent-tree--cut? t n)
   (and (agent-entry-is? n 'turn 'message 'note) (agent-entry-more? n) (string-suffix? "…" (agent-entry-text n)) (not (hash-table-contains? (agent-tree--texts t) (agent-entry-key n)))))
@@ -519,7 +554,7 @@
 ;; Where the text of the node KEY begins: after the empty line above it.
 (define (agent-tree--start key)
   (let ((span (agent-tree-span key))) (and span (if (eqv? (char-after (car span)) #\newline) (+ 1 (car span)) (car span)))))
-(define (agent-tree--width t) (with-current-buffer (agent-tree--buffer t) (max 30 (min 100 (- (agent-tree-columns) 1)))))
+(define (agent-tree--width t) (with-current-buffer (agent-tree--buffer t) (max 30 (- (agent-tree-columns) 1))))
 (define agent-tree-written 0) ; how many blocks the last drawing wrote
 ;; Draw what changed. A window's point stays where it is on its node; TO moves the selected one to the node that shows
 ;; that row, and with FOLLOW? those on the last node go on to the new last one.
@@ -529,12 +564,13 @@
            (last (and (pair? (agent-tree--items t)) (agent-tree--last-key t)))
            (points (map (lambda (w) (cons w (agent-tree-key (window-point w)))) windows))
            (following (if (and follow? (not (mark-active?))) (filter (lambda (p) (equal? (cdr p) last)) points) '()))
+           ;; What a point is on stays open, but not what the one that goes to TO leaves.
            (keep (append (if to (list to) '())
                          (filter-map (lambda (p)
-                                       (let ((i (and (not (memq p following)) (agent-tree--item t (cdr p)))))
+                                       (let ((i (and (not (memq p following)) (not (and to (eq? (car p) (selected-window)))) (agent-tree--item t (cdr p)))))
                                          (and i (memq (agent-item-kind i) '(row step)) (agent-entry-key (car (agent-item-rows i))))))
                                      points)))
-           (laid (agent-tree--layout t width keep)) (keys (make-string-hash-table)))
+           (laid (begin (agent-tree--forks! t (agent-tree--forking t)) (agent-tree--layout t width keep))) (keys (make-string-hash-table)))
       (set! agent-tree-written
             (agent-tree-draw!
              (map (lambda (x)
@@ -627,12 +663,12 @@
             (still? (and (string=? (vector-ref page 0) (agent-tree--seen t)) (string=? (vector-ref page 0) (agent-tree--revision t))
                          (equal? (vector-ref page 5) (agent-tree--head t)) (equal? (vector-ref page 7) (agent-tree--notice t))
                          (not (agent-tree--running? t)) (= 0 (agent-tree--new t)) (eqv? (agent-tree--columns t) (agent-tree--width t))
-                         (equal? (agent-tree--day t) (agent-tree--today))))
+                         (equal? (agent-tree--forks t) (agent-tree--forking t)) (equal? (agent-tree--day t) (agent-tree--today))))
             (total (vector-ref page 1)) (from (- total agent-tree--page))) ; PAGE has the rows after FROM, when it is the end
        (define (done revision)
          (agent-tree--busy! t #f) (agent-tree--seen! t revision)
          ;; A new turn begins, but the one being read stays open.
-         (when (and newest (not (eqv? newest (agent-tree--newest t))))
+         (when (and newest (not (agent-tree--level t)) (not (eqv? newest (agent-tree--newest t))))
            (let ((n (agent-tree--row t newest))) (agent-tree--open? t (agent-entry-key n) (list n) (list (agent-entry-key n)) #t)))
          (agent-tree--render! t #f #t))
        ;; More rows came than a page holds: first those after AFTER, which PAGE leaves out; BETWEEN has their pages so far, the
@@ -772,7 +808,7 @@
         (begin (switch-to-buffer (agent-tree--buffer shown)) (when from (agent-tree--from! shown from)) (unless (agent-tree--busy? shown) (agent-tree--poll shown)))
         (let* ((page (agent-read agent `((limit . ,agent-tree--page)))) (buffer (agent-tree-buffer agent))
                (t (agent-tree--make agent buffer (or from #f) (make-equal-hash-table) (make-equal-hash-table) (make-string-hash-table) (make-string-hash-table) (make-string-hash-table)
-                                    '() '() #f #f 0 #f '() 0 #f '() #f #f #f 0 0 #f #f #f)))
+                                    '() '() #f #f 0 #f '() 0 #f '() #f #f #f 0 0 #f #f #f #f '())))
           (with-current-buffer buffer (setq-local agent-tree--state t))
           (switch-to-buffer buffer)
           (let ((read? #f))
@@ -973,23 +1009,23 @@ entry in a buffer of its own. On the title, the agent that started this one."
   (interactive)
   (let* ((t (agent-tree--here)) (i (agent-tree--entry-at t))) (when (eq? (agent-item-fold i) 'closed) (agent-tree--unfold t i)))
   #f)
-(define-command (agent-tree-overview)
-  "Close every turn (zM)."
-  (interactive)
-  (let* ((t (agent-tree--here)) (i (let up ((i (agent-tree--at t))) (let ((p (agent-tree--parent t i))) (if p (up p) i)))))
-    (agent-tree--go t i)
-    (for-each (lambda (x) (when (eq? (agent-item-kind x) 'turn) (hash-table-set! (agent-tree--folds t) (agent-item-key x) #f))) (agent-tree--items t))
-    (agent-tree--render! t))
+;; Open everything down to LEVEL, or fold it as at first with #f. Point stays on its node, or goes to the innermost one
+;; around it that is still shown.
+(define (agent-tree--level-to! t level)
+  (let ((around (let up ((i (agent-tree--at t))) (if i (cons (agent-item-key i) (up (agent-tree--parent t i))) '("top")))))
+    (goto-char (point-min)) ; else what it is on stays open
+    (hash-table-clear! (agent-tree--folds t))
+    (agent-tree--level! t level)
+    (agent-tree--render! t)
+    (agent-tree--go t (any (lambda (key) (agent-tree--item t key)) around)))
+  (message (if level (list-ref '("Prompts only" "Prompts with steps" "Everything down to the calls") (- level 1)) "Folded as at first"))
   #f)
-(define-command (agent-tree-reset-folds)
-  "Fold everything as when the history was opened (zR)."
-  (interactive)
-  (let ((t (agent-tree--here))) (hash-table-clear! (agent-tree--folds t)) (agent-tree--render! t))
-  #f)
+(define-command (agent-tree-overview) "Show only the prompts (zM)." (interactive) (agent-tree--level-to! (agent-tree--here) 1))
+(define-command (agent-tree-reset-folds) "Fold everything as when the history was opened (zR)." (interactive) (agent-tree--level-to! (agent-tree--here) #f))
 (define-command (agent-tree-cycle)
-  "Show only the turns, or fold as when the history was opened (S-TAB)."
+  "Show only the prompts, then the steps too, then everything down to the calls, then as when the history was opened (S-TAB)."
   (interactive)
-  (if (any (lambda (i) (and (eq? (agent-item-kind i) 'turn) (eq? (agent-item-fold i) 'open))) (agent-tree--items (agent-tree--here))) (agent-tree-overview) (agent-tree-reset-folds)))
+  (let ((t (agent-tree--here))) (agent-tree--level-to! t (case (agent-tree--level t) ((#f) 1) ((1) 2) ((2) 3) (else #f)))))
 (define (agent-tree--object under?)
   (let* ((t (agent-tree--here)) (i (agent-tree--at t)) (end (if under? (last (agent-tree--subtree t i)) i)))
     (list (agent-tree--start (agent-item-key i)) (cdr (agent-tree-span (agent-item-key end))) 'line)))
@@ -1046,7 +1082,7 @@ entry in a buffer of its own. On the title, the agent that started this one."
   #f)
 
 ;;;; What the model had in front of it at an entry, and a new session from there
-(defvar-local agent-context--state #f "#(AGENT ENTRY CONTEXT ENTRIES NEXT): the entry asked about, the first page and the entries read so far.")
+(defvar-local agent-context--state #f "#(AGENT ENTRY CONTEXT ENTRIES NEXT): the entry asked about, the page read last and the entries read so far.")
 (define agent-context--note "Files are not put back, and the new session asks before it acts.")
 ;; Write the first prompt of a session that keeps what CONTEXT, that of the entry N of AGENT, holds.
 (define (agent-tree--fork agent n context)
@@ -1061,8 +1097,19 @@ entry in a buffer of its own. On the title, the agent that started this one."
 (define-command (agent-tree-fork)
   "Write the first prompt of a new session that keeps this history up to the node at point (F)."
   (interactive)
-  (let* ((t (agent-tree--here)) (n (last (agent-tree--rows-at t))) (agent (agent-tree--agent t)))
-    (agent-tree--fork agent n (agent-read-context agent (agent-tree--revision t) (agent-entry-id n) #f 1))))
+  (let* ((t (agent-tree--here)) (n (last (agent-tree--rows-at t))) (agent (agent-tree--agent t)) (context (agent-read-context agent (agent-tree--revision t) (agent-entry-id n) #f 1)))
+    (when (eq? (vector-ref context 9) #t) (agent-tree--make-room! t (agent-tree--fork-place t (agent-entry-key n) (agent-tree--items t))))
+    (agent-tree--fork agent n context)))
+;; Scroll so that the line under the node I is seen when a window below takes half of this one.
+(define (agent-tree--make-room! t i)
+  (let ((pin (capture-buffer-edit-target)) (under (line-number-at-pos (cdr (agent-tree-span (agent-item-key i))))) (rows (- (quotient (window-row-count) 2) 2)))
+    (when (>= under (+ (line-number-at-pos (window-text-start pin)) rows))
+      (window-text-start pin (save-excursion (forward-line (min 0 (- under rows (line-number-at-pos (point)) -1))) (point))))))
+(define (agent-tree--forking t) (if (bound? 'agent-forking) (agent-forking (agent-tree--agent t)) '()))
+(add-hook! 'window-configuration-change-hook
+           (lambda ()
+             (for-each (lambda (t) (unless (or (null? (agent-tree--windows t)) (null? (agent-tree--items t)) (equal? (agent-tree--forks t) (agent-tree--forking t))) (agent-tree--render! t)))
+                       (agent-tree--trees))))
 (define-command (agent-tree-context)
   "Show what the model had in front of it at the node at point (C); F there starts a new session from it."
   (interactive)
@@ -1121,7 +1168,7 @@ entry in a buffer of its own. On the title, the agent that started this one."
   (let* ((buffer (current-buffer)) (state (or agent-context--state (user-error "No context here"))) (n (vector-ref state 1)) (after (or (vector-ref state 4) (user-error "Every entry is shown")))
          (page (agent-read-context (vector-ref state 0) (vector-ref (vector-ref state 2) 0) (agent-entry-id n) after 256)))
     (with-current-buffer buffer
-      (setq-local agent-context--state (vector (vector-ref state 0) n (vector-ref state 2) (append (vector-ref state 3) (vector->list (vector-ref page 3))) (vector-ref page 4)))
+      (setq-local agent-context--state (vector (vector-ref state 0) n page (append (vector-ref state 3) (vector->list (vector-ref page 3))) (vector-ref page 4)))
       (agent-context--draw)))
   #f)
 (define-command (agent-context-fork)
@@ -1188,7 +1235,7 @@ on to the next hits."
       (when (and reading? hit) (agent-tree--folds-back! t folds) (agent-tree--reveal-hit t #f hit)))
     (define (put-back)
       (agent-tree--folds-back! t folds)
-      (agent-tree--render! t)
+      (agent-tree--render! t key)
       (with-current-buffer buffer
         (let ((span (agent-tree-span key))) (when span (goto-char (min (+ (car span) into) (- (cdr span) 1)))))))
     (let ((hit (%read-live-candidates
@@ -1225,7 +1272,7 @@ on to the next hits."
     (agent-tree-in "open it, then go into it" "l") (agent-tree-out "close it, then go up" "h")
     (agent-tree-more "open one more level" ">") (agent-tree-less "close one level" "<")
     (agent-tree-unfold "open" "z o") (agent-tree-fold "close" "z c")
-    (agent-tree-cycle "only the turns, or as at first" "S-TAB") (agent-tree-overview "only the turns" "z M" "z m")
+    (agent-tree-cycle "only the prompts, with steps, with calls, as at first" "S-TAB") (agent-tree-overview "only the prompts" "z M" "z m")
     (agent-tree-reset-folds "folded as at first" "z R" "z r")
     (agent-tree-next "next node" "C-j" "] ]") (agent-tree-previous "previous node" "C-k" "[ [")
     (agent-tree-forward "next node of the same parent" "g j" "C-M-n" "C-M-f") (agent-tree-backward "previous node of the same parent" "g k" "C-M-p" "C-M-b")

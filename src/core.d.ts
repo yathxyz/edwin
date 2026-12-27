@@ -1985,6 +1985,7 @@ interface EdApi {
   unregisterBuffer(b: EdBuffer): void;
   resetBuffers(next: EdBuffer[]): void;
   setWindowBuffer(b: EdBuffer, w?: EdWindow | null): void;
+  buryBuffer(b: EdBuffer): void;
   otherBuffer(): EdBuffer;
   checkRO(b: EdBuffer): void;
   checkWritableText(b: EdBuffer, s: number, e: number): void;

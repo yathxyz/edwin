@@ -1036,6 +1036,12 @@ function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
   notifySelectedBufferChange(w);
   hooks.prepareBuffer?.(b);
 }
+/* Order B as the buffer shown longest ago. */
+function buryBuffer(b: EdBuffer) {
+  const history = FS().tab.buffers, i = bufferOrder.indexOf(b);
+  if (history.includes(b)) history.splice(history.indexOf(b), 1);
+  if (i >= 0) bufferOrder.push(...bufferOrder.splice(i, 1));
+}
 function otherBuffer() {
   const ws = windowList(), b = E.win, history = FS().tab.buffers;
   const eligible = (x: EdBuffer) => x !== b && !x.name.startsWith(' ');
@@ -9661,7 +9667,7 @@ globalThis.Ed = {
   setBufferFolds, getBufferFolds, revealFold,
   applyBackgroundEdit, applyBackgroundEdits,
   resetLocalText, installDiskFile, takeDiskText, revertDiskFile, fileNotice,
-  localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO, checkWritableText, UNDO_INSIDE,
+  localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, buryBuffer, otherBuffer, checkRO, checkWritableText, UNDO_INSIDE,
   bufferLive, bufferAtFile, registerBuffer, unregisterBuffer, resetBuffers,
   setFileVisitIdentity: (b, identity) => (b as Buffer).setFileVisitIdentity(identity),
   fileVisitConflict, uncheckedFileVisitGeneration: () => uncheckedVisitGeneration, uncheckedFileVisits: () => uncheckedVisits,

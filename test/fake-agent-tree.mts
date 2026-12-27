@@ -29,6 +29,13 @@ export class FakeTree {
   notice: string | null = null;
   /** The time the next row carries. */
   at = Date.UTC(2026, 0, 5, 9, 0);
+  /** Rows and entries as Workbench's reader gave them (test/told), by row. */
+  private told = new Map<number, { row: Json; entry?: Json }>();
+  tell({ page, entries }: Json) {
+    this.head = page.agent; this.generation = 'told';
+    const hold = (n: Json): Row => { this.told.set(n.id, { row: n, entry: entries[n.id] }); return { ...n, full: n.text ?? n.summary, says: n.text ?? n.summary } as Row; };
+    this.rows = page.nodes.map(hold); this.workers = page.ancestors.filter((n: Json) => n.id >= WORKERS).map(hold); return this;
+  }
   private turn: number | null = null;
   private step: number | null = null;
   /** What follows is the agent's next response; so is what it says after a prompt. */
@@ -80,6 +87,8 @@ export class FakeTree {
   }
   private entryOf(r: Row): Json {
     const row = r.kind === 'result' ? this.node(r.parent!) : r;
+    const held = this.told.get(row.id)?.entry;
+    if (held) return structuredClone(held);
     if (row.kind !== 'tool') return { text: row.full };
     const back = this.rows.filter(x => x.kind === 'result' && x.parent === row.id), field: Record<string, string> = { run: 'command', read: 'path', search: 'query', web: 'url', helper: 'task', message: 'text' };
     return { does: row.does, tool: row.label, ...(row.entry ?? (field[row.does!] ? { [field[row.does!]]: row.says } : { args: [['input', row.says]] })), ...(back.length ? { output: { text: back.map(b => b.full).join('\n') } } : {}),
@@ -87,8 +96,10 @@ export class FakeTree {
   }
   node(id: number): Row { return id >= WORKERS ? this.workers[id - WORKERS] : this.rows[id - 1]; }
   private wire(r: Row): Json {
+    const held = this.told.get(r.id);
+    if (held) return held.row;
     const cut = (most: number) => (r.says.length > most ? r.says.slice(0, most - 1) + '…' : r.says), summary = cut(SUMMARY).replace(/\s+/g, ' '), text = cut(TEXT), { full, says, tick: _, entry: _entry, ...rest } = r;
-    const row: Json = this.old ? rest : { ...rest, size: full.length, ...(r.kind === 'turn' || r.note === 'task' ? { did: this.did(r) } : {}) };
+    const row: Json = this.old ? rest : { ...rest, size: full.length + (r.kind === 'tool' ? this.rows.reduce((sum, x) => sum + (x.kind === 'result' && x.parent === r.id ? x.full.length : 0), 0) : 0), ...(r.kind === 'turn' || r.note === 'task' ? { did: this.did(r) } : {}) };
     return { ...row, summary, body: !this.notice && (summary !== says || says !== full), question: r.kind === 'turn',
       ...(text !== summary && (r.kind === 'turn' || r.kind === 'message' || r.parent === null) ? { text } : {}) };
   }
