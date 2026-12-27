@@ -1263,9 +1263,9 @@ class Scope {
     this.macros?.delete(name); this.names.set(name, k);
     return k;
   }
-  /* The slot of NAME in this frame, unless a macro of that name is newer. */
-  slot(name: SchemeValue) {
-    for (let v: Scope | null = this; v && !v.macros?.has(name); v = v.before) { const k = v.names.get(name); if (k !== undefined) return k; }
+  /* What NAME is in this frame, the newest of its bindings: a slot or a macro. */
+  own(name: SchemeValue): number | SchMacro | undefined {
+    for (let v: Scope | null = this; v; v = v.before) { const b = v.macros?.get(name) ?? v.names.get(name); if (b !== undefined) return b; }
   }
 }
 /* What an environment defines while the program runs is a name of that one frame, not of the procedure. So code evaluated in
@@ -1276,13 +1276,15 @@ function frameView(scope: Scope, frame: SchFrame | null): Scope {
   if (!frame || scope.frame === frame) return scope;
   let views = frameViews.get(frame);
   if (!views) frameViews.set(frame, views = new Map());
-  const before = scope.before && frameView(scope.before, frame), old = views.get(scope);
-  if (old) return old;
+  let at = views.get(scope);
+  if (at) return at;
+  const before = scope.before && frameView(scope.before, frame);
+  // The macros of an earlier part can have asked for this one (see below).
+  if (at = views.get(scope)) return at;
   const outer = frame[0] as SchFrame | null, parent = scope.parent && frameView(scope.parent, outer);
   // Nothing was bound since the last stop: this is still what that stop shows.
   if (before && before.parent === parent && !scope.names.size && !scope.macros) { views.set(scope, before); return before; }
-  const at = new Scope(parent, []);
-  views.set(scope, at);
+  views.set(scope, at = new Scope(parent, []));
   at.names = new Map(scope.names); at.before = before; at.whole = scope.whole; at.frame = frame;
   // A macro of this frame sees what is defined in the frame.
   if (scope.macros) at.macros = new Map(Array.from(scope.macros, ([id, m]) => [id, m.kind === 'rules' && m.scope
@@ -1293,10 +1295,8 @@ function frameView(scope: Scope, frame: SchFrame | null): Scope {
 function lookup(scope: Scope | null, id: SchemeValue): SchLookup | null {
   let depth = 0;
   for (let s = scope; s; s = s.parent, depth++) {
-    for (let v: Scope | null = s; v; v = v.before) {
-      if (v.macros && v.macros.has(id)) return { macro: v.macros.get(id)!, at: s };
-      const k = v.names.get(id); if (k !== undefined) return { depth, index: k, at: s };
-    }
+    const b = s.own(id);
+    if (b !== undefined) return typeof b === 'number' ? { depth, index: b, at: s } : { macro: b, at: s };
   }
   if (id instanceof Alias && !id.top && id.binding) {
     // Not rebound by its template. Address the definition's slot from the *use* frame.
@@ -1608,10 +1608,16 @@ function replayMacro(x: Pair, scope: Scope | null, id: SchemeValue): boolean {
   return true;
 }
 
-/* The procedure of a macro from its expression, which runs while the body around it compiles, before that has a frame. What
-   the expression defines is in a frame of its own: a live replay does not compile it again, and must find the same slots. */
+/* The frame for code that runs while SCOPE compiles. The body has none yet, but an environment it is evaluated in does. */
+function compileFrame(scope: Scope | null): SchFrame | null {
+  if (!scope || scope.frame) return scope && scope.frame;
+  const outer = compileFrame(scope.parent);
+  return outer && [outer];
+}
+/* The procedure of a macro from its expression, which runs while the body around it compiles. What the expression defines is
+   in a frame of its own: a live replay does not compile it again, and must find the same slots. */
 function transformer(scope: Scope | null, run: (own: Scope | null, frame: SchFrame | null) => SchemeValue): SchProcMacro {
-  return { kind: 'proc', proc: run(scope && new Scope(scope, []), scope && [null]) };
+  return { kind: 'proc', proc: run(scope && new Scope(scope, []), scope && [compileFrame(scope)]) };
 }
 
 const K = (v: SchemeValue): SchNode => () => v;
@@ -1628,7 +1634,7 @@ function sequence(compiled: SchNode[]): SchNode {
 // in a generated begin. Public top-level definitions already share their global boxes.
 function declareVariable(scope: Scope | null, id: SchemeValue) {
   if (!isId(id)) return;
-  if (scope) { if (scope.slot(id) === undefined) scope.add(id); }
+  if (scope) { if (scope.own(id) === undefined) scope.add(id); }
   else if (id instanceof Alias) id.top ??= new Box(id.name, undefined);
 }
 const preparedRules = new WeakMap<Pair, SchRulesMacro>();
@@ -1642,41 +1648,43 @@ function definitionKind(f: SchemeValue, scope: Scope | null): string | undefined
     return special(scope, f.car) ?? undefined;
 }
 function hasDefinitionHere(scope: Scope | null, id: SchId) {
-  if (scope) { for (let v: Scope | null = scope; v; v = v.before) if (v.macros?.has(id)) return true; return false; }
+  if (scope) return typeof scope.own(id) === 'object';
   return id instanceof Alias ? !!id.top : macros.has(id.name);
 }
-function declareForm(f: Pair, scope: Scope | null, kind: string) {
+/* The variables that the definition F of this KIND binds. */
+function definedVariables(f: Pair, kind: string): SchemeValue[] {
   switch (kind) {
     case 'define': {
       let id = (f.cdr as Pair).car;
       while (id instanceof Pair) id = id.car;
-      declareVariable(scope, id); break;
+      return [id];
     }
-    case 'define-values':
-      for (const id of formalIds(parseParams((f.cdr as Pair).car))) declareVariable(scope, id);
-      break;
-    case 'define-syntax': {
-      // Like internal variables, internal rules are visible in earlier procedure bodies.
-      const args = f.cdr as Pair, id = args.car, spec = args.cdr instanceof Pair && args.cdr.car;
-      if (isId(id) && !hasDefinitionHere(scope, id)
-          && spec instanceof Pair && baseName(spec.car) === S['syntax-rules']) {
-        const m = parseRules(spec, scope);
-        if (scope) (scope.macros ??= new Map()).set(id, m);
-        else if (id instanceof Alias) id.top = m;
-        else macros.set(id.name, m);
-        preparedRules.set(f, m);
-      }
-      break;
-    }
+    case 'define-values': return formalIds(parseParams((f.cdr as Pair).car));
     case 'define-record-type': {
       const [type, ctor, pred, ...fields] = arr(f.cdr);
       const typeId = type instanceof Pair ? type.car : type;
-      if (typeId instanceof Alias) declareVariable(scope, typeId);
-      declareVariable(scope, ctor instanceof Pair ? ctor.car : ctor);
-      declareVariable(scope, pred);
-      for (const field of fields) for (const id of arr((field as Pair).cdr)) declareVariable(scope, id);
+      return [...typeId instanceof Alias ? [typeId] : [], ctor instanceof Pair ? ctor.car : ctor, pred, ...fields.flatMap(field => arr((field as Pair).cdr))];
     }
   }
+  return [];
+}
+function declareForm(f: Pair, scope: Scope | null, kind: string) {
+  for (const id of definedVariables(f, kind)) declareVariable(scope, id);
+  if (kind !== 'define-syntax') return;
+  // Like internal variables, internal rules are visible in earlier procedure bodies.
+  const args = f.cdr as Pair, id = args.car, spec = args.cdr instanceof Pair && args.cdr.car;
+  if (isId(id) && !hasDefinitionHere(scope, id)
+      && spec instanceof Pair && baseName(spec.car) === S['syntax-rules']) {
+    const m = parseRules(spec, scope);
+    if (scope) (scope.macros ??= new Map()).set(id, m);
+    else if (id instanceof Alias) id.top = m;
+    else macros.set(id.name, m);
+    preparedRules.set(f, m);
+  }
+}
+/* Before the definition F of a KIND compiles: what was a macro of this frame until here is a variable from now on. */
+function redefine(f: Pair, scope: Scope, kind: string) {
+  for (const id of definedVariables(f, kind)) if (hasDefinitionHere(scope, id as SchId)) scope.add(id);
 }
 // Reserve visible bindings, then expand only the heads needed to find the end of
 // the definition prefix. Save those forms in source order: compiling an earlier
@@ -1700,6 +1708,8 @@ function compileBody<N>(forms: SchemeValue, scope: Scope | null, tail: boolean,
     return exp ? head(exp.form) : form;
   }
   let prefix = true;
+  // What this body defines as a variable first: a macro of that name comes after it, and is not compiled before.
+  const variables = new Set<SchemeValue>();
   function prepare(seq: SchemeValue): (tail: boolean) => N {
     const list = arr(seq), nodes: N[] = [];
     for (const form of list) reserve(form);
@@ -1711,12 +1721,16 @@ function compileBody<N>(forms: SchemeValue, scope: Scope | null, tail: boolean,
         const decl = form as Pair, target = (decl.cdr as Pair).car;
         const id = kind === 'define-macro' && target instanceof Pair ? target.car : target;
         // A redefinition, unlike a fresh internal binding, is sequential.
-        if (isId(id) && hasDefinitionHere(scope, id) && !preparedRules.has(decl)) prefix = false;
+        if (isId(id) && (variables.has(id) || hasDefinitionHere(scope, id) && !preparedRules.has(decl))) prefix = false;
         else nodes[i] = compile(form, scope, false);
       } else if (!kind && form instanceof Pair && special(scope, form.car) === 'begin') {
         // Splice for discovery, but keep the begin's tail position and stepping boundary.
         (begins ??= [])[i] = prepare(form.cdr);
       } else if (!kind) prefix = false;
+      else if (scope) for (const id of definedVariables(form as Pair, kind)) {
+        variables.add(id);
+        if (hasDefinitionHere(scope, id as SchId)) prefix = false;
+      }
     }
     return tail => {
       let c = seq;
@@ -1963,6 +1977,7 @@ function comp(x: SchemeValue, scope: Scope | null, tail: boolean): SchNode {
   return c;
 }
 function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean): SchNode {
+  if (scope && name.startsWith('define')) redefine(x, scope, name);
   const a = arr(x.cdr);
   const need = (n: number, msg?: string) => { if (a.length < n) throw new SchemeError('syntax-error', `${name}: ${msg || 'too few forms'} in ${write(strip(x))}`); };
   switch (name) {
@@ -2307,6 +2322,10 @@ function* debugLocals(scope: SchemeScope | null, frame: SchemeValue[] | null, bo
   for (let of = scope, s = scope, values = frame; s && values; s = s.before ?? (values = values[0] as SchFrame | null, of = of!.parent)) {
     if (bounded && !scopes--) return true;
     s = frameViews.get(values)?.get(s as Scope) ?? s;
+    for (const id of s.macros?.keys() ?? []) {
+      if (bounded && !slots--) return true;
+      if (id instanceof Sym) seen.add(id.name);
+    }
     const names = s.names, count = names.size;
     if (!count) continue;
     const entries = names[Symbol.iterator]();
@@ -2878,6 +2897,7 @@ function qqG(x: SchemeValue, scope: Scope | null, depth: number): SchGNode {
 }
 const bindingsOf = (a: SchemeValue) => arr(a).map(b => b instanceof Pair ? [b.car, b.cdr === NIL ? false : (b.cdr as Pair).car] : [b, false]);
 function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean): SchGNode {
+  if (scope && name.startsWith('define')) redefine(x, scope, name);
   const a = arr(x.cdr);
   const need = (n: number, msg?: string) => { if (a.length < n) throw new SchemeError('syntax-error', `${name}: ${msg || 'too few forms'} in ${write(strip(x))}`); };
   switch (name) {
@@ -4222,7 +4242,7 @@ D('environment-bound?', 'env symbol', '#t if SYMBOL is bound in ENV.', ([e, s]) 
 D('symbol-bound?', 'env symbol', '#t if SYMBOL is bound in ENV.', ([e, s]) => { sym(s, 'symbol-bound?'); const sl = e instanceof Environment ? envSlot(e, s) : null; return sl ? true : isBound((s as Sym).name); });
 D('environment-lookup', 'env symbol', 'The value of SYMBOL in ENV.', ([e, s]) => { sym(s, 'environment-lookup'); const sl = envSlot(e, s); if (sl) { const v = sl[0][sl[1]]; if (v === undefined) throw new SchemeError('unbound-variable', 'Unassigned variable: ' + (s as Sym).name, [s]); return v; } return gref((s as Sym).name); });
 D('environment-assign!', 'env symbol value', 'Set SYMBOL in ENV.', ([e, s, v]) => { sym(s, 'environment-assign!'); const sl = envSlot(e, s); if (sl) sl[0][sl[1]] = v; else gset((s as Sym).name, v); return UNSPEC; });
-D('environment-define', 'env symbol value', 'Bind SYMBOL in ENV itself.', ([e, s, v]) => { sym(s, 'environment-define'); if (!(e instanceof Environment)) throw typeErr('environment', e, 'environment-define'); const scope = e.view(); if (!scope) { gdef((s as Sym).name, v); return s; } e.frame![scope.slot(s) ?? scope.add(s)] = v; return s; });
+D('environment-define', 'env symbol value', 'Bind SYMBOL in ENV itself.', ([e, s, v]) => { sym(s, 'environment-define'); if (!(e instanceof Environment)) throw typeErr('environment', e, 'environment-define'); const scope = e.view(); if (!scope) { gdef((s as Sym).name, v); return s; } const k = scope.own(s); e.frame![typeof k === 'number' ? k : scope.add(s)] = v; return s; });
 
 /* Features and loading. Only a native desktop host installs hooks.modules. */
 const featureList: SchemeValue[] = [];
