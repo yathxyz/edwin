@@ -26,8 +26,8 @@
 ;; LAYOUT is called with the state S and the width in columns, and gives items; START and STOP are called as the view
 ;; comes and goes; STATUS gives what its mode line says; LEVELS are the words for the three levels; WORDS gives the words of a query to mark; ASK, called with S and a query, shows what matches it, or is none; DRAWN with S when its text is there; DAYS? whether it shows the days itself; MOVED with S and the node when point went to another node. KEYS is the line of keys shown for it.
 (define-record-type <session-view> (session--view number name title idea keys layout levels start stop moved words status ask drawn days?) session-view?
-  (number session-view-number) (name session-view-name) (title session-view-title) (idea session-view-idea) (keys session-view-keys)
-  (layout session-view-layout) (levels session-view-levels) (start session-view-start) (stop session-view-stop) (moved session-view-moved) (words session-view-words) (status session-view-status) (ask session-view-ask) (drawn session-view-drawn) (days? session-view-days?))
+                    (number session-view-number) (name session-view-name) (title session-view-title) (idea session-view-idea) (keys session-view-keys)
+                    (layout session-view-layout) (levels session-view-levels) (start session-view-start) (stop session-view-stop) (moved session-view-moved) (words session-view-words) (status session-view-status) (ask session-view-ask) (drawn session-view-drawn) (days? session-view-days?))
 (define session--views '())
 (define session-common-keys "TAB fold · S-TAB levels · / search, n N · C-o back · s find · J raw · C context · F fork · P write · ? keys")
 ;; (define-session-view! 2 'sections "Sections" "One sentence." "1-4 level · …" layout `((start . ,fn) (stop . ,fn) (moved . ,fn)))
@@ -41,8 +41,8 @@
 ;; The state of one view: FOLDS what the reader opened or closed; FORCED the nodes a search has open for now; LEVEL 1
 ;; prompts, 2 steps, 3 calls, or #f for the view's own; HITS the nodes found; LOCALS what a view keeps for itself.
 (define-record-type <ss> (ss--make model view buffer items folds forced level query hits fork at locals) ss?
-  (model ss-model) (view ss-view) (buffer ss-buffer) (items ss-items ss-items!) (folds ss-folds) (forced ss-forced ss-forced!) (level ss-level ss-level!)
-  (query ss-query ss-query!) (hits ss-hits ss-hits!) (fork ss-fork ss-fork!) (at ss-at ss-at!) (locals ss-locals))
+                    (model ss-model) (view ss-view) (buffer ss-buffer) (items ss-items ss-items!) (folds ss-folds) (forced ss-forced ss-forced!) (level ss-level ss-level!)
+                    (query ss-query ss-query!) (hits ss-hits ss-hits!) (fork ss-fork ss-fork!) (at ss-at ss-at!) (locals ss-locals))
 (defvar-local session--state #f "The view of the session this buffer shows.")
 (define session--states '())
 (define (session-here) (let ((s (or session--state (user-error "No session here")))) (set! session--now (ss-model s)) s))
@@ -213,7 +213,7 @@
                     (let* ((n (or (ss-local s 'hit) (ss-node-at s))) (k (list-index (lambda (h) (eq? h n)) (ss-hits s)))) (format #f "~a: ~a of ~a" (ss-query s) (if k (+ k 1) "–") (length (ss-hits s)))))))
     (with-current-buffer (ss-buffer s)
       (agent-surface-keys! (string-join (filter (lambda (x) (not (string=? x ""))) (list (if (ss-local s 'host) "" (agent-tree--one-line (agent-name (session-main-agent (ss-model s))))) (if (ss-local s 'list?) "" (session-view-title (ss-view s))) status)) " · ")
-                       (cond ((ss-local s 'line-keys) => (lambda (keys) (keys s))) ((ss-local s 'host) => (lambda (host) (append '("q back") (let ((keys (ss-local host 'beside-keys))) (if keys (keys host) '())) '("TAB open" "? keys")))) (else '("RET open" "/ search" "q back" "? keys")))))))
+                           (cond ((ss-local s 'line-keys) => (lambda (keys) (keys s))) ((ss-local s 'host) => (lambda (host) (append '("q back") (let ((keys (ss-local host 'beside-keys))) (if keys (keys host) '())) '("TAB open" "? keys")))) (else '("RET open" "/ search" "q back" "? keys")))))))
 (define (session--to-item! s i hit?)     ; point to the item I, seen in every window of S
   (goto-char (session--start (si-key i)))
   (when hit? (session--to-words! s i))
@@ -251,7 +251,7 @@
        (with-current-buffer (ss-buffer s)
          (let* ((rows (if (or (default-object? rows) (not rows)) (window-row-count w) rows)) (under (if (< rows 8) 1 3)) (end (line (point-max))) (at (line at)) (from (max 1 (if (< (- at (line from)) (- rows under 1)) (line from) (- at under)))) (to (min end (+ at under)))
                 (top (line (window-text-start (capture-buffer-edit-target)))) (new (cond ((and (not (default-object? again?)) again?) (- at (quotient rows 2))) ((and (>= from top) (< to (+ top rows))) #f)
-                                                                             ((and (>= from top) (< to (+ top rows 8))) (- to rows -1)) (else (- at (quotient rows 2))))))
+                                                                                         ((and (>= from top) (< to (+ top rows 8))) (- to rows -1)) (else (- at (quotient rows 2))))))
            (when new
              (window-text-start (capture-buffer-edit-target) (save-excursion (goto-char (point-min)) (forward-line (- (max 1 (min from new (- end rows -1))) 1)) (point)))))))
      (ss-windows s))
@@ -436,8 +436,8 @@ when the search goes on; C-s and C-r in the prompt, then n and N, step through t
 (define (session-raw n) ; the stored records behind N, one JSON value to a line
   (session--can! n 'raw)
   (let ((agent (sn-agent n))) (define revision (session--revision agent))
-    (apply string-append (delete-duplicates (map (lambda (r) (agent-read-records agent revision (agent-entry-id r)))
-                                                 (filter (lambda (r) (not (agent-entry-is? r 'result))) (let ((rows (session--rows-of n))) (if (null? rows) (list (session--last-row n)) rows))))))))
+       (apply string-append (delete-duplicates (map (lambda (r) (agent-read-records agent revision (agent-entry-id r)))
+                                                    (filter (lambda (r) (not (agent-entry-is? r 'result))) (let ((rows (session--rows-of n))) (if (null? rows) (list (session--last-row n)) rows))))))))
 (define-command (session-record) "Show the stored JSON of the entry at point (J)." (interactive)
   (agent-tree--show "*Agent Record*" (json-lines-pretty (session-raw (session--node-here))) agent-record-mode) #f)
 ;; Every word of N: what was said, and of a call what it was given and what came back.

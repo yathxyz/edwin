@@ -120,8 +120,8 @@
 (define (sections--call s width depth n column default)
   (let ((open? (ss-open? s n default)))
     (sections--item s width depth n (if open? 'open 'closed) column
-      (lambda () (append (if column (sections--title width depth (list n) open? column) (list (sections--timed width depth n open?)))
-                         (cond (open? (sections--details n width (+ depth 1))) ((sn-failed? n) (list (sections--complaint n width (+ depth 1)))) (else '())))))))
+                    (lambda () (append (if column (sections--title width depth (list n) open? column) (list (sections--timed width depth n open?)))
+                                       (cond (open? (sections--details n width (+ depth 1))) ((sn-failed? n) (list (sections--complaint n width (+ depth 1)))) (else '())))))))
 ;; CALLS, and the step at point when it said nothing: it is seen as its first call.
 (define (sections--held s calls)
   (let* ((at (ss-local s 'target)) (first (and at (sn-is? at 'step) (sections--silent? at) (find (lambda (c) (sn-is? c 'call)) (sn-children at))))) (if (and first (memq first calls)) (cons at calls) calls)))
@@ -130,8 +130,8 @@
       (let* ((key (string-append group "/" (sections--name (car calls)))) (open? (ss-open? s key (eqv? (ss-level s) 3) (sections--held s calls))) (edits? (eq? (sections--kind (car calls)) 'changed)))
         (cons (session-item key depth #f (if open? 'open 'closed)
                             (ss-kept s 'lines key (list width depth open? column (length calls)) (apply max (map sn-tick calls))
-                              (lambda () (append (sections--title width depth calls open? column)
-                                                 (if (and (not open?) (eq? (sections--end calls) 'failed)) (list (sections--complaint (last (filter sn-failed? calls)) width (+ depth 1))) '())))))
+                                     (lambda () (append (sections--title width depth calls open? column)
+                                                        (if (and (not open?) (eq? (sections--end calls) 'failed)) (list (sections--complaint (last (filter sn-failed? calls)) width (+ depth 1))) '())))))
               (if open? (map (lambda (c) (sections--call s width (+ depth 1) c #f (and edits? (sections--default s #t) (not (eqv? (ss-level s) 3))))) calls) '())))))
 
 ;;;; Groups
@@ -149,15 +149,15 @@
 (define (sections--commit-item s width depth n)
   (let ((open? (ss-open? s n #f)))
     (sections--item s width depth n (if open? 'open 'closed) #f
-      (lambda () (let ((m (sections--commit n)))
-                   (append (flow width (list (pad depth) (fold-sign (if open? 'open 'closed)) '("Committed " . session-kind) (dim (if (car m) (string-append (car m) " ") ""))) (cadr m) #f #t)
-                           (if open? (sections--details n width (+ depth 1)) '())))))))
+                    (lambda () (let ((m (sections--commit n)))
+                                 (append (flow width (list (pad depth) (fold-sign (if open? 'open 'closed)) '("Committed " . session-kind) (dim (if (car m) (string-append (car m) " ") ""))) (cadr m) #f #t)
+                                         (if open? (sections--details n width (+ depth 1)) '())))))))
 ;; TEXT, that of N or the beginning of it, whole or its first line; nothing folds where that is all.
 (define (sections--said s width depth n label text face default)
   (let* ((wide (sections--wide width)) (room (- wide (* 2 depth) 2 (pieces-width label))) (all? (and (not (agent-entry-more? (sn-row n))) (not (string-search-forward "\n" text 0)) (<= (columns text) room)))
          (fold (cond (all? #f) ((ss-open? s (sn-key n) default) 'open) (else 'closed))) (lead (append (list (pad depth) (fold-sign fold)) label)))
     (sections--item s width depth n fold #f
-      (lambda () (if (eq? fold 'closed) (list (one-line wide lead (first-line text) face '())) (flow wide lead (if all? text (sn-whole n)) face #f))))))
+                    (lambda () (if (eq? fold 'closed) (list (one-line wide lead (first-line text) face '())) (flow wide lead (if all? text (sn-whole n)) face #f))))))
 (define (sections--note s width depth n)
   (let* ((word (sn-tool n)) (tokens-of (agent-entry-tokens (sn-row n))) (text (sn-text n))
          (label (append (list (cons word 'session-kind)) (if tokens-of (list (dim (format #f "  ~a to ~a tokens" (tokens (car tokens-of)) (tokens (cdr tokens-of))))) '()) '("  "))))
@@ -203,14 +203,14 @@
   (let ((open? (ss-open? s n default)))
     (define lead (list (pad depth) (fold-sign (if open? 'open 'closed)) (dim (string-append (clock (sn-start n)) "  "))))
     (append (list (sections--item s width depth n (if open? 'open 'closed) #f
-                    (lambda () (cons '() (if open? (let ((busy (if (sn-busy? n) panes--busy '()))) (flow (- (sections--wide width) (pieces-width busy)) lead (sn-whole n) 'session-you #f busy)) (sections--summary width lead 'session-you n))))))
+                                  (lambda () (cons '() (if open? (let ((busy (if (sn-busy? n) panes--busy '()))) (flow (- (sections--wide width) (pieces-width busy)) lead (sn-whole n) 'session-you #f busy)) (sections--summary width lead 'session-you n))))))
             (if open? (sections--inside n (+ depth 1) (lambda () (sections--body s width (+ depth 1) n (sn-children n)))) '())
             (append-map (lambda (b) (sections--left s width depth b)) (sections--of 'branch (sn-children n))))))
 ;; An abandoned branch, a section beside the prompt it follows.
 (define (sections--left s width depth n)
   (let* ((open? (ss-open? s n #f)) (turns (sn-children n)) (lead (list (pad depth) (fold-sign (if open? 'open 'closed)) '("Abandoned branch  " . session-fork))))
     (cons (sections--item s width depth n (if open? 'open 'closed) #f
-            (lambda () (cons '() (if open? (flow width lead (string-append (count-of (length turns) "prompt" "prompts") ", not part of what follows") 'dired-dim #t) (sections--summary width lead 'dired-dim n)))))
+                          (lambda () (cons '() (if open? (flow width lead (string-append (count-of (length turns) "prompt" "prompts") ", not part of what follows") 'dired-dim #t) (sections--summary width lead 'dired-dim n)))))
           (if open? (sections--parts s width (+ depth 1) n) '()))))
 (define (sections--parts s width depth n)    ; the prompts of N, its last one open; before the first there may be other things
   (let ((loose (remove (lambda (c) (sn-is? c 'turn 'branch)) (sn-children n))) (end (last (sn-children n))))
@@ -225,8 +225,8 @@
                 (append-map (lambda (c) (cons (sections--said s width inner c '(("Task  " . session-kind)) (sn-text c) #f #f) (sections--body s width inner c (sn-children c)))) (sections--of 'turn (sn-children n))))))
     (define unsaved? (and (sn-read? n) (null? (sn-children n))))
     (cons (sections--item s width depth n (if open? 'open 'closed) (and unsaved? (sn-tick (sn-parent n)))
-            (lambda () (if open? (append (flow width lead (sn-text n) 'session-helper #t (if (sn-busy? n) panes--busy '())) (if unsaved? (call-detail-lines (sn-parent n) width inner) '()))
-                           (sections--summary width lead 'session-helper n))))
+                          (lambda () (if open? (append (flow width lead (sn-text n) 'session-helper #t (if (sn-busy? n) panes--busy '())) (if unsaved? (call-detail-lines (sn-parent n) width inner) '()))
+                                         (sections--summary width lead 'session-helper n))))
           (if open? (sections--inside n inner parts) '()))))
 (define (sections--layout s width)
   (if (null? (sn-children (session-root))) (list (session-item "empty" 0 #f #f (list (list (dim "Nothing was said here yet")))))

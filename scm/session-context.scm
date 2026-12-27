@@ -33,7 +33,7 @@
 ;; What is sent at END: ENTRIES those from the last compaction on, IN them by key, TOTAL their size; MISSING the prompts among
 ;; them that are not here yet, START? whether what stands before the first one is not either.
 (define-record-type <sent> (sent--make entries in total compaction missing start?) sent?
-  (entries sent-entries) (in sent-in) (total sent-total) (compaction sent-compaction) (missing sent-missing) (start? sent-start?))
+                    (entries sent-entries) (in sent-in) (total sent-total) (compaction sent-compaction) (missing sent-missing) (start? sent-start?))
 (define (context--sent s end)
   (ss-kept s 'context-sent (if end (sn-key end) "now") #f (session--shape (ss-model s))
            (lambda ()
@@ -63,17 +63,17 @@
         (unless (equal? (cons key id) (ss-local s 'context-measured))
           (ss-local! s 'context-measured (cons key id))
           (agent-read-later (source-agent source) `((context . ,id) (revision . ,(source-revision source)) (limit . 1))
-            (lambda (c)
-              (when (and (vector? c) (equal? (cons key id) (ss-local s 'context-measured)))
-                (ss-local! s 'context-tokens (cons key (vector-ref c 5)))
-                (set! session--now model) (session--tell! #f)))))))
+                            (lambda (c)
+                              (when (and (vector? c) (equal? (cons key id) (ss-local s 'context-measured)))
+                                (ss-local! s 'context-tokens (cons key (vector-ref c 5)))
+                                (set! session--now model) (session--tell! #f)))))))
     (and known (string=? (car known) key) (cdr known))))
 
 ;;;; The state of one layout
 ;; SENT is what this context has, NOW that of the next prompt; a full bar of BAR columns stands for SCALE, and what is under
 ;; SMALL is not told of by itself.
 (define-record-type <context> (context--make s width sent now scale small bar) context?
-  (s cx-s) (width cx-width) (sent cx-sent) (now cx-now) (scale cx-scale) (small cx-small) (bar cx-bar))
+                    (s cx-s) (width cx-width) (sent cx-sent) (now cx-now) (scale cx-scale) (small cx-small) (bar cx-bar))
 (define (context--begin s width sent now)
   (context--make s width sent now
                  (apply max 1 (map (lambda (n) (context--sum (filter (lambda (e) (context--in? sent e)) (context--entries s n)))) (sn-children (session-root))))

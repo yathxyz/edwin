@@ -155,7 +155,7 @@
     ((branch) (append (list (list '("Abandoned branch" . session-fork) "  " (panes--about n)) '())
                       (panes--prose "You went back to before this prompt and wrote another one. This stayed behind:" width #f)
                       (append-map (lambda (c) (append '(()) (flow (min width 92) (list (dim (string-append (clock (sn-start c)) "  "))) (sn-text c) (and (sn-is? c 'turn) 'session-you) #f)
-                                                          (let ((did (if (sn-is? c 'turn) (turn-did c) (calls-sum (sn-calls c))))) (if (string=? did "") '() (flow (min width 92) '("       ") did 'session-dim #t))))) (sn-children n))))
+                                                      (let ((did (if (sn-is? c 'turn) (turn-did c) (calls-sum (sn-calls c))))) (if (string=? did "") '() (flow (min width 92) '("       ") did 'session-dim #t))))) (sn-children n))))
     (else (append (list (list (panes--word n) "  " (panes--about n)) '())
                   (panes--prose (sn-whole n) width (and (sn-is? n 'error) 'git-removed))))))
 (define (panes--raw n width)
@@ -209,13 +209,13 @@
           (agent-tree-draw! (list (cons (string-append (if raw "raw " "") (if n (sn-key n) "none")) (panes--mark (or raw ((or (ss-local s 'reads) panes--reads) s n width)) words))))
           ;; The reader stays where they are while more comes of the same entry.
           (unless (let ((at (list n words (and raw #t) (ss-local s 'reads) (and n (pair? (sn--entry n)))))) (or (equal? at (ss-local s 'read)) (begin (ss-local! s 'read at) #f)))
-          (let* ((text (string-downcase (buffer-string))) (hits (filter-map (lambda (w) (string-search-forward w text 0)) words))
-                 (all (and (pair? words) (let find ((start 0) (lines (string-split text #\newline)))      ; the line with all of them, if there is one
-                                           (cond ((null? lines) #f)
-                                                 ((every (lambda (w) (string-search-forward w (car lines) 0)) words) (+ start (string-search-forward (car words) (car lines) 0)))
-                                                 (else (find (+ start 1 (string-length (car lines))) (cdr lines))))))))
-            (goto-char (cond (all (+ 1 all)) ((and seeks (seeks s n)) => (lambda (sought) (+ 1 (or (string-search-forward (string-downcase sought) text 0) 0)))) ((null? hits) 1) (else (+ 1 (apply min hits)))))
-            (set-window-point! window (point)))))))))
+            (let* ((text (string-downcase (buffer-string))) (hits (filter-map (lambda (w) (string-search-forward w text 0)) words))
+                   (all (and (pair? words) (let find ((start 0) (lines (string-split text #\newline)))      ; the line with all of them, if there is one
+                                             (cond ((null? lines) #f)
+                                                   ((every (lambda (w) (string-search-forward w (car lines) 0)) words) (+ start (string-search-forward (car words) (car lines) 0)))
+                                                   (else (find (+ start 1 (string-length (car lines))) (cdr lines))))))))
+              (goto-char (cond (all (+ 1 all)) ((and seeks (seeks s n)) => (lambda (sought) (+ 1 (or (string-search-forward (string-downcase sought) text 0) 0)))) ((null? hits) 1) (else (+ 1 (apply min hits)))))
+              (set-window-point! window (point)))))))))
 ;; Beside the list, in a window of its own where there is room for two, stands the reader or another view of the session that
 ;; goes with the list: the local right is its state then. With one pane, by choice (the local one?) or in a narrow frame (the
 ;; local narrow), what is read takes the list's place until q. The local beside is the view that comes back with the second pane.
@@ -350,7 +350,7 @@
 ;; The shared keys that act on the entry or go to another one work while reading too.
 (for-each (lambda (entry)
             (when (memq (car entry) '(session-search session-search-next session-search-previous session-word-next session-word-previous session-find session-back session-record session-copy-record session-context session-fork session-message session-copy session-help
-                                      session-next-prompt session-previous-prompt session-next-error session-previous-error session-next-edit session-previous-edit session-panes-toggle session-time-line session-what-it-knows))
+                                                     session-next-prompt session-previous-prompt session-next-error session-previous-error session-next-edit session-previous-edit session-panes-toggle session-time-line session-what-it-knows))
               (for-each (lambda (key) (evil-define-key 'normal 'session-panes-reader-mode key (car entry))) (cddr entry))))
           session--keys)
 (provide 'session-panes)
