@@ -1239,12 +1239,14 @@ interface Scope { parent: Scope | null; level: number; names: Map<SchemeValue, n
 class Scope {
   // A child frame, promise or first-class environment can keep this lexical frame after return.
   frameMayEscape = false;
+  // The scope that counts the slots of the frame: another one only for a let* (see letStar).
+  whole: Scope = this;
   constructor(parent: Scope | null, names: Iterable<SchemeValue>) {
     this.parent = parent; if (parent) parent.frameMayEscape = true;
     this.level = parent ? parent.level + 1 : 1; this.names = new Map(); this.macros = null;
     let k = 1; for (const n of names) this.names.set(checkId(n), k++); this.size = k; if (scan) scan.scopes.add(this);
   }
-  add(name: SchemeValue) { checkId(name); const k = this.size++; this.names.set(name, k); return k; }
+  add(name: SchemeValue) { checkId(name); const k = this.whole.size++; this.names.set(name, k); return k; }
 }
 function lookup(scope: Scope | null, id: SchemeValue): SchLookup | null {
   let depth = 0;
@@ -1264,25 +1266,22 @@ function lookup(scope: Scope | null, id: SchemeValue): SchLookup | null {
   }
   return null;
 }
-/* The steps of a let*: slot, initializer and, where one begins, the scope that starts with this name. A lambda in an
-   initializer is compiled for calls that can wait only when it is first called so, and the scope has all its names by
-   then: a name that was used before it is bound here must not get its second meaning in the same scope. */
+/* The slots and initializers of a let*, all in one frame. A lambda in an initializer is compiled for calls that can wait
+   only when it is first called so, and an environment is asked later still: once an initializer may have kept the scope,
+   the names that follow go to a new scope of the same frame. FIRST counts the slots, INNER has all the names. */
 function letStar<N>(form: SchemeValue, scope: Scope | null, compile: (init: SchemeValue, at: Scope) => N) {
-  const bindings = arr(form).map(b => b instanceof Pair ? [b.car, b.cdr === NIL ? false : (b.cdr as Pair).car] : [b, false]);
-  const first = new Scope(scope, []), steps: [number, N, Scope | null][] = [];
+  const first = new Scope(scope, []);
   let inner = first;
-  bindings.forEach(([id, init], i) => {
-    const node = compile(init, inner), nested = inner.frameMayEscape && bindings.slice(0, i + 1).some(b => mentions(b[1], id));
-    if (nested) inner = new Scope(inner, []);
-    steps.push([inner.add(id), node, nested ? inner : null]);
+  const steps = arr(form).map((b): [number, N] => {
+    const [id, init] = b instanceof Pair ? [b.car, b.cdr === NIL ? false : (b.cdr as Pair).car] : [b, false], node = compile(init, inner);
+    if (inner.frameMayEscape) {
+      const names = new Map(inner.names);
+      inner = new Scope(scope, []); inner.names = names; inner.whole = first;
+    }
+    return [inner.add(id), node];
   });
   return { first, inner, steps };
 }
-function mentions(x: SchemeValue, id: SchemeValue): boolean {
-  for (; x instanceof Pair; x = x.cdr) if (mentions(x.car, id)) return true;
-  return x === id || Array.isArray(x) && x.some(y => mentions(y, id));
-}
-const under = (scope: Scope, outer: SchFrame | null) => { const frame: SchFrame = new Array(scope.size); frame[0] = outer; return frame; };
 const baseName = <T extends SchemeValue>(id: T): Exclude<T, Alias> | Sym => id instanceof Alias ? baseName(id.sym) : id as Exclude<T, Alias>;
 function strip(x: SchemeValue): SchemeValue {
   if (x instanceof Alias) return strip(x.sym);
@@ -1323,7 +1322,7 @@ function variableBox(id: SchemeValue): Box {
 function sameIdentifier(p: SchId, def: Scope | null, f: SchId, use: Scope | null) {
   const a = lookup(def, p), b = lookup(use, f);
   if (!a || !b) return a === b && globalId(p) === globalId(f);
-  return a.macro || b.macro ? a.macro === b.macro : a.at === b.at && a.index === b.index;
+  return a.macro || b.macro ? a.macro === b.macro : a.at.whole === b.at.whole && a.index === b.index;
 }
 function special(scope: Scope | null, head: SchemeValue) {
   // Returns the special-form name if HEAD is an unshadowed special form, else null.
@@ -1973,7 +1972,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       need(1);
       const { first, inner, steps } = letStar(a[0], scope, (init, at) => comp(init, at, false));
       const run = body((x.cdr as Pair).cdr, inner, tail);
-      return env => { let frame = under(first, env); for (const [slot, ic, nested] of steps) { const v = ic(frame); if (nested) frame = under(nested, frame); frame[slot] = v; } return run(frame); };
+      return env => { const frame = new Array(first.size); frame[0] = env; for (const [slot, ic] of steps) frame[slot] = ic(frame); return run(frame); };
     }
     case 'letrec': case 'letrec*': {
       need(1);
@@ -2355,9 +2354,9 @@ const stepScopes = new WeakMap<Scope, Scope>();
 function stepScope(scope: Scope | null): Scope | null {
   if (!scope) return null;
   const parent = stepScope(scope.parent), old = stepScopes.get(scope);
-  if (old && old.size === scope.size && old.parent === parent && old.macros === scope.macros) return old;
+  if (old && old.size === scope.whole.size && old.parent === parent && old.macros === scope.macros) return old;
   const at = new Scope(parent, []);
-  at.names = new Map(scope.names); at.size = scope.size; at.macros = scope.macros;
+  at.names = new Map(scope.names); at.size = scope.whole.size; at.macros = scope.macros;
   stepScopes.set(scope, at);
   return at;
 }
@@ -2908,10 +2907,10 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       need(1);
       const { first, inner, steps } = letStar(a[0], scope, (init, at) => compG(init, at, false));
       const run = bodyG((x.cdr as Pair).cdr, inner, tail);
-      if (run.d && steps.every(s => s[1].d)) return D1(env => { let frame = under(first, env); for (const [slot, ic, nested] of steps) { const v = ic(frame); if (nested) frame = under(nested, frame); frame[slot] = v; } return run(frame); });
+      if (run.d && steps.every(s => s[1].d)) return D1(env => { const frame = new Array(first.size); frame[0] = env; for (const [slot, ic] of steps) frame[slot] = ic(frame); return run(frame); });
       return function* (env) {
-        let frame = under(first, env);
-        for (const [slot, ic, nested] of steps) { const v = ic.d ? ic(frame) : yield* ic(frame); if (nested) frame = under(nested, frame); frame[slot] = v; }
+        const frame = new Array(first.size); frame[0] = env;
+        for (const [slot, ic] of steps) frame[slot] = ic.d ? ic(frame) : yield* ic(frame);
         return run.d ? run(frame) : yield* run(frame);
       };
     }
@@ -3213,6 +3212,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       return function* (env) { if ((c.d ? c(env) : yield* c(env)) === false) { siteProc = null; yield* signalG(new SchemeError('assertion-failed', 'Assertion failed: ' + src), false); } return true; };
     }
     case 'delay': {
+      if (scope) scope.frameMayEscape = true;
       need(1);
       const c = compG(a[0], scope, false);
       return D1(env => {
@@ -3235,7 +3235,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         return f;
       });
     }
-    case 'the-environment': return D1(scope ? env => new Environment(scope, env) : K(GLOBAL_ENV));
+    case 'the-environment': if (scope) scope.frameMayEscape = true; return D1(scope ? env => new Environment(scope, env) : K(GLOBAL_ENV));
     case 'include': case 'include-ci': return bodyG(compiledInclude(x, a, name === 'include-ci'), scope, tail);
   }
   throw new SchemeError('syntax-error', 'Unknown special form ' + name);
