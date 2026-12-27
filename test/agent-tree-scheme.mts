@@ -1,5 +1,6 @@
-// An agent's history and the messages sent to it (scm/agent-tree.scm on src/agent-tree.ts), in both evaluators, over
-// the repository's mock of Workbench's tree and message routes. Made-up transcripts only.
+// An agent's history and the messages sent to it (scm/agent-tree.scm on src/agent-tree.ts), over the repository's mock of
+// Workbench's tree and message routes. Made-up transcripts only. Each evaluator has a file and so a process of its own:
+// Node 24.21 keeps the editor of every test until the end, and those of both together are more than its 4 GB.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { after, refused, setup } from './agent-list-frame.mts';
@@ -40,7 +41,7 @@ const failing = (s: Awaited<ReturnType<typeof open>>, n: number, of = 'children=
 const numbers = (s: Awaited<ReturnType<typeof open>>, name: string) => s.lines().map(l => new RegExp(`${name} (\\d+)$`).exec(l)?.[1]).filter(n => n).map(Number);
 const upTo = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
 
-for (const mode of ['direct', 'gen'] as const) {
+export function agentTreeTests(mode: 'direct' | 'gen') {
   test(`${mode}: a flat run of calls comes out as folded steps, and each opens to its calls, their input and output`, async t => {
     const s = await open(t, mode, hub => {
       const tree = hub.report('o_x', { title: 'Page work' });
