@@ -105,8 +105,8 @@ export class BrainClient {
   /* The answer to REQUEST, or a BrainError. */
   async ask(request: unknown, signal: AbortSignal): Promise<BrainAnswer> {
     const r = routeOf(request);
-    if (!r) throw new BrainError('brain-refused', 'edwind does not pass this request on to brain');
-    if (!this.credential) throw new BrainError('brain-unavailable', 'This edwind has no brain (brain is not set in edit.json)');
+    if (!r) throw new BrainError('brain-refused', 'edwind does not pass this request on to second-brain');
+    if (!this.credential) throw new BrainError('brain-unavailable', 'This edwind has no second-brain (brain is not set in edit.json)');
     const key = readSecret(this.credential), t = Date.now();
     if (!key || !/^[!-~]+$/.test(key)) throw new BrainError('brain-unavailable', `the credential ${this.credential.name} is not readable`);
     try {
@@ -125,11 +125,11 @@ let client: BrainClient | null = null;
 
 // The AI tools' requests. The credential is named here for the recheck and never becomes tool data.
 export const planAiMemory = brainMemoryPlan(() => {
-  if (!client?.credential) throw new Error('No Brain is configured in edwind');
+  if (!client?.credential) throw new Error('No second-brain is configured in edwind');
   return { recipient: client.base.href.replace(/\/$/, ''), credential: client.credential.name, tags: client.noteTags };
 }, async (_target, path, body, signal) => {
   const { code, answer } = await client!.ask({ method: body ? 'POST' : 'GET', path, body }, signal as AbortSignal);
-  if (code < 200 || code >= 300) throw new Error('Brain did not complete the request');
+  if (code < 200 || code >= 300) throw new Error('second-brain did not complete the request');
   return answer;
 });
 

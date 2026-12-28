@@ -203,7 +203,7 @@ function install() {
   installStandaloneAnchors(protectedStateFile);
   installStandaloneBoard(notes, protectedStateFile);
   // Plain http only to loopback; the recipient has no trailing slash.
-  let brain: (BrainConfig & { recipient: string; loopback: boolean }) | null = null, brainError = 'No Brain is configured (brain is not set in edit.json)';
+  let brain: (BrainConfig & { recipient: string; loopback: boolean }) | null = null, brainError = 'No second-brain is configured (brain is not set in edit.json)';
   if (config.brain !== undefined) {
     try {
       const settings = brainConfig(config.brain, config.models), url = N.aiHttpUrl(settings.url);
@@ -220,7 +220,7 @@ function install() {
     plan: brainMemoryPlan(() => {
       if (!brain) throw fail(brainError);
       const { recipient, loopback, credential, noteTags: tags } = brain, key = readCredential(credential);
-      if (!key || !/^[!-~]+$/.test(key)) throw fail('The Brain key is not readable or is invalid');
+      if (!key || !/^[!-~]+$/.test(key)) throw fail('The second-brain key is not readable or is invalid');
       return { recipient, loopback, credential, tags, key };
     }, async ({ recipient, loopback, key }, path, body, signal) => {
       const response = await open({ url: recipient + path, method: body ? 'POST' : 'GET',
@@ -228,7 +228,7 @@ function install() {
         body: body ? JSON.stringify(body) : '', deadline: Date.now() + 15_000,
         maxBytes: (path === '/v1/whoami' ? 16 : 128) * 1024, fixedLoopback: loopback, signal });
       try {
-        if (response.status < 200 || response.status >= 300) throw new Error('Brain did not complete the request');
+        if (response.status < 200 || response.status >= 300) throw new Error('second-brain did not complete the request');
         let json = '', chunk: string | null;
         while ((chunk = await response.next()) !== null) json += chunk;
         return JSON.parse(json);
@@ -246,7 +246,7 @@ function install() {
     try { return readText(file, 64 * 1024)?.trim() || null; }
     catch { return null; }
   };
-  // Models and Scheme never read Brain's key, even where refused settings name it.
+  // Models and Scheme never read second-brain's key, even where refused settings name it.
   const brainCredential = (config.brain as { credential?: unknown } | null | undefined)?.credential;
   const readModelCredential = (name: string) => name === brainCredential ? null : readCredential(name);
   const models = new ProviderModels({

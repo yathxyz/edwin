@@ -182,7 +182,7 @@ No change to notes index initialization or cache budgets; those affect live work
 Compared the start-screen commit `d83464db44` with the startup and UTF-8 changes on one
 Linux i5-13500 workstation. No concurrent benchmark, build or test was launched during
 sampling. Fresh editor processes and state directories; warm filesystem cache, private tmux
-socket and Xvfb with lavapipe. A fake signed-out Brain was first on PATH.
+socket and Xvfb with lavapipe. A fake signed-out second-brain was first on PATH.
 
 Two runs per build, in before/after/after/before order. The first-frame terminal measurement is
 the `EDWIN_TRACE` first-draw marker used in the terminal latency test; native startup is

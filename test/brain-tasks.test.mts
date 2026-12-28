@@ -75,10 +75,10 @@ test('a task that is done or cancelled gets the time it was resolved, and loses 
   assert.equal(lineOf('Pay the invoice'), -1);
   on('Call the plumber'); await saying(/: cancelled\n/, () => pick('t', 'c'));
   assert.ok((await body(b)).resolved);
-  await command('brain-node-find', a);
+  await command('second-brain-node-find', a);
   const text = cur().text as string, at = text.indexOf('state: done');
   Ed.applyBufferEdits(cur(), [{ pos: at, del: 'state: done'.length, ins: 'state: next', target: at }]);
-  await saying(/Saved in Brain: Pay the invoice\n/, () => keys('C-x C-s'));
+  await saying(/Saved in second-brain: Pay the invoice\n/, () => keys('C-x C-s'));
   assert.equal((await body(a)).resolved, undefined); assert.ok(!cur().text.includes('resolved')); assert.equal(cur().modified, false);
 });
 
@@ -89,17 +89,17 @@ test('what somebody else changed beside it is said; the same field changed there
   await brain.set(id, { priority: 'C' });
   on('Pay the invoice'); await saying(/Changed there meanwhile: priority is now C/, () => pick('p', 'a'));
   assert.equal((await body(id)).priority, 'C');
-  await until(() => /C/.test(lines()[lineOf('Pay the invoice')]), 'the agenda as Brain has it');
+  await until(() => /C/.test(lines()[lineOf('Pay the invoice')]), 'the agenda as second-brain has it');
 });
 
 test('a title of two lines stays so when its prompt is answered with what it showed', async () => {
   const [id] = await show('t', [issue('Two\nlines')]);
   on('Two lines');
-  await command('brain-task-title', 'Two lines');
+  await command('second-brain-task-title', 'Two lines');
   assert.equal((await brain.doc(id)).body.title, 'Two\nlines');
 });
 
-test('a change whose answer is lost says so; the agenda then shows whether Brain has it', async () => {
+test('a change whose answer is lost says so; the agenda then shows whether second-brain has it', async () => {
   const [id] = await show('t');
   brain.lose = 'after';
   on('Pay the invoice'); await saying(/it may have been saved/, () => pick('t', 'h'));
@@ -143,7 +143,7 @@ test('RET changes a task in a draft: only what was changed is sent, and tags giv
   assert.deepEqual((await body(id)).tags, ['issue', 'mine', 'theirs']); assert.equal((await body(id)).scheduled, '2026-11-11');
 });
 
-test('a task draft that conflicts is kept; C-c C-c again puts it over what Brain has', async () => {
+test('a task draft that conflicts is kept; C-c C-c again puts it over what second-brain has', async () => {
   const [, , id] = await show('t');
   on('Write the report'); await keys('RET'); await until(() => cur() === draft(), 'the draft');
   Ed.insertText(draft(), 'Really: ', draft().text.indexOf('Write')); draft().modified = true;
@@ -185,15 +185,15 @@ test('a line of the draft that is no field of a task is said by its number', asy
   Ed.applyBufferEdits(draft(), [{ pos: at, del: 'repeat: +1w\n'.length, ins: '', target: at }]);
 });
 
-test('brain-task-add adds a task from Scheme, with the tags of brain-task-tags', async () => {
+test('second-brain-task-add adds a task from Scheme, with the tags of brain-task-tags', async () => {
   await start();
   scheme('(set! brain-task-tags "home")');
-  await command('brain-task-add', 'From Scheme', 'With text');
+  await command('second-brain-task-add', 'From Scheme', 'With text');
   scheme('(set! brain-task-tags "")');
   assert.deepEqual((await brain.titled('From Scheme'))[0].body, { title: 'From Scheme', tags: ['home', 'issue'], state: 'todo', text: 'With text' });
 });
 
-test('an agenda that is shown follows Brain, and leaves point on its task', { timeout: 30000 }, async () => {
+test('an agenda that is shown follows second-brain, and leaves point on its task', { timeout: 30000 }, async () => {
   const [id] = await show('t');
   on('Learn the cello');
   await brain.set(id, { title: 'Pay two invoices' });

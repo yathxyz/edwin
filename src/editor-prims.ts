@@ -1053,9 +1053,9 @@ Ed.freshBuffer = name => {
 const heldDraft = (b: EdBuffer) => !!b.brainNote && !b.brainNote.journal;
 function checkClose(b: EdBuffer, reviewed = false) {
   if (Ed.hooks.debuggerLayoutActive) signal('user-error', 'Debugger layout cannot close a buffer');
-  if (b.saving) signal('user-error', `${b.name}: ${b.brainNote ? 'Brain ' : ''}save in progress; not killing buffer`);
+  if (b.saving) signal('user-error', `${b.name}: ${b.brainNote ? 'second-brain ' : ''}save in progress; not killing buffer`);
   if (b.brainNote && Ed.lifecycleDirty(b) && !(reviewed && heldDraft(b)))
-    signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
+    signal('user-error', `${b.name}: unsaved second-brain draft; not killing buffer`);
 }
 const closing = new WeakSet<EdBuffer>();
 function closeBuffer(b: EdBuffer, check: () => void | boolean, verify?: () => boolean | Promise<boolean>, reviewed = false): SchemeValue | Promise<SchemeValue> {
@@ -3574,7 +3574,7 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
   let addNewline = false, noChanges = false;
   let destination: string | null = null;
   if (brainNote) {
-    if (opt) return signal('user-error', 'A Brain document cannot be saved as a file');
+    if (opt) return signal('user-error', 'A second-brain document cannot be saved as a file');
     write = { write: () => Brain.saveNote(b) };
   } else if (saveLocalBuffer && !opt) write = { write: () => { saveLocalBuffer(); return false; } };
   else if (shared && !saveAs) {
@@ -3846,7 +3846,7 @@ const modifiedBuffers = () => E.buffers.filter(b => !b.excerpt && !b.excerptList
 const modifiedFiles = () => modifiedBuffers().filter(b => b.file);
 function guardBrainDraftsOnExit() {
   const b = E.buffers.find(b => b.brainNote && (b.saving || Ed.lifecycleDirty(b) && !heldDraft(b)));
-  if (b) signal('user-error', `${b.name}: ${b.saving ? 'Brain save in progress' : 'unsaved Brain draft'}; not exiting`);
+  if (b) signal('user-error', `${b.name}: ${b.saving ? 'second-brain save in progress' : 'unsaved second-brain draft'}; not exiting`);
 }
 D('can-kill-emacs?', '', 'True when this host runs Edwin as a program that kill-emacs can end (the desktop shell); #f in a page.', () => bool(Ed.hooks.killEmacs));
 D('display-graphic-p', '&optional FRAME', 'True unless the selected frame is drawn on a character terminal.', () => bool(!(E.frame && E.frame.backend && E.frame.backend.tty)));
@@ -4003,7 +4003,7 @@ for (const [a, b] of [['bob?', 'bobp'], ['eob?', 'eobp'], ['bol?', 'bolp'], ['eo
   ['buffer-modified?', 'buffer-modified-p'], ['buffer?', 'bufferp'], ['keymap?', 'keymapp'], ['file-exists?', 'file-exists-p'], ['looking-at?', 'looking-at'],
   ['looking-back?', 'looking-back'], ['string-match?', 'string-match-p'], ['buffer-file-name', 'buffer-file-name']]) if (a !== b && L.fnOrNull(intern(b))) alias(a, b);
 D('buffer-file-name', '[buffer]', 'Name of the file BUFFER visits, or #f.', ([b]) => Ed.toBuffer(b === undefined ? false : b).file ?? false);
-D('brain-note-buffer?', '', 'Non-nil if the current buffer saves to brain rather than to a file.', () => !!cur().brainNote);
+D('brain-note-buffer?', '', 'Non-nil if the current buffer saves to second-brain rather than to a file.', () => !!cur().brainNote);
 D('buffer-read-only?', '[buffer]', '#t if BUFFER is read-only.', ([b]) => Ed.toBuffer(b === undefined ? false : b).readOnly);
 D('buffer-narrowed?', '', 'Is the current buffer restricted, even if the restriction spans its entire text?', () => !!cur().restriction);
 D('set-buffer-read-only!', 'flag [buffer]', 'Make the buffer read-only or not.', ([f, b]) => { Ed.toBuffer(b === undefined ? false : b).readOnly = truthy(f); return false; });

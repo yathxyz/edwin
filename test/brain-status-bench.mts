@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { installProgram, Transport } from './fake-brain.mts';
 import type { HeadlessEdwin } from './headless.mts';
 
-// Keys on the Brain dashboard (*Brain Status*, M-x brain-status) over ROWS synthetic tasks, from an in-process
+// Keys on the second-brain dashboard (*second-brain status*, M-x second-brain-status) over ROWS synthetic tasks, from an in-process
 // stand-in for second-brain: open, from M-x to the last row drawn; j between two task rows; and g
 // where one task changed, which reads every section again and installs it (the dashboard has no
 // refresh of one section). Each sample is key to idle,
@@ -29,7 +29,7 @@ installProgram(edwin, brain);
   (await import('node:vm')).runInThisContext(text, { filename });
 }
 const settle = async (pred: () => boolean) => { for (let i = 0; !pred(); i++) { assert.ok(i < 100000, `the dashboard answers: ${Ed.getBuffer("*Messages*").text.slice(-300)} sel=${E.sel?.buffer.name}`); await new Promise(r => setImmediate(r)); } };
-const NAME = '*Brain Status*', shown = () => { const d = Ed.getBuffer(NAME); return !!d?.text.includes(`Synthetic task ${rows - 1}`) && !d.text.includes('Refreshing'); };
+const NAME = '*second-brain status*', shown = () => { const d = Ed.getBuffer(NAME); return !!d?.text.includes(`Synthetic task ${rows - 1}`) && !d.text.includes('Refreshing'); };
 const sleepless = async () => { await Ed.whenIdle(); for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); await Ed.whenIdle(); };
 const samples = (xs: number[]) => { xs.sort((x, y) => x - y); return `${xs[xs.length >> 1].toFixed(2)} / ${xs[Math.floor(xs.length * 0.95)].toFixed(2)}`; };
 /* KEYS, or ACT when given, timed from the key to idle and CHECK. */
@@ -46,7 +46,7 @@ async function time(name: string, setup: () => void | Promise<void>, keys: strin
   console.log(`${mode}\tstatus\t${rows}\t${name}\t${samples(out)}`);
 }
 await time('open', () => { const d = Ed.getBuffer(NAME); if (d) L.call('kill-buffer', [d]); Ed.deleteOtherWindows(); }, '', shown,
-  () => { void Ed.callInteractively(L.intern('brain-status')); });
+  () => { void Ed.callInteractively(L.intern('second-brain-status')); });
 const b = Ed.getBuffer(NAME);
 Ed.selectWindow(Ed.windowFor(b)); E.current = b;
 const lines: string[] = b.text.split('\n'), first = lines.findIndex(l => l.includes('Synthetic task')) + 1, name = Number(/Synthetic task (\d+)/.exec(lines[first - 1])![1]);

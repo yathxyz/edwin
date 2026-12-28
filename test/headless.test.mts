@@ -23,7 +23,7 @@ test('boots into an empty Markdown *scratch* in Normal state with the shipped co
   assert.equal(b.text, '');
   assert.equal((globalThis as Globals).EvilCore.stateOf(b), 'normal');
   for (const name of ['emacs.scm', 'evil.scm', 'init.scm']) assert.ok(ed.Ed.getBuffer(name), name);
-  for (const c of ['markdown-todo-cycle', 'brain-task-schedule', 'brain-agenda', 'brain-task-add', 'dailies-goto-today', 'brain-node-find', 'markdown-cycle'])
+  for (const c of ['markdown-todo-cycle', 'second-brain-task-schedule', 'second-brain-agenda', 'second-brain-task-add', 'dailies-goto-today', 'second-brain-node-find', 'markdown-cycle'])
     assert.ok(ed.L.isCommand(ed.L.intern(c)), c);
 
   t.after(() => { b.text = ''; b.pt = 0; ed.Ed.clearUndo(b); ed.Ed.markSaved(b); });
@@ -1071,7 +1071,7 @@ test('no page objects exist in this process: the core reached none to boot (R4.1
   assert.equal(ed.eval('(selected-frame)'), false);
 });
 
-test('without a local process runner or edwind, Brain reports its transport options and local notes still work', async () => {
+test('without a local process runner or edwind, second-brain reports its transport options and local notes still work', async () => {
   const messages = (): string => ed.Ed.getBuffer('*Messages*').text;
   const said = async (what: string) => { for (let i = 0; i < 200 && !messages().includes(what); i++) await new Promise(r => setTimeout(r, 5)); assert.ok(messages().includes(what), what); };
   const lineAt = () => ed.text().split('\n')[ed.Ed.lineNoB(ed.E.current, ed.point()) - 1];
@@ -1091,7 +1091,7 @@ test('without a local process runner or edwind, Brain reports its transport opti
   const count = () => messages().split(unavailable).length, before = count();
   await ed.keys('SPC n r b');
   for (let i = 0; i < 200 && count() === before; i++) await new Promise(r => setTimeout(r, 5));
-  assert.equal(count(), before + 1, 'a note at point, and still no Brain transport');
+  assert.equal(count(), before + 1, 'a note at point, and still no second-brain transport');
   ed.Ed.setWindowBuffer(from);
   from.pt = from.text.indexOf('held.md');
   await ed.keys('RET');
@@ -1099,7 +1099,7 @@ test('without a local process runner or edwind, Brain reports its transport opti
   const dailyCalls = count();
   await ed.keys('SPC n r d t');
   for (let i = 0; i < 200 && count() === dailyCalls; i++) await new Promise(r => setTimeout(r, 5));
-  assert.equal(count(), dailyCalls + 1, 'a Brain daily needs the Brain transport');
+  assert.equal(count(), dailyCalls + 1, 'a second-brain daily needs the second-brain transport');
   assert.equal(ed.E.current.name, 'held.md', 'a failed visit leaves the current note alone');
   assert.ok(!ed.Ed.Store.list().some((f: string) => f.startsWith('daily/')), 'no local daily is created');
   const n = count();

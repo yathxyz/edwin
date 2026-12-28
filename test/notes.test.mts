@@ -179,7 +179,7 @@ test('R11.2 record shapes: file, heading, block and task fields the frontend rea
   c.close();
 });
 
-test('R11.3 link resolution: title, alias, path, case, Brain IDs and anchors; the shortest path wins an ambiguity', async () => {
+test('R11.3 link resolution: title, alias, path, case, second-brain IDs and anchors; the shortest path wins an ambiguity', async () => {
   const c = await client();
   const { files, links, backlinks } = await value(c, 'notes-links');
   assert.deepEqual(Object.keys(files).sort(), EXPECTED_FILES);
@@ -197,7 +197,7 @@ test('R11.3 link resolution: title, alias, path, case, Brain IDs and anchors; th
   assert.equal(from('alpha.md', 'https://example.net/docs').kind, 'url'); assert.equal(from('alpha.md', 'https://example.net/docs').dstFile, null);
   assert.equal(from('alpha.md', 'sub/alpha.md').kind, 'file'); assert.equal(from('alpha.md', 'sub/alpha.md').dstFile, 'sub/alpha.md');
   const beta = from('gamma/delta.md', 'brain:markdown-id:7d3e5c10-0000-4000-8000-000000000002');
-  assert.equal(beta.kind, 'brain'); assert.equal(beta.dstFile, 'beta.md', 'a Brain link to a Markdown front matter id');
+  assert.equal(beta.kind, 'brain'); assert.equal(beta.dstFile, 'beta.md', 'a second-brain link to a Markdown front matter id');
   assert.equal(from('gamma/delta.md', '../beta.md').dstFile, 'beta.md');
   assert.equal(from('gamma/delta.md', 'Alpha#^links').dstFile, 'alpha.md');
   assert.equal(from('cards/vocab.md', 'Beta#^b1').dstFile, 'beta.md');

@@ -267,19 +267,19 @@ show just one group:
 | `r:` | Recently visited files |
 | `f:` | Project files (`project-root`, or the default file inventory) |
 | `c:` | Commands, with their active key bindings |
-| `n:` | Documents of Brain |
-| `t:` | Brain tasks |
+| `n:` | Documents of second-brain |
+| `t:` | second-brain tasks |
 
 Use `C-n`/`C-p` (or the arrow keys) to move, `RET` to open or run, and `C-g` to cancel.
 The other pane previews the selected item without changing the tab's window tree or history.
-Brain results arrive separately and are omitted when Brain is unavailable.
+second-brain results arrive separately and are omitted when second-brain is unavailable.
 SSH recent files keep their full `/ssh:…` names. The project source lists SSH files in the
 background when `project-root` is remote or the current buffer visits a remote file or
 directory. Highlighting an unopened SSH file reads up to 64 KiB; `RET` visits it normally.
 
 The individual pickers still work: `M-x` for commands, `SPC b b` for buffers, `SPC f r` for
 recent files, `SPC p f` for background project-file search with live preview, `SPC p g` for
-project regexp hits with preview, and `SPC n r f` for documents of Brain. In candidate lists, type
+project regexp hits with preview, and `SPC n r f` for documents of second-brain. In candidate lists, type
 part of a name (`ff` can match `find-file`). Space-separated terms can appear in any order;
 matching characters are highlighted, and past picks get a recency and frequency boost. `SPC p g` still reads a
 regexp for searching file contents before offering the fuzzy hit picker.
@@ -296,7 +296,7 @@ With `prescient-persist-mode` on, saved picks are merged across tabs sharing bro
 or desktop processes sharing a state directory, so one editor cannot erase another's counts.
 
 Starting standalone Edwin without a file or piped input opens `*Edwin*`: recent files and projects,
-actions for the current project, Brain's agenda and next tasks when available, key hints and release
+actions for the current project, second-brain's agenda and next tasks when available, key hints and release
 highlights. `RET` runs the action at point, `1`–`9` open numbered items, and `q` goes to `*scratch*`.
 Scratch starts empty in Markdown mode; set `initial-major-mode` and `initial-scratch-message` in
 `init.scm` to customize it. The Keys section's **Getting started** entry has the Vim quick reference
@@ -485,9 +485,9 @@ What runs in such a frame belongs to the other machine, so it reaches only the f
 command line or drop on the window. It starts no program here, opens no links and does not read the clipboard. Versions up
 to 0.28.0 did not limit it: with those, attach only to a machine you trust with everything on this one.
 
-## Brain: documents and tasks
+## second-brain: documents and tasks
 
-Desktop Edwin asks Brain, the second brain, through the program **`second-brain`** on your `PATH`; nixpkgs does not package
+Desktop Edwin asks second-brain through the program **`second-brain`** on your `PATH`; nixpkgs does not package
 it. The address and the key are that program's own settings, and Edwin never reads the key. Edwin works without it, and
 without edwind. In a frame attached over ssh the program runs on neither side; see **Through edwind** below.
 
@@ -499,16 +499,16 @@ without edwind. In a frame attached over ssh the program runs on neither side; s
 (set! journal-hiding-tag "prv")                         ; the tag that hides new journal entries
 ```
 
-`M-x brain-whoami` shows whose key Brain is asked with, which hiding tags it sees, and which way Edwin asks. A program that
+`M-x second-brain-whoami` shows whose key second-brain is asked with, which hiding tags it sees, and which way Edwin asks. A program that
 an AI tool starts has `BRAIN_AGENT=1` in its environment, so `second-brain` in it acts with the agents' key and not
 with yours.
 
-Everything in Brain is a document with tags. A task is a document with the tag `issue`, a journal entry one with the tag
+Everything in second-brain is a document with tags. A task is a document with the tag `issue`, a journal entry one with the tag
 `journal`; every document can be found and opened, whatever its tags.
 
 | Key | Command |
 | --- | --- |
-| `SPC n r f` | Find a document by the beginnings of the words in its title, then by words in its text, and open it. A title Brain does not have starts a new one |
+| `SPC n r f` | Find a document by the beginnings of the words in its title, then by words in its text, and open it. A title second-brain does not have starts a new one |
 | `SPC n r i` | Insert a link to a document. A Visual selection is what is looked for, and stays as the words of the link |
 | `SPC n r b` | Show what links to the document at point, beside it; the window follows point |
 | `SPC n r d t` | Today's [journal entry](docs/markdown.md#links-notes-and-tasks) |
@@ -518,15 +518,15 @@ Everything in Brain is a document with tags. A task is a document with the tag `
 **A document** opens as Markdown, with its title, tags and other fields in the lines above the text. `C-x C-s` or `:w` sends
 only what you changed, together with what you had read. When somebody else changed something else meanwhile, both changes
 stay and Edwin says what the other one was. When you both changed the same thing, nothing is saved: the other window shows
-what Brain has now, and saving again puts yours over it. When no answer comes, Edwin says that it may have been saved;
-saving again is safe and never makes a second document. A file or an address that Brain knows opens to be read.
+what second-brain has now, and saving again puts yours over it. When no answer comes, Edwin says that it may have been saved;
+saving again is safe and never makes a second document. A file or an address that second-brain knows opens to be read.
 
-**A new document** starts from `note-capture-templates`, a list of `(KEY DESCRIPTION TEXT TAGS)`, and is in Brain after its
-first save. It has the tags of its template and those of `brain-note-tags`. `M-x brain-new-note` starts an empty one.
+**A new document** starts from `note-capture-templates`, a list of `(KEY DESCRIPTION TEXT TAGS)`, and is in second-brain after its
+first save. It has the tags of its template and those of `brain-note-tags`. `M-x second-brain-new-note` starts an empty one.
 
 **A link** is `[words](id:ID)`. `RET` on it opens the document.
 
-`M-x brain-status` opens a dashboard: whose key it is, today's agenda with what is overdue, the next and the waiting tasks,
+`M-x second-brain-status` opens a dashboard: whose key it is, today's agenda with what is overdue, the next and the waiting tasks,
 what was changed last, and what was done last. `TAB` folds a section, `g` reads it again, `?` lists the keys. They work in
 Evil Motion state and in Emacs.
 
@@ -540,7 +540,7 @@ Evil Motion state and in Emacs.
 | `o`, `l` | Follow an outgoing link or list backlinks |
 | `u`, `q` | Undo the last change to a task made here, or quit the window |
 
-All actions are also `M-x brain-status-*` commands. The keys for a task apply to every task in the region or Visual
+All actions are also `M-x second-brain-status-*` commands. The keys for a task apply to every task in the region or Visual
 selection. `u` refuses when somebody changed the same thing since; it does not take back a new task.
 A section that could not be read shows why and keeps its rows. A draft that is not saved keeps Edwin from exiting without
 a question.

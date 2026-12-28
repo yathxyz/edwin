@@ -1,4 +1,4 @@
-// The real editor and Brain client, with an in-memory filesystem and no external program.
+// The real editor and second-brain client, with an in-memory filesystem and no external program.
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
@@ -67,7 +67,7 @@ function show(recent: string[]) {
 }
 async function key(k: string) { Ed.feedKey(k); await Ed.whenIdle(); }
 
-test('saved visits render immediately without a directory scan; Enter and digits open files even while Brain answers', async () => {
+test('saved visits render immediately without a directory scan; Enter and digits open files even while second-brain answers', async () => {
   const pending = Promise.withResolvers<ProgramResult>();
   agenda = pending.promise;
   const from = calls.length, previousScans = scans;
@@ -77,8 +77,8 @@ test('saved visits render immediately without a directory scan; Enter and digits
   assert.equal(screen.modified, false);
   assert.match(screen.text, /Recent files\n  1\. alpha\/deep\/first\.txt\n  2\. alpha\/older\.txt\n  3\. beta\/last\.txt/);
   assert.match(screen.text, /Recent projects\n  4\. alpha\/\n  5\. beta\//);
-  assert.doesNotMatch(screen.text, /deleted|unvisited|Today's Brain/);
-  assert.match(screen.text, /Brain agenda unavailable\./);
+  assert.doesNotMatch(screen.text, /deleted|unvisited|Today's second-brain/);
+  assert.match(screen.text, /second-brain agenda unavailable\./);
   const point = screen.pt;
   await key('RET');
   assert.equal(E.current.file, '/w/alpha/deep/first.txt');
@@ -92,8 +92,8 @@ test('saved visits render immediately without a directory scan; Enter and digits
   await setImmediate();
   assert.equal(E.current.file, '/w/alpha/older.txt', 'a late agenda must not steal focus');
   assert.equal(screen.pt, point);
-  assert.match(screen.text, /Today's Brain agenda\n  6\. Pay the invoice/);
-  assert.match(screen.text, /Next Brain tasks\n  7\. Prepare tomorrow/);
+  assert.match(screen.text, /Today's second-brain agenda\n  6\. Pay the invoice/);
+  assert.match(screen.text, /Next second-brain tasks\n  7\. Prepare tomorrow/);
   assert.equal(screen.text.match(/Pay the invoice/g)?.length, 1);
   assert.doesNotMatch(screen.text, /Forgotten/, 'what is overdue is for the agenda');
   assert.equal(calls.length, from + 1); assert.deepEqual([calls[from].program, calls[from].input, calls[from].timeout], ['second-brain', null, 1000]);
@@ -118,8 +118,8 @@ test('Enter on a recent project opens the scoped project picker and visits the s
   assert.equal(E.current.file, '/w/beta/last.txt');
   assert.equal(E.current.text, 'Last file\n');
   await setImmediate();
-  assert.match(screen.text, /^Brain agenda unavailable\.$/m);
-  assert.doesNotMatch(screen.text, /Today's Brain agenda|Next Brain tasks/);
+  assert.match(screen.text, /^second-brain agenda unavailable\.$/m);
+  assert.doesNotMatch(screen.text, /Today's second-brain agenda|Next second-brain tasks/);
   L.set('project-root', false);
 });
 
@@ -139,13 +139,13 @@ test('SPC p p lists the projects of the recent files but the current one, the la
   finally { L.set('project-root', false); }
 });
 
-test('an empty available agenda is distinct from an unavailable Brain', async () => {
+test('an empty available agenda is distinct from an unavailable second-brain', async () => {
   agenda = Promise.resolve(none);
   const screen = show([]);
   assert.match(screen.text, /Recent files\n  \(none yet\)/);
   assert.match(screen.text, /Recent projects\n  \(none yet\)/);
   await setImmediate();
-  assert.match(screen.text, /Today's Brain agenda\n  \(nothing scheduled\)/);
+  assert.match(screen.text, /Today's second-brain agenda\n  \(nothing scheduled\)/);
   await key('q');
   assert.equal(E.current.name, '*scratch*');
 });
@@ -162,7 +162,7 @@ test('startup respects user init opt-out and never replaces an already selected 
   assert.equal(EdStartScreen.show(), false);
   assert.equal(E.current, open);
   await setImmediate();
-  assert.equal(calls.length, from, 'a skipped start screen does not query Brain');
+  assert.equal(calls.length, from, 'a skipped start screen does not query second-brain');
 });
 
 test('recent projects open their own tabs and reuse a project tab without reopening the picker', async () => {
@@ -206,17 +206,17 @@ test('project rows use the working directory repository and are interactive', as
   }
 });
 
-test('Scheme sections can move Brain above a custom command without moving point off that command', async () => {
+test('Scheme sections can move second-brain above a custom command without moving point off that command', async () => {
   const original = L.get('edwin-start-screen-sections'), pending = Promise.withResolvers<ProgramResult>();
   agenda = pending.promise;
   L.evalText(`(set! edwin-start-screen-sections '(brain ("Workspace" ("Scratch" edwin-start-screen-scratch)) keys))`);
   try {
     const screen = show([]);
-    assert.match(screen.text, /Brain agenda unavailable\.\n\nWorkspace\n  Scratch\n\nKeys/);
+    assert.match(screen.text, /second-brain agenda unavailable\.\n\nWorkspace\n  Scratch\n\nKeys/);
     assert.doesNotMatch(screen.text, /Recent files/);
     pending.resolve(tasks());
     await setImmediate();
-    assert.match(screen.text, /Next Brain tasks\n  2\. Prepare tomorrow\n\nWorkspace/);
+    assert.match(screen.text, /Next second-brain tasks\n  2\. Prepare tomorrow\n\nWorkspace/);
     await key('RET');
     assert.equal(E.current.name, '*scratch*');
   } finally {

@@ -19,11 +19,11 @@ test('today is a local draft: a blank save makes nothing, the first real one mak
   assert.equal(b.text, ''); assert.equal(b.modified, false); assert.equal(b.evilState, 'insert'); assert.match(b.name, /private/);
   await type(' '); await saying(/Write some text before saving/, () => keys('C-x C-s'));
   assert.equal(brain.writes.length, 0);
-  await type('Evening.'); await saying(/Saved in Brain: journal 2026-11-10\n/, () => keys('C-x C-s'));
+  await type('Evening.'); await saying(/Saved in second-brain: journal 2026-11-10\n/, () => keys('C-x C-s'));
   const { id } = b.brainNote, tz = (lastSave().body as { journal: { tz: string } }).journal.tz;
   assert.ok(tz);
   assert.deepEqual(await body(id), { title: '2026-11-10', tags: ['journal', 'prv'], text: ' Evening.', journal: { date: '2026-11-10', tz } });
-  await type(' More.'); await saying(/Saved in Brain/, () => keys('C-x C-s'));
+  await type(' More.'); await saying(/Saved in second-brain/, () => keys('C-x C-s'));
   assert.deepEqual(lastSave().set, { text: ' Evening. More.' });
   assert.ok(!cur().text.includes('---'), 'an entry shows its text alone');
 });
@@ -33,7 +33,7 @@ test('an entry opens at its end; the days before and after it with an entry are 
   const b = await goto('2026-10-20');
   assert.equal(b.brainNote.id, ids[1]); assert.equal(b.pt, 'Second.'.length); assert.equal(b.modified, false);
   await keys('ESC [ d'); await day('2026-10-01');
-  await saying(/No previous Brain journal entry/, () => keys('ESC [ d'));
+  await saying(/No previous second-brain journal entry/, () => keys('ESC [ d'));
   await keys('ESC ] d'); await day('2026-10-20'); await keys('ESC ] d'); await day('2026-11-02');
 });
 
@@ -56,7 +56,7 @@ test('a first save whose answer was lost makes no second entry', async () => {
   await goto('2026-10-20'); await type('Once.');
   brain.lose = 'after';
   await saying(/may have been saved/, () => keys('C-x C-s'));
-  await saying(/Saved in Brain: journal/, () => keys('C-x C-s'));
+  await saying(/Saved in second-brain: journal/, () => keys('C-x C-s'));
   assert.equal((await brain.titled('2026-10-20')).length, 1);
 });
 
@@ -66,7 +66,7 @@ test('a first save whose answer was lost can be taken back', async () => {
   brain.lose = 'after';
   await saying(/may have been saved/, () => keys('C-x C-s'));
   Ed.applyBufferEdits(b, [{ pos: 0, del: b.text.length, ins: '', target: 0 }]);
-  await saying(/Saved in Brain: journal/, () => keys('C-x C-s'));
+  await saying(/Saved in second-brain: journal/, () => keys('C-x C-s'));
   assert.equal((await body(b.brainNote.id)).text ?? '', '');
 });
 
@@ -82,21 +82,21 @@ test('an entry that is open is read-only, and one that lost its hiding tag is no
   assert.equal((await body(id)).text, 'Hidden.');
 });
 
-test('a conflict shows what Brain has beside the entry, kept out of the clipboard and the other buffers', async () => {
+test('a conflict shows what second-brain has beside the entry, kept out of the clipboard and the other buffers', async () => {
   const [id] = await start(entry('2026-10-20', 'Base.'));
   const b = await goto('2026-10-20'); await type(' Mine.');
   await brain.set(id, { text: 'Theirs.' });
   await saying(/Changed there meanwhile: the text/, () => keys('C-x C-s'));
   const shown = Ed.windowList().map((w: { buffer: { text: string } }) => w.buffer).find((x: unknown) => x !== b);
   assert.equal(shown.text, 'Theirs.'); assert.equal(shown.readOnly, true); assert.ok(shown.brainJournalComparison);
-  await saying(/Saved in Brain/, save); assert.equal((await body(id)).text, 'Base. Mine.');
+  await saying(/Saved in second-brain/, save); assert.equal((await body(id)).text, 'Base. Mine.');
 });
 
 test('a hiding tag that hides nothing for the key stops the save before anything is sent', { skip: !!brain.program }, async () => {
   await start();
   await goto('2026-10-20'); await type('Private.');
   brain.fake.hiding = {};
-  try { await saying(/prv hides nothing for this Brain key; nothing was sent/, () => keys('C-x C-s')); } finally { brain.fake.hiding = { prv: { seals: false }, log: { seals: false } }; }
+  try { await saying(/prv hides nothing for this second-brain key; nothing was sent/, () => keys('C-x C-s')); } finally { brain.fake.hiding = { prv: { seals: false }, log: { seals: false } }; }
   assert.equal(brain.writes.length, 0);
 });
 
@@ -104,7 +104,7 @@ test('journal-hiding-tag #f writes open entries', async () => {
   await start();
   scheme('(set! journal-hiding-tag #f)');
   try {
-    await goto('2026-10-20'); await type('For all.'); await saying(/Saved in Brain/, () => keys('C-x C-s'));
+    await goto('2026-10-20'); await type('For all.'); await saying(/Saved in second-brain/, () => keys('C-x C-s'));
     assert.deepEqual(lastSave().body.tags, ['journal']);
   } finally { scheme('(set! journal-hiding-tag "prv")'); }
 });
@@ -112,11 +112,11 @@ test('journal-hiding-tag #f writes open entries', async () => {
 test('a document, a link and a task made from an entry inherit its hiding tags', async () => {
   await start(entry('2026-10-20', 'About bulbs'));
   const b = await goto('2026-10-20');
-  await keys('ESC'); await command('brain-new-note', 'From the journal');
+  await keys('ESC'); await command('second-brain-new-note', 'From the journal');
   await until(() => cur().brainNote && !cur().brainNote.journal, 'the draft');
   assert.match(cur().text, /\ntags: note prv\n/);
   Ed.setWindowBuffer(b); b.pt = 6;
-  await keys('v e'); Ed.deferCommand(() => Ed.callInteractively(L.intern('brain-node-insert')));
+  await keys('v e'); Ed.deferCommand(() => Ed.callInteractively(L.intern('second-brain-node-insert')));
   await until(() => E.mini, 'the title');
   assert.match(E.mini.prompt, /inherits hiding tags prv/); assert.equal(brain.reads.filter(r => r.path.includes('title=')).length, 0);
   await type('Bulbs\n');

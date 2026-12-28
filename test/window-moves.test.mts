@@ -56,7 +56,7 @@ test('the four keys mean the same in every kind of buffer', () => {
   };
   const want: Record<string, string> = { 'C-h': 'windmove-left', 'C-j': 'windmove-down', 'C-k': 'windmove-up', 'C-l': 'windmove-right' };
   const modes = Object.keys(Ed.MODE_NAMES).filter(m => m !== 'minibuffer-mode');
-  assert.ok(modes.includes('special-mode') && modes.includes('brain-agenda-mode') && modes.includes('dired-mode'), modes.join(' '));
+  assert.ok(modes.includes('special-mode') && modes.includes('second-brain-agenda-mode') && modes.includes('dired-mode'), modes.join(' '));
   const b = Ed.getBufferCreate('kinds');
   Ed.setWindowBuffer(b);
   for (const mode of modes) for (const state of ['normal', 'visual', 'motion']) {

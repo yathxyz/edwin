@@ -50,7 +50,7 @@ function memoryNote(args: Readonly<Record<string, unknown>>): { title: string; t
 }
 
 function memoryTitles(value: unknown): string {
-  if (!record(value) || !Array.isArray(value.found)) throw new Error('Brain search returned no list');
+  if (!record(value) || !Array.isArray(value.found)) throw new Error('second-brain search returned no list');
   return value.found.slice(0, SEARCH_LIMIT).flatMap(r => record(r) && typeof r.title === 'string' ? [r.title.slice(0, TITLE_LIMIT)] : [])
     .join('\n') || 'No matches.';
 }
@@ -61,9 +61,9 @@ function brainIdentity(value: unknown): string {
   const words = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 64 && v.every(tag => text(tag, 200));
   if (!record(value) || !record(value.key) || !text(value.key.name, 200) || !value.key.name
       || !record(value.hiding) || !words(Object.keys(value.hiding)) || !words(value.does_not_see))
-    throw new Error('Brain did not identify this key and what it sees');
+    throw new Error('second-brain did not identify this key and what it sees');
   const { name, sees = [] } = value.key;
-  if (!words(sees)) throw new Error('Brain did not identify this key and what it sees');
+  if (!words(sees)) throw new Error('second-brain did not identify this key and what it sees');
   return JSON.stringify({ name, sees: [...sees].sort(), hiding: Object.keys(value.hiding).sort(), does_not_see: [...value.does_not_see].sort() });
 }
 
@@ -74,7 +74,7 @@ export function brainMemoryPlan<T extends BrainMemoryTarget>(target: () => T,
     ask: (target: T, path: string, body: Record<string, unknown> | undefined, signal: BrainMemorySignal) => Promise<unknown>): BrainMemoryAdapter['plan'] {
   return async (op, args, signal) => {
     const to = target(), approved = JSON.stringify(to);
-    const unchanged = () => { if (JSON.stringify(target()) !== approved) throw new Error('The approved Brain recipient or configuration changed'); };
+    const unchanged = () => { if (JSON.stringify(target()) !== approved) throw new Error('The approved second-brain recipient or configuration changed'); };
     const tags = [...new Set(['note', ...to.tags])];
     const note = op === 'add' ? { id: crypto.randomUUID(), body: { ...memoryNote(args), tags } } : undefined;
     const route = note ? '/v1/save' : '/v1/find';
@@ -83,19 +83,19 @@ export function brainMemoryPlan<T extends BrainMemoryTarget>(target: () => T,
     const identity = await who(signal);
     unchanged();
     return {
-      preview: `Separate Brain recipient: ${to.recipient}${route}\nBrain identity: ${identity}\n`
+      preview: `Separate second-brain recipient: ${to.recipient}${route}\nBrain identity: ${identity}\n`
         + (note ? `Save a note (tags: ${JSON.stringify(tags)}).\n` : 'Search memory (up to five titles).\n'),
       async check(signal) {
         unchanged();
         const now = await who(signal);
         unchanged();
-        if (now !== identity) throw new Error('The approved Brain identity changed');
+        if (now !== identity) throw new Error('The approved second-brain identity changed');
       },
       async run(signal) {
         unchanged();
         const reply = await ask(to, path, note, signal);
         if (!note) return memoryTitles(reply);
-        if (!record(reply) || reply.id !== note.id) throw new Error('Brain did not confirm the note');
+        if (!record(reply) || reply.id !== note.id) throw new Error('second-brain did not confirm the note');
         return 'Memory note created.';
       },
     };

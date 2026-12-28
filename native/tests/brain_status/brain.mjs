@@ -1,5 +1,5 @@
 // The second-brain program in a terminal test: the stand-in of test/fake-brain.mts, kept in a file between requests.
-// Copied into each test's private directory. No real Brain is started.
+// Copied into each test's private directory. No real second-brain is started.
 import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { FakeBrain } from './fake-brain.mts';
 

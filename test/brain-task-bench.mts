@@ -17,7 +17,7 @@ const brain = Object.assign(new Transport(), { program: undefined });
 for (let i = 0; i < 200; i++) await brain.add({ title: `Synthetic task ${i}`, tags: ['issue', 'x', 'y'], text: 'Its text.\n\nMore of it.\n',
   state: 'todo', priority: 'B', due: '2026-11-12', scheduled: '2026-11-11T10:00', waiting_on: 'someone' });
 installProgram(edwin, brain);
-await Ed.callWithEditorIO(L.intern('brain-agenda'), ['t']);
+await Ed.callWithEditorIO(L.intern('second-brain-agenda'), ['t']);
 await Ed.whenIdle(); Ed.render();
 const agenda = Ed.getBuffer('*Agenda*'), shown = Ed.windowFor(agenda);
 assert.ok(shown, 'the agenda is shown');

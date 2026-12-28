@@ -1,4 +1,4 @@
-// Brain in a frame attached to edwind, which asks the service with a key of its own: a real edwind between a real
+// second-brain in a frame attached to edwind, which asks the service with a key of its own: a real edwind between a real
 // frame and the stand-in for second-brain. The commands are those of the desktop and are tested there
 // (brain-documents, brain-tasks, brain-journal); here is that each kind of request gets through and comes back.
 import assert from 'node:assert/strict';
@@ -35,7 +35,7 @@ for (const mode of ['direct', 'gen'] as const) test(`documents, tasks and the jo
 
   const append = (b: Edwin, s: string) => { b.pt = b.text.length; Ed.insertText(b, s); };
 
-  await run('brain-node-find', id);
+  await run('second-brain-node-find', id);
   const b = E.current;
   assert.equal(b.brainNote.id, id); assert.match(b.text, /^---\ntitle: A lantern\ntags: note prv\n---\n\nIts glass is green\.\n$/);
   append(b, 'And cracked.\n');
@@ -47,16 +47,16 @@ for (const mode of ['direct', 'gen'] as const) test(`documents, tasks and the jo
   assert.ok(Ed.windowList().some((w: { buffer: { text: string } }) => w.buffer.text.includes('Theirs.')), 'both texts are shown');
   await run('save-buffer'); assert.match(String((await body(id)).text), /Mine\.\n$/);
 
-  await run('brain-new-note', 'A second lamp');
+  await run('second-brain-new-note', 'A second lamp');
   await run('save-buffer');
   assert.deepEqual((await brain.titled('A second lamp'))[0].body.tags, ['note', 'prv'], 'with the tags edwind has for new documents');
 
-  await run('brain-task-add', 'Clean the glass');
+  await run('second-brain-task-add', 'Clean the glass');
   const [task] = await brain.titled('Clean the glass');
   assert.deepEqual(task.body.tags, ['issue'], 'a task is open to the agents');
-  await run('brain-agenda', 't');
+  await run('second-brain-agenda', 't');
   await until(() => E.current.name === '*Agenda*' && /Clean the glass/.test(E.current.text), 'the agenda');
-  await run('brain-task-state', 'done', task.id);
+  await run('second-brain-task-state', 'done', task.id);
   assert.equal((await body(task.id)).state, 'done'); assert.ok((await body(task.id)).resolved);
 
   await run('dailies-goto-date', '2026-10-20');
@@ -66,7 +66,7 @@ for (const mode of ['direct', 'gen'] as const) test(`documents, tasks and the jo
   await run('save-buffer');
   assert.deepEqual((await brain.titled('2026-10-20'))[0].body.tags, ['journal', 'prv']);
 
-  await assert.rejects(run('brain-node-find', crypto.randomUUID()), /there is no /);
+  await assert.rejects(run('second-brain-node-find', crypto.randomUUID()), /there is no /);
   brain.lose = 'after';
   append(j, ' Still.');
   await assert.rejects(run('save-buffer'), /may have been saved/); assert.equal(j.modified, true);

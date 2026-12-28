@@ -1058,7 +1058,7 @@ interface EdBuffer extends SchemeForeign {
   brainJournalComparison?: BrainJournalDraft;
   agenda?: unknown;
   _balx?: unknown;
-  /* brain.ts: the task being written in the buffer (brain-task-capture) */
+  /* brain.ts: the task being written in the buffer (second-brain-task-capture) */
   capture?: { journal?: BrainJournalDraft };
   /* ai.ts */
   _avail?: unknown;
@@ -1657,7 +1657,7 @@ interface EdHooks {
   /* The owner of a locally retained file journal (native standalone only). */
   retainedHistory?: (b: EdBuffer) => EdHistoryOwner | null;
   bufferKilled?: (b: EdBuffer) => void;
-  /* brain.ts: Edwin may have changed Brain; brain-status.ts reads its dashboard again. */
+  /* brain.ts: Edwin may have changed second-brain; brain-status.ts reads its dashboard again. */
   brainChanged?: () => void;
   /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
   checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
@@ -3282,7 +3282,7 @@ interface EdModuleExports {
   [name: string]: unknown;
 }
 /* brain.ts, as Markdown follows links with it: open a document by its reference, and the reference of the one
-   with a title or name (null with none, and where there is no Brain to ask). */
+   with a title or name (null with none, and where there is no second-brain to ask). */
 interface BrainApi {
   open(ref: string, active?: () => boolean): Promise<EdBuffer | false>;
   noteTitled(title: string): Promise<string | null>;

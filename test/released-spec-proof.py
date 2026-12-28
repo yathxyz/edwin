@@ -292,7 +292,7 @@ if (method, path) == ("POST", "/v1/save"):
 elif path.startswith("/v1/changes?"):
     answer = {"upto": 2, "changes": []}
 elif path == "/v1/show/proof-note":
-    answer = dict(note, body={"title": note["title"], "text": "Canned note body opened from Brain"}, links=[], linked_by=[], thread=[])
+    answer = dict(note, body={"title": note["title"], "text": "Canned note body opened from second-brain"}, links=[], linked_by=[], thread=[])
 elif path.startswith("/v1/find?") and "tag=issue" in path:
     answer = {"found": [] if closed.exists() else [task]}
 elif path.startswith("/v1/find?title=release%20needle"):
@@ -314,7 +314,7 @@ def brain_proof(binary):
 
 def check_brain(binary, root, env, init):
     program = fake_brain(root)
-    (root / "brain-probe.txt").write_text("Brain proof buffer\n")
+    (root / "brain-probe.txt").write_text("second-brain proof buffer\n")
     init.write_text(f"(set! brain-program {json.dumps(str(program))})\n")
     trace = root / "brain-exec.trace"
     log = root / "brain-requests.jsonl"
@@ -326,7 +326,7 @@ def check_brain(binary, root, env, init):
     try:
         with terminal(binary, root, env, "brain-probe.txt", exec_trace=trace) as tty:
             tty.wait(DRAWN)
-            tty.wait(b"all open tasks", tty.send(b"\x1bxbrain-agenda\r"))
+            tty.wait(b"all open tasks", tty.send(b"\x1bxsecond-brain-agenda\r"))
             agenda, end = tty.wait(b"Canned agenda task", tty.send(b"a"))
             tty.wait(DRAWN, end)
             asked = [path for method, path, _ in calls() if method == "GET"]
@@ -343,13 +343,13 @@ def check_brain(binary, root, env, init):
             observed.append(f"task-done save={saves[0]!r}, screen={done!r}")
 
             before = len(calls())
-            tty.wait(b"Document: ", tty.send(b"\x1bxbrain-node-find\r"))
+            tty.wait(b"Document: ", tty.send(b"\x1bxsecond-brain-node-find\r"))
             # The terminal highlights the query words with SGR in the candidate.
             sgr = rb"(?:\x1b\[[0-9;]*m)*"
             candidate = sgr.join((b"Canned ", b"release", b" ", b"needle", b" result"))
             found, end = tty.wait(candidate, tty.send(b"release needle"))
             tty.wait(DRAWN, end)
-            body, end = tty.wait(b"Canned note body opened from Brain", tty.send(b"\r"))
+            body, end = tty.wait(b"Canned note body opened from second-brain", tty.send(b"\r"))
             tty.wait(DRAWN, end)
             queried = [path for _, path, _ in calls()[before:]]
             require(any(path.startswith("/v1/find?title=release%20needle") for path in queried)
@@ -372,7 +372,7 @@ def check_brain(binary, root, env, init):
 
 def idle_info(binary):
     startup, rss, pss, threads = [], [], [], []
-    start_text = b"Brain agenda unavailable."
+    start_text = b"second-brain agenda unavailable."
     for sample in range(1, IDLE_RUNS + 1):
         try:
             with fresh_home() as (root, env, _), terminal(binary, root, env) as tty:

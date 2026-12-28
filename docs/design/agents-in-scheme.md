@@ -102,7 +102,7 @@ receives sids as authority, request options, URLs to open, or credentials.
 | One client neither reads nor steers another client's session | Server commands ignore the client (`install` passes `_c`). `*Agent: SID*` buffers, drafts, `ai-chat-view-list` and `ai-chat-reopen-view` are daemon-wide, and `notify` sends pending-request titles to every frame. `editor-job-cancel` cancels any listed job. | The owner is the daemon-issued writer (`Client.cid`). It survives a resume, and `writer_replaced` retires the old connection. Sessions started through Edwin, their drafts, transcript buffers (named per owner) and chat views record that owner. Other writers get `not-owner` and are not notified. CLI connections never steer. |
 | Cancel works while Scheme runs or is redefined | Cancel is a TS command bound in the transcript map. | Cancel dispatch stays host code (`agent-act` → `epochs/E/cancel`, `editor-job-cancel` scoped to its owner). `list-jobs c` and `C-g` reach it without calling user Scheme. The Scheme command is only a wrapper. A direct-mode loop that monopolises the frame thread cannot be interrupted mid-allocation (row 23), so the frame cannot dispatch while it spins. When attached, the owner can still cancel from another connection, and the hub's own timeout still applies. Standalone has one process: `C-g` between generator steps works, but a spinning direct-mode loop blocks cancel until it returns. |
 
-Credentials follow the notes design. A Brain or model client signs in by
+Credentials follow the notes design. A second-brain or model client signs in by
 default. A narrow token is selected only by a new, dedicated host environment
 variable, which does not exist yet. Today `edit.json` selects `tokenFile`
 and there is no sign-in path (PR 0). Scheme, frame options and prompts cannot
@@ -167,7 +167,7 @@ select or see either credential.
 | Runtime | Routing and lifecycle |
 |---|---|
 | Standalone desktop | `installStandaloneAgentHub` runs both owners in process. The owner is the local editor; one writer. Plain chat and gptel use `H.localAi`. Same Scheme commands; handles never leave the process. |
-| Attached desktop | Edwind owns the hub connection, the store and the chat logs. `caps.agentHub.steer` gates steering. Handles are per connection; a reconnect re-issues them, and `writer_replaced` retires the old ones. Brain sign-in or the token is the daemon's own. |
+| Attached desktop | Edwind owns the hub connection, the store and the chat logs. `caps.agentHub.steer` gates steering. Handles are per connection; a reconnect re-issues them, and `writer_replaced` retires the old ones. second-brain sign-in or the token is the daemon's own. |
 | Browser and Workbench | Workbench cards are browser frames attached to edwind (`console/index.html`, `Ed.bootServed`) and follow the attached rules. Each card is its own frame, so it gets its own handles and drafts view. Closing a card disposes its watches, not the draft. A browser without edwind has no hub. Its gptel backends (`window.claude`, `mcp`, stored keys) stay page-host code, and only command definitions move. |
 
 ## Delivery
@@ -196,7 +196,7 @@ synthetic sessions and mock ACP agents only.
 |---|---|
 | Who owns hub sessions started outside Edwin? | The daemon owner. List them read-only to every frame of that daemon, and allow steering only from a frame after a fresh-input claim. The claim then binds them to that writer. |
 | Can Scheme automation ever send a prompt or answer a request? | No, not in this move. Sending needs fresh typed input in the frame that displays the target. Revisit only with an explicit per-session grant that the host reviews. |
-| How does the hub learn the Brain/model sign-in? | Host configuration outside Scheme (PR 0). Keep `tokenFile` only behind the new environment variable. Until the hub accepts sign-in, steering is off by default and says why; the hub change is a dependency, not a Scheme API. |
+| How does the hub learn the second-brain/model sign-in? | Host configuration outside Scheme (PR 0). Keep `tokenFile` only behind the new environment variable. Until the hub accepts sign-in, steering is off by default and says why; the hub change is a dependency, not a Scheme API. |
 | What replaces the host-page RPC contract in steps.md? | Keep `Ed.agentSessions.rpc` for trusted page JS, owner-checked on the server. The presentation commands it reaches (`agent-session-toggle-fold` etc.) become Scheme commands with the same arguments and results, so a Workbench card needs no change. |
 | Do multi-target drafts survive? | Yes. Each target is added by its own displayed handle or a fresh-input target review, and is rechecked per epoch at send. |
 | Should span computation move to Scheme too? | No. Rendering and spans stay with `Transcript`, which is bounded, cached and patch-based. Scheme lays out folds and navigation over pages. Revisit only if a measured redraw stays under 16 ms in generator mode. |

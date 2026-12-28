@@ -19,10 +19,10 @@ const provider = http.createServer(async (req, res) => {
   const previous = openAI ? (last?.role === 'tool' ? last : null) : (Array.isArray(last?.content)
     ? last.content.find((p: Msg) => p.type === 'tool_result') : null);
   const name = route.includes('edit') ? 'edit_buffer' : route.includes('read-source') ? 'read_buffer'
-    : route.includes('memory-add') ? 'brain-add' : route.includes('memory') ? 'brain-search' : 'tally';
+    : route.includes('memory-add') ? 'second-brain-add' : route.includes('memory') ? 'second-brain-search' : 'tally';
   const args = name === 'edit_buffer' ? { name: 'target.txt', old: 'Before', new: 'After' }
-    : name === 'read_buffer' ? { name: 'other.txt' } : name === 'brain-add' ? { title: 'Trip', body: 'Pack a map.' }
-    : name === 'brain-search' ? { query: 'weekend plans' } : route.includes('invalid') ? { text: 7 } : { text: 'alpha beta' };
+    : name === 'read_buffer' ? { name: 'other.txt' } : name === 'second-brain-add' ? { title: 'Trip', body: 'Pack a map.' }
+    : name === 'second-brain-search' ? { query: 'weekend plans' } : route.includes('invalid') ? { text: 7 } : { text: 'alpha beta' };
   const id = `call_${streams.length}`;
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   if (openAI) {
@@ -193,7 +193,7 @@ test('write approval is exact, frame-owned and invalidated by a change then undo
   } finally { frame.close(); cli.close(); }
 });
 
-test('Brain calls are separately reviewed against the service; only approved requests reach its adapter', async () => {
+test('second-brain calls are separately reviewed against the service; only approved requests reach its adapter', async () => {
   const frame = await connect('frame'), cli = await connect();
   try {
     for (const [operation, approved] of [['search', false], ['search', true], ['add', false], ['add', true]] as const) {
@@ -209,7 +209,7 @@ test('Brain calls are separately reviewed against the service; only approved req
       const rid = frame.newRid();
       frame.send({ t: 'call', cmd: 'ai-review-tool', rid, ctx: {} });
       const ask = await frame.next(m => m.t === 'ask' && m.rid === rid);
-      assert.match(ask.preview, /Brain identity: \{"name":"fixture-agent","sees":\["prv"\]/);
+      assert.match(ask.preview, /second-brain identity: \{"name":"fixture-agent","sees":\["prv"\]/);
       if (operation === 'search') {
         assert.match(ask.preview, /https:\/\/brain\.invalid\/v1\/find/);
         assert.match(ask.preview, /weekend plans/);

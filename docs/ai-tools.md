@@ -64,14 +64,14 @@ restarts. Turning the setting on does not approve a call: read the complete
 code in the review and decline if you do not trust it. No tool runs when the
 full review does not fit the review budget.
 
-## Enable Brain explicitly
+## Enable second-brain explicitly
 
 In standalone desktop Edwin, set `brain` in `edit.json`: `{"url": "https://brain.example", "credential":
 "brain-key", "noteTags": []}`. The credential is the name of a file under `CREDENTIALS_DIRECTORY` with the key of
 your agents: these tools never use your own sign-in. An attached frame uses the `brain` of its edwind, which has the same
 fields. A saved note gets the tag `note` and those in `noteTags`.
 Paste this after the example above. It adds **search only**. Every search shows the
-separate Brain recipient, the key's name and what it can see, and the query in `ai-review-tool`. To also offer to save
+separate second-brain recipient, the key's name and what it can see, and the query in `ai-review-tool`. To also offer to save
 memory notes, replace
 `(list (car (ai-brain-tools)))` with `(ai-brain-tools)`; each note needs its own
 approval. Do not offer these tools to an unattended timer: no frame means no
@@ -79,7 +79,7 @@ service request.
 
 ```scheme
 (begin
-  (define memory-tool-chat (ai-session "Brain memory" #f #f))
+  (define memory-tool-chat (ai-session "second-brain memory" #f #f))
   (define-command (ask-local-memory text)
     (interactive "sMemory question: ") (:where 'server)
     (ai-agent-submit memory-tool-chat text (list (car (ai-brain-tools)))

@@ -1,12 +1,12 @@
-# Notes and Brain commands in Scheme
+# Notes and second-brain commands in Scheme
 
 Design for [row 13](../scheme-moves.md). Move editor policy, not the notes index,
-Brain credentials, process access or the shared-buffer owner. This is Markdown
-and Brain, not an Org major mode. The interfaces below are proposals.
+second-brain credentials, process access or the shared-buffer owner. This is Markdown
+and second-brain, not an Org major mode. The interfaces below are proposals.
 
 **Since 2026-12-28** Edwin speaks to `second-brain`, which has documents and tags instead of nodes, held notes,
 projected notes and tasks with revisions of their own. What was built is under
-[Documents of Brain](../steps.md#documents-of-brain-done); where this text differs, that one is right. The boundary
+[Documents of second-brain](../steps.md#documents-of-second-brain-done); where this text differs, that one is right. The boundary
 between Scheme and the host is as drawn here.
 
 ## Starting point
@@ -20,7 +20,7 @@ between Scheme and the host is as drawn here.
   grammar. [`server/notes.mts`](../../server/notes.mts) maintains the shared index;
   [`docs/standalone.md`](../standalone.md#native-coverage) documents the native
   index and local board fallback. A Markdown task keyword, a Workbench board
-  task and a Brain task must not be treated as the same record or revision.
+  task and a second-brain task must not be treated as the same record or revision.
 - [`brain.ts`](../../src/brain.ts) owns node picking, links/backlinks, projection
   opening and held-note drafts, agenda/list display, and task capture/edit. A
   projected note follows its source path, after an existence check on the visit
@@ -64,11 +64,11 @@ between Scheme and the host is as drawn here.
   buffer, restriction and marker before one undo transaction. Use buffer objects
   and stable IDs, never a display name to resolve an excerpt.
 
-### Brain sessions, queries and updates
+### second-brain sessions, queries and updates
 
 Use an opaque session and typed records. Do not expose a caller-supplied URL,
 credential, arbitrary CLI argument list, or arbitrary `server-eval-async` form.
-A Brain client signs in by default. Only the dedicated host environment
+A second-brain client signs in by default. Only the dedicated host environment
 variable selects a narrow token instead. Selecting a backend does not select
 a credential; Scheme, frame options and prompts cannot override this choice.
 
@@ -92,7 +92,7 @@ a credential; Scheme, frame options and prompts cannot override this choice.
   cancellable future/wait mechanism in both execution modes: no Promise as a
   Scheme value. Stop work on cancel if possible and always drop late publication.
   CLI searches already pass a stop callback. Today ordinary daemon `sync.call`
-  has no Brain-specific caller cancellation: `server/brain.mts:install` only
+  has no second-brain-specific caller cancellation: `server/brain.mts:install` only
   drops the feed subscription on client disconnect. Add scoped read cancellation
   or drop the reply locally until the daemon can abort per-request HTTP.
 - Cancelling or disconnecting from a dispatched write says nothing about commit.
@@ -135,13 +135,13 @@ a credential; Scheme, frame options and prompts cannot override this choice.
    mutation per ID; don't let older queries erase it. On confirmed success,
    reconcile against the acknowledged revision and refresh authoritative agenda
    placement. On conflict/unknown outcome preserve the draft and refresh; undo of
-   a Brain update is a new revision-checked mutation, not editor text undo. Held
+   a second-brain update is a new revision-checked mutation, not editor text undo. Held
    note conflicts show the current body separately. Projection saves remain file
-   saves under file/OT revisions, never Brain held-note writes.
+   saves under file/OT revisions, never second-brain held-note writes.
 5. The task draft as shipped leaves two of these open. After a typed conflict
    the next save sends the draft against the revision it was opened at, and the
    backend's merge decides; it does not stop for review. A lost `done` on a task
-   that repeats reads as a conflict when the next save checks it, as Brain has
+   that repeats reads as a conflict when the next save checks it, as second-brain has
    moved the task on to its next date; the draft is kept. A state sent from the
    draft of a task that repeats is refused once the agenda shows the task at a
    later revision; with the agenda stale or not showing it, nothing checks this.
@@ -150,14 +150,14 @@ a credential; Scheme, frame options and prompts cannot override this choice.
 
 | Runtime | Routing and lifecycle |
 |---|---|
-| Standalone desktop | Plain notes, date and journal commands must work without Brain or edwind. Brain CLI is local (`brain-program`, optional fixed argv) and serves every view and write. While a view is visible use scoped follow/poll; cancelling a command must not switch buffers later. |
+| Standalone desktop | Plain notes, date and journal commands must work without second-brain or edwind. second-brain CLI is local (`brain-program`, optional fixed argv) and serves every view and write. While a view is visible use scoped follow/poll; cancelling a command must not switch buffers later. |
 | Attached desktop | Defaults to the same desktop CLI. `brain-program = #f` selects the daemon route; only failure to start the default executable can trigger the existing legacy fallback, not refusal or timeout. Projected source paths and the default notes index still use edwind; keep the explicit local Markdown-ID fallback. A socket drop invalidates the daemon generation, not a still-valid local CLI session. |
-| Browser and Workbench | A browser has no local Brain CLI. The attached frame uses edwind's configured Brain roles and task feed. Browser-local Markdown editing remains independent. Workbench cards are Edwin frames; use the embedding host's `open-page` callback for a Workbench page, not a new server command. The repo's browser analog is `console/index.html` (`Ed.bootServed` over `/edit`). Dispose per-frame work on card removal, but refcount the underlying subscription if several frames share it. Offline cards may keep a stale view and local drafts; neither can silently change backend. |
+| Browser and Workbench | A browser has no local second-brain CLI. The attached frame uses edwind's configured second-brain roles and task feed. Browser-local Markdown editing remains independent. Workbench cards are Edwin frames; use the embedding host's `open-page` callback for a Workbench page, not a new server command. The repo's browser analog is `console/index.html` (`Ed.bootServed` over `/edit`). Dispose per-frame work on card removal, but refcount the underlying subscription if several frames share it. Offline cards may keep a stale view and local drafts; neither can silently change backend. |
 
 Frame attachment is already host-owned: [`src/sync.ts`](../../src/sync.ts)
 `start`, `onClose`, `close` manage transport; `started` is not `online`.
 `brain-attach`/`brain-detach` acquire/release a *feature lease*, not new transport
-commands or a Brain login. This proposal adds no operation to attach a
+commands or a second-brain login. This proposal adds no operation to attach a
 file to a node or convert a projected note to a held note.
 
 Move command definitions, prompts, templates, node/link labels, backlinks
@@ -180,7 +180,7 @@ batching and stop any migration with a previously sub-16 ms step above 16 ms.
 | 3. Typed sessions, read-only nodes, links and backlinks | Deliver an old picker result after a newer query, C-g and frame detach; none may publish, choose row zero or display a buffer. Cover native CLI, edwind, and a Workbench embed fixture with two cards and one closed. A disappearing projection is not recreated. |
 | 4. Held-note drafts and saves | Two frames edit the same held note; stale save exposes current text without replacing local edits. Simulate a lost reply after commit; the operation isn't replayed. A normal projected file uses the original file save route. |
 | 5. Agenda, open tasks and capture/edit | Page across 200 rows with a duplicate and a revision-only change. Retain the same row per window; use the displayed revision for field and recurring-state changes. A refresh error blocks mutation; capture handoff preserves its draft on conflict. |
-| 6. Native dashboard and reconciliation | One section fails while another refreshes; stale rows cannot be changed and late reads cannot overwrite a pending write. Confirmed rows update by revision; undo refuses when a newer edit intervened. Close/reopen two views without a leaked feed. Delivered as test/brain-status.test.mts, with commands, keys and lines in Scheme. The dashboard has no feed or poll (it reads on open and `g`), so the leak tested is its reads, stopped when it is killed. Its task changes go through the agenda's (one task being changed at a time, a lost answer never sent again and no change until the view is read again). Its body saves go through `saveHeld` (a held note's draft, or a task's text against the revision it was read at, refused when Brain's text changed since), `a` through the task draft and `n` through a held note's draft, each with the one lost-write rule: not sent again, checked by the next save, and an add made again only after a fresh yes. With this the notes group's delivery rows are all done. |
+| 6. Native dashboard and reconciliation | One section fails while another refreshes; stale rows cannot be changed and late reads cannot overwrite a pending write. Confirmed rows update by revision; undo refuses when a newer edit intervened. Close/reopen two views without a leaked feed. Delivered as test/brain-status.test.mts, with commands, keys and lines in Scheme. The dashboard has no feed or poll (it reads on open and `g`), so the leak tested is its reads, stopped when it is killed. Its task changes go through the agenda's (one task being changed at a time, a lost answer never sent again and no change until the view is read again). Its body saves go through `saveHeld` (a held note's draft, or a task's text against the revision it was read at, refused when second-brain's text changed since), `a` through the task draft and `n` through a held note's draft, each with the one lost-write rule: not sent again, checked by the next save, and an add made again only after a fresh yes. With this the notes group's delivery rows are all done. |
 
 ## Open questions
 
@@ -188,6 +188,6 @@ batching and stop any migration with a previously sub-16 ms step above 16 ms.
 |---|---|
 | Which zone for an attached frame? | Start with the frame's local zone, as `Notes.now` does. Explicit offsets and UTC identifiers are not reinterpreted. Add named zones only for a stated multi-user requirement. |
 | How exact is task paging? | Retain bounded offset paging and stable IDs. Advertise snapshot/cursor support only when every participating backend can honor it; refresh rather than fake a snapshot. |
-| Can an old dashboard row still perform a field-disjoint merge? | Freeze failed sections. For a live edit already submitted with its reviewed base, preserve Brain's merge semantics; never silently upgrade the base or re-run a recurring action. |
-| Is `notes-board-request` the new typed interface? | No. Keep compatibility for the existing notes board; it accepts endpoint names and JSON array arguments, not typed Brain records or revision tokens. Move only shared grammar and view policy for row 13. |
-| Should Workbench set a Brain identity or manage the daemon from Scheme? | No. Keep grants and routing in the host; expose capability changes and lease disposal only. Test the actual embedding contract downstream alongside the in-repo console/edwind test. |
+| Can an old dashboard row still perform a field-disjoint merge? | Freeze failed sections. For a live edit already submitted with its reviewed base, preserve second-brain's merge semantics; never silently upgrade the base or re-run a recurring action. |
+| Is `notes-board-request` the new typed interface? | No. Keep compatibility for the existing notes board; it accepts endpoint names and JSON array arguments, not typed second-brain records or revision tokens. Move only shared grammar and view policy for row 13. |
+| Should Workbench set a second-brain identity or manage the daemon from Scheme? | No. Keep grants and routing in the host; expose capability changes and lease disposal only. Test the actual embedding contract downstream alongside the in-repo console/edwind test. |

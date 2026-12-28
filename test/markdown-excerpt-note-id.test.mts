@@ -37,7 +37,7 @@ test('a widened Markdown fence can read and navigate its own ID, not change or r
   ev("(set-major-mode! 'markdown-mode) (widen)");
   assert.equal(ev('(note-id-get)'), 'existing-id');
   assert.equal(Notes.idPosition(view, 'outside'), -1);
-  await L.call('brain-node-find', ['markdown-id:existing-id']);
+  await L.call('second-brain-node-find', ['markdown-id:existing-id']);
   assert.equal(E.current, view); assert.equal(view.pt, 0);
   await command('note-id-get-create');
   assert.match(E.echo, refused);
@@ -53,7 +53,7 @@ test('a partial note exposes only complete, accessible ID fields and headings', 
   const field = text.indexOf('id:'), endField = text.indexOf('\n', field);
   narrow(field, endField);
   assert.equal(ev('(note-id-get)'), 'file-id');
-  await L.call('brain-node-find', ['markdown-id:file-id']);
+  await L.call('second-brain-node-find', ['markdown-id:file-id']);
   assert.equal(b.pt, field, 'navigation must not jump to the inaccessible opening delimiter');
   narrow(field + 1, endField);
   assert.equal(ev('(note-id-get)'), false);
@@ -62,7 +62,7 @@ test('a partial note exposes only complete, accessible ID fields and headings', 
   narrow(text.indexOf('body'), underline + 2);
   assert.equal(ev('(note-id-get)'), false);
   assert.equal(Notes.idAtPoint(b), null, 'neither the enclosing hidden heading nor hidden metadata is visible');
-  await L.call('brain-node-find', ['markdown-id:duplicate']);
+  await L.call('second-brain-node-find', ['markdown-id:duplicate']);
   assert.equal(b.pt, next, 'skip the first, inaccessible copy of this heading ID');
   assert.equal(Notes.idAtPoint(b), 'duplicate');
   assert.equal(Notes.idPosition(b, 'setext'), -1, 'a clipped underline does not identify a Setext heading');

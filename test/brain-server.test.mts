@@ -206,7 +206,7 @@ test('an AI memory tool pins who it was approved for, and saves a note with an I
   const plan = brainMemoryPlan(() => target, async (_t, p, body) => { if (p === '/v1/whoami') return who; sent.push([p, body]); return answer(body); });
 
   const search = await plan('search', { query: 'a & b' }, signal);
-  assert.match(search.preview, /^Separate Brain recipient: https:\/\/brain\.example\/v1\/find\nBrain identity: \{"name":"edwind","sees":\["prv"\],"hiding":\["log","prv"\],"does_not_see":\["log"\]\}\n/);
+  assert.match(search.preview, /^Separate second-brain recipient: https:\/\/brain\.example\/v1\/find\nBrain identity: \{"name":"edwind","sees":\["prv"\],"hiding":\["log","prv"\],"does_not_see":\["log"\]\}\n/);
   await search.check(signal);
   assert.equal(await search.run(signal), ['One', ...Array(3).fill('x'.repeat(200))].join('\n'));
   assert.equal(sent[0][0], '/v1/find?words=a%20%26%20b&limit=5');

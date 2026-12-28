@@ -1,4 +1,4 @@
-// An Edwin with a second-brain program to ask (fake-brain.mts), and what the Brain tests do with it.
+// An Edwin with a second-brain program to ask (fake-brain.mts), and what the second-brain tests do with it.
 import { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { startEdwin } from './headless.mts';
@@ -19,7 +19,7 @@ export const cur = (): Core => E.current;
 export const messages = (): string => Ed.getBuffer('*Messages*').text;
 const press = (ks: string[]) => { for (const k of ks) Ed.feedKey(k, true, undefined, true); };
 const named = (s: string) => [...s].map(ch => (ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch));
-/* Keys as they are typed, without waiting for what a command asks of Brain. */
+/* Keys as they are typed, without waiting for what a command asks of second-brain. */
 export const type = async (s: string) => { press(named(s)); await sleep(20); };
 export const keys = async (s: string) => { press(Ed.kbd(s).split(' ')); await sleep(20); };
 /* A key that reads in the minibuffer, and its answer. */
@@ -36,20 +36,20 @@ export async function saying(said: RegExp, what: () => unknown) {
   await until(() => said.test(messages().slice(from)), `a message like ${said}`);
 }
 export const command = (name: string, ...args: unknown[]) => Ed.callWithEditorIO(L.intern(name), args);
-/* One window on *scratch* with nothing of Brain open, and Brain with nothing in it. */
+/* One window on *scratch* with nothing of second-brain open, and second-brain with nothing in it. */
 export async function start(...docs: Fields[]): Promise<string[]> {
   if (E.mini || E.prompt) { press(['C-g']); await sleep(10); }
   const task = Ed.getBuffer('*Task*');
   if (task) Ed.retireOwnedBuffer(task, () => true);
   Ed.deleteOtherWindows();
   Ed.setWindowBuffer(Ed.getBufferCreate('*scratch*'));
-  for (const b of [...E.buffers]) if (b.brainNote || /^\*(brain|Journal|Agenda|Task|Brain Status)/.test(b.name)) { b.modified = false; b.brainNote = undefined; Ed.forgetBuffer?.(b); try { L.call('kill-buffer', [b]); } catch { /* a draft that a failed case left */ } }
+  for (const b of [...E.buffers]) if (b.brainNote || /^\*(brain|Journal|Agenda|Task|second-brain status)/.test(b.name)) { b.modified = false; b.brainNote = undefined; Ed.forgetBuffer?.(b); try { L.call('kill-buffer', [b]); } catch { /* a draft that a failed case left */ } }
   await brain.reset();
   const ids: string[] = [];
   for (const d of docs) ids.push(await brain.add(d));
   return ids;
 }
-export async function open(ref: string) { await command('brain-node-find', ref); return cur(); }
+export async function open(ref: string) { await command('second-brain-node-find', ref); return cur(); }
 export const save = () => keys('ESC C-x C-s');
 export const lastSave = () => { const w = brain.writes.at(-1)!; assert.equal(w.path, '/v1/save'); return w.body; };
 /* An agenda that is shown keeps asking. */

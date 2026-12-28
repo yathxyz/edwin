@@ -1,12 +1,12 @@
-/* The Brain dashboard (*Brain Status*). Its commands, keys and lines are Scheme
+/* The second-brain dashboard (*second-brain status*). Its commands, keys and lines are Scheme
    (brain-agenda.scm); here are its reads, which replace snapshots, and its writes, which overlay only their own
-   rows until Brain replies. */
+   rows until second-brain replies. */
 (function () {
 'use strict';
 const { Ed, L, EvilCore: Evil, Brain } = globalThis;
 const { E } = Ed, H = Ed.hooks, { CMD, intern, signal } = L;
 const brain = Brain.status, { open } = Brain, { TEXT, stateOf } = brain, changeFields = brain.fields;
-const NAME = '*Brain Status*', MODE = 'brain-status-mode';
+const NAME = '*second-brain status*', MODE = 'second-brain-status-mode';
 const SECTIONS = { agenda: 'Today’s agenda', next: 'Next tasks', waiting: 'Waiting', notes: 'Recently changed', done: 'Recently done' } as const;
 type Section = keyof typeof SECTIONS;
 const sections = Object.keys(SECTIONS) as Section[];
@@ -45,7 +45,7 @@ const live = (s: Status) => E.buffers.includes(s.b) && s.b.mode === MODE;
 
 function status() {
   const s = models.get(E.current);
-  if (!s || !live(s)) return signal('user-error', 'Not in Brain status');
+  if (!s || !live(s)) return signal('user-error', 'Not in second-brain status');
   return s;
 }
 
@@ -75,7 +75,7 @@ function render(s: Status) {
     lines.push({ start: text.length, end: text.length + content.length, section, id, task });
     text += content + '\n';
   };
-  line(`Brain · ${s.identity}${s.loading ? ' · Refreshing…' : ''}   [? keys]`);
+  line(`second-brain · ${s.identity}${s.loading ? ' · Refreshing…' : ''}   [? keys]`);
   for (const section of sections) {
     const ids = s.rows[section], folded = s.folded.has(section), err = s.errors[section];
     const said = err === undefined ? false : brain.oneLine(err);
@@ -122,7 +122,7 @@ const tasks = (list: BrainTask[]) => list.map(t => ({ ...t, kind: 'task' as cons
 
 async function refresh(s: Status) {
   if (activeWrite || s.reading) { s.refreshQueued = true; render(s); return; }
-  if (!brain.enabled()) return signal('user-error', 'This frame cannot reach Brain: use desktop `edwin`, or a frame attached to edwind');
+  if (!brain.enabled()) return signal('user-error', 'This frame cannot reach second-brain: use desktop `edwin`, or a frame attached to edwind');
   s.refreshQueued = false;
   s.reading = loadSnapshot(s);
   try { await s.reading; }
@@ -210,19 +210,19 @@ function taskRegion(s: Status): Set<string> | null {
 
 function itemAt(s: Status) {
   const id = s.lines[Ed.lineNoB(s.b, s.b.pt) - 1]?.id;
-  return id ?? signal('user-error', 'No Brain item selected');
+  return id ?? signal('user-error', 'No second-brain item selected');
 }
 
 function existing(s: Status, id: string) {
   const item = s.items.get(id);
-  if (!item) return signal('user-error', 'That item is no longer in Brain status');
+  if (!item) return signal('user-error', 'That item is no longer in second-brain status');
   return item;
 }
 
 function ready(s: Status) {
-  if (!live(s)) signal('user-error', 'Open Brain status before saving this change');
-  if (!brain.enabled()) signal('user-error', 'This frame cannot reach Brain: use desktop `edwin`, or a frame attached to edwind');
-  if (activeWrite) signal('user-error', 'A Brain status write is already running');
+  if (!live(s)) signal('user-error', 'Open second-brain status before saving this change');
+  if (!brain.enabled()) signal('user-error', 'This frame cannot reach second-brain: use desktop `edwin`, or a frame attached to edwind');
+  if (activeWrite) signal('user-error', 'A second-brain status write is already running');
 }
 
 const patched = (before: Task, fields: Fields): Task => ({ ...brain.changed(before, fields), kind: 'task' });
@@ -285,7 +285,7 @@ function finish(s: Status) {
   if (reopened && reopened !== s) resumeRefresh(reopened);
 }
 
-/* Each change goes against what its row was read as. One Brain does not take is reported and not sent again; the
+/* Each change goes against what its row was read as. One second-brain does not take is reported and not sent again; the
    dashboard is then read again. */
 async function change(s: Status, plans: Plan[], undo = false) {
   begin(s);
@@ -314,13 +314,13 @@ async function change(s: Status, plans: Plan[], undo = false) {
     }
     if (undo) s.undo = failed;
     else if (back.length) s.undo = back;
-    Ed.message([`${undo ? 'Undid' : 'Saved'} ${back.length}/${plans.length} Brain item(s)`, ...reports].join(' — '));
+    Ed.message([`${undo ? 'Undid' : 'Saved'} ${back.length}/${plans.length} second-brain item(s)`, ...reports].join(' — '));
   } finally { finish(s); }
 }
 
 function selectedFrom(s: Status) {
   const w = E.sel;
-  // Do not steal focus if the user left this window while Brain was answering.
+  // Do not steal focus if the user left this window while second-brain was answering.
   return () => live(s) && E.sel === w && w?.buffer === s.b && !E.mini;
 }
 
@@ -339,7 +339,7 @@ function laid(name: string, key: string, args: () => SchemeValue[], fallback: ()
     if (typeof v !== 'string' || v.length > TEXT * 2) return signal('wrong-type-argument', `${name} did not give a line of at most ${TEXT * 2} characters`, v);
     text = brain.oneLine(v);
   } catch (e) {
-    if (!l.failed) { l.failed = true; Ed.message(`${name}: ${Ed.errorText(e)}; Brain status shows its own lines`); }
+    if (!l.failed) { l.failed = true; Ed.message(`${name}: ${Ed.errorText(e)}; second-brain status shows its own lines`); }
     text = fallback();
   }
   l.now.set(key, text);
@@ -371,7 +371,7 @@ function readable(s: Status, sections: Section[]) {
 }
 const prim = (name: string, args: string, doc: string, run: (args: SchemeValue[]) => SchemeValue) => L.D(name, args, `${doc} (internal).`, run);
 prim('%brain-status-show', '', 'Show the dashboard, made the first time, and read it again', () => {
-  if (!brain.enabled()) return signal('user-error', 'This frame cannot reach Brain: use desktop `edwin`, or a frame attached to edwind');
+  if (!brain.enabled()) return signal('user-error', 'This frame cannot reach second-brain: use desktop `edwin`, or a frame attached to edwind');
   const b = Ed.getBufferCreate(NAME);
   let s = models.get(b);
   if (!s || b.mode !== MODE) {
@@ -384,9 +384,9 @@ prim('%brain-status-show', '', 'Show the dashboard, made the first time, and rea
   }
   const window = Ed.windowFor(b), shown = s;
   if (window) Ed.selectWindow(window); else Ed.setWindowBuffer(b);
-  return start('Brain refresh', () => refresh(shown));
+  return start('second-brain refresh', () => refresh(shown));
 });
-// Edwin may have changed Brain elsewhere: read the dashboard again, after any write of its own.
+// Edwin may have changed second-brain elsewhere: read the dashboard again, after any write of its own.
 H.brainChanged = () => {
   const b = Ed.getBuffer(NAME), s = b && models.get(b);
   if (!s || !live(s)) return;
@@ -399,7 +399,7 @@ H.bufferKilled = b => {
   if (s) { s.refresh++; for (const stop of s.stops) stop(); s.stops.clear(); }
   killed?.(b);
 };
-prim('%brain-status-refresh', '', 'Read the dashboard again', () => { const s = status(); return start('Brain refresh', () => refresh(s)); });
+prim('%brain-status-refresh', '', 'Read the dashboard again', () => { const s = status(); return start('second-brain refresh', () => refresh(s)); });
 prim('%brain-status-fold', '', 'Fold or unfold the section at point', () => {
   const s = status(), section = s.lines[Ed.lineNoB(s.b, s.b.pt) - 1]?.section;
   if (section === undefined) return signal('user-error', 'No section on this line');
@@ -412,7 +412,7 @@ prim('%brain-status-pick', '', 'The tasks of the region, or the task at point, a
   const s = status();
   ready(s);
   const region = regionLines(s);
-  if (s.reselect && !region) return signal('user-error', 'Brain selection changed; reselect tasks before writing');
+  if (s.reselect && !region) return signal('user-error', 'second-brain selection changed; reselect tasks before writing');
   const lines = region ?? [s.lines[Ed.lineNoB(s.b, s.b.pt) - 1]].filter(Boolean);
   const ids = region ? [...new Set(region.map(l => l.id!))] : [itemAt(s)];
   const shown = ids.map(id => existing(s, id)).filter((t): t is Task => t.kind === 'task');
@@ -423,59 +423,59 @@ prim('%brain-status-pick', '', 'The tasks of the region, or the task at point, a
   return [new StatusPick(s, shown, sections, s.regionEpoch), shown.length, shown.length === 1 ? brain.oneLine(shown[0].title.slice(0, TEXT)) : false];
 });
 prim('%brain-status-change', 'PICK FIELDS', 'Change the tasks of PICK with FIELDS, an alist, each against the revision it showed', ([p, f]) => {
-  if (!(p instanceof StatusPick)) return signal('wrong-type-argument', 'Expected the tasks a Brain status key was pressed on', p);
+  if (!(p instanceof StatusPick)) return signal('wrong-type-argument', 'Expected the tasks a second-brain status key was pressed on', p);
   const s = p.s, fields = changeFields(f);
   if ('text' in fields) return signal('user-error', 'RET opens the task to edit its text');
   ready(s);
-  if (s.regionEpoch !== p.epoch) return signal('user-error', 'Brain selection changed; reselect tasks before writing');
+  if (s.regionEpoch !== p.epoch) return signal('user-error', 'second-brain selection changed; reselect tasks before writing');
   readable(s, p.sections);
   const plans = p.shown.map(old => {
-    if (existing(s, old.id).kind !== 'task') return signal('user-error', 'That item is no longer a Brain task');
+    if (existing(s, old.id).kind !== 'task') return signal('user-error', 'That item is no longer a second-brain task');
     return { before: old, fields };
   }).filter(({ before }) => [before, existing(s, before.id) as Task].every(t => Object.keys(inverse(t, patched(t, fields), fields)).length));
-  if (!plans.length) { Ed.message('No Brain changes'); return false; }
+  if (!plans.length) { Ed.message('No second-brain changes'); return false; }
   if (Evil.stateOf(s.b) === 'visual') Evil.setState(s.b, 'motion');
   s.b.markActive = false;
-  return start('Brain write', () => change(s, plans));
+  return start('second-brain write', () => change(s, plans));
 });
 prim('%brain-status-undo', '', 'Undo the last change made from the dashboard', () => {
   const s = status();
   ready(s);
   if (!s.undo.length) return signal('user-error', 'Nothing to undo');
-  return start('Brain undo', () => change(s, s.undo, true));
+  return start('second-brain undo', () => change(s, s.undo, true));
 });
 prim('%brain-status-visit', '', 'Open the item at point', () => {
   const s = status(), id = itemAt(s), selected = selectedFrom(s);
-  return start('Brain open', async () => { await open(id, selected); Ed.scheduleRender(); });
+  return start('second-brain open', async () => { await open(id, selected); Ed.scheduleRender(); });
 });
 prim('%brain-status-links', 'BACK', 'Follow the link of the item at point, or list its links; with BACK true its backlinks', ([back]) => {
   const s = status(), id = itemAt(s), selected = selectedFrom(s), name = back === false ? 'follow' : 'backlinks';
-  return start(`Brain ${name}`, async () => {
+  return start(`second-brain ${name}`, async () => {
     const n = await brain.node(id);
     if (!selected()) return;
     const links = n.links.filter(l => (l.section === 'Backlinks') === (back !== false)), one = links.length === 1 && back === false && links[0].target;
     if (!links.length) return signal('user-error', `No ${back === false ? 'outgoing links' : 'backlinks'}`);
     if (one && one.startsWith('id:')) await open(one.slice(3), selected);
     else {
-      const b = brain.showLinks(`*Brain ${name}*`, `${back === false ? 'Follow outgoing link' : 'Show backlinks'}: ${n.title}`, links);
+      const b = brain.showLinks(`*second-brain ${name}*`, `${back === false ? 'Follow outgoing link' : 'Show backlinks'}: ${n.title}`, links);
       linkBuffers.add(b);
       Ed.popToBuffer(b, true);
     }
     Ed.scheduleRender();
   });
 });
-CMD('%brain-status-exit-visual', '', '', 'Return from a Brain status region to Motion state.', () => { Evil.setState(E.current, 'motion'); return false; });
-/* A link list the dashboard showed takes brain-status-links-map's keys (brain-agenda.scm) outside Normal state. */
+CMD('%brain-status-exit-visual', '', '', 'Return from a second-brain status region to Motion state.', () => { Evil.setState(E.current, 'motion'); return false; });
+/* A link list the dashboard showed takes second-brain-status-links-map's keys (brain-agenda.scm) outside Normal state. */
 const previousMaps = H.stateMaps;
 H.stateMaps = b => {
-  const maps = previousMaps?.(b) || [], links = L.get('brain-status-links-map');
-  return linkBuffers.has(b) && b.mode === 'brain-mode' && Evil.stateOf(b) !== 'normal' && links instanceof Ed.Keymap ? [links, ...maps] : maps;
+  const maps = previousMaps?.(b) || [], links = L.get('second-brain-status-links-map');
+  return linkBuffers.has(b) && b.mode === 'second-brain-mode' && Evil.stateOf(b) !== 'normal' && links instanceof Ed.Keymap ? [links, ...maps] : maps;
 };
 /* Open REF from a link list, dropped when its window is left, its buffer changed or a minibuffer opened meanwhile. */
 const openLink = async ([ref]: SchemeValue[]): Promise<SchemeValue> => {
-  if (typeof ref !== 'string' || !ref) return signal('wrong-type-argument', 'Expected a Brain reference', ref);
+  if (typeof ref !== 'string' || !ref) return signal('wrong-type-argument', 'Expected a second-brain reference', ref);
   const b = E.current, w = E.sel;
-  if (!linkBuffers.has(b)) return signal('user-error', 'Not in a Brain status link list');
+  if (!linkBuffers.has(b)) return signal('user-error', 'Not in a second-brain status link list');
   await open(ref, () => E.sel === w && w?.buffer === b && !E.mini);
   Ed.scheduleRender();
   return false;
@@ -483,7 +483,7 @@ const openLink = async ([ref]: SchemeValue[]): Promise<SchemeValue> => {
 const openLinkProc = L.D<SchemeProcedure>('%brain-status-open-link', 'REF', 'Open REF from this dashboard link list, unless its window was left meanwhile (internal).', openLink);
 openLinkProc.gen = function* (args: SchemeValue[]): SchemeGen {
   if (!L.S.canSuspendHere()) return openLink(args) as unknown as SchemeValue; // tail result awaited by the command loop
-  return (yield new L.S.Block(openLink(args), 'the Brain link')) as SchemeValue;
+  return (yield new L.S.Block(openLink(args), 'the second-brain link')) as SchemeValue;
 };
 prim('%brain-status-link-list?', '', 'Whether the current buffer is a link list the dashboard showed', () => linkBuffers.has(E.current));
 })();

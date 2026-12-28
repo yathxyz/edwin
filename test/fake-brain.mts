@@ -145,7 +145,7 @@ export class Transport {
 
   get writes() { return this.asked.filter(a => a.method === 'POST'); }
   get reads() { return this.asked.filter(a => a.method === 'GET'); }
-  /* The next request MATCH takes waits, once Brain has answered it, for release. */
+  /* The next request MATCH takes waits, once second-brain has answered it, for release. */
   hold(match: string | ((a: Asked) => boolean)): Hold {
     const arrived = Promise.withResolvers<void>(), released = Promise.withResolvers<void>();
     const hold: Hold = { arrived: arrived.promise, release: () => released.resolve(), stopped: false };

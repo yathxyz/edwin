@@ -3,7 +3,7 @@
 
 ;; Consulted by the motion hook only if a command moved point inside a closed fold.
 (define fold-reveal-command-regexp
-  (regexp "search|^consult-|occur|bookmark|xref|imenu|^markdown-|^wiki-follow$|^brain-follow$|^find-|^switch-to-buffer"))
+  (regexp "search|^consult-|occur|bookmark|xref|imenu|^markdown-|^wiki-follow$|^second-brain-follow$|^find-|^switch-to-buffer"))
 
 (define (md-hide-range s e)
   (when (< s e) (replace-fold-range! s e #t md-valid-fold-header?)))

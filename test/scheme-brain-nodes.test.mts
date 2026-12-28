@@ -34,13 +34,13 @@ for (const mode of MODES) {
     assert.equal(ev('(brain--annotation #f)'), '');
   });
 
-  test(`a Brain link label stays on one line and cannot end the link (${mode})`, () => {
+  test(`a second-brain link label stays on one line and cannot end the link (${mode})`, () => {
     const ev = setup();
     assert.equal(ev('(brain-link "[WIP]\nRoadmap" "id-1")'), '[(WIP) Roadmap](id:id-1)');
     assert.equal(ev('(brain-link "⁦⁩" "task:2")'), '[task:2](id:task:2)');
   });
 
-  test(`backlinks come first in a document's link sections, each in Brain's order (${mode})`, () => {
+  test(`backlinks come first in a document's link sections, each in second-brain's order (${mode})`, () => {
     const ev = setup();
     assert.equal(ev(`(brain--links-text "Alpha\\nnote" (vector (vector "Links" "id:s" "Section" "") (vector "Backlinks" "id:b" "Beta" "") (vector "Links" "https://example.org" "Page" "")
       (vector "Links" #f "id:gone" "nothing there yet") (vector "Backlinks" "id:t" "Ship [it]" ":issue:")))`),

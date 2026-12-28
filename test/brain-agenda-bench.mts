@@ -25,7 +25,7 @@ for (let i = 0; i < rows; i++) put('body', i, { title: `Synthetic task ${i}`, ta
   ...(view === 'week' ? i < tenth ? { due: day(-3) } : i < rows - tenth ? { scheduled: day(i % 7) } : {} : i % 4 ? {} : { due: '2026-11-12' }) });
 installProgram(edwin, Object.assign(new Transport(), { program: undefined, fake }));
 const t0 = performance.now();
-await Ed.callWithEditorIO(L.intern('brain-agenda'), [view === 'week' ? 'a' : 't']);
+await Ed.callWithEditorIO(L.intern('second-brain-agenda'), [view === 'week' ? 'a' : 't']);
 await Ed.whenIdle(); Ed.render();
 console.log(`${mode}\t${view}\t${rows}\topen\t${(performance.now() - t0).toFixed(2)}`);
 const b = Ed.getBuffer('*Agenda*');

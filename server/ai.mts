@@ -185,18 +185,18 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     };
     const memoryTool = (operation: 'search' | 'add', names: string[]) => {
       const keys = names.map(intern), schema = S.listOf(keys.map(k => S.cons(k, intern('string'))));
-      const run = () => { throw error('Brain I/O needs an approved effect'); };
-      return tools.make(`brain-${operation}`, operation === 'search' ? 'Search up to five titles from the configured Brain.'
-        : 'Save a memory note in the configured Brain.', schema, intern(operation === 'search' ? 'execute' : 'write'), run, {
+      const run = () => { throw error('second-brain I/O needs an approved effect'); };
+      return tools.make(`second-brain-${operation}`, operation === 'search' ? 'Search up to five titles from the configured second-brain.'
+        : 'Save a memory note in the configured second-brain.', schema, intern(operation === 'search' ? 'execute' : 'write'), run, {
         *bound(args, cancel) {
-          const state = toolJob(jobState('Brain AI tool').session, cancel);
-          if (!state.frame || state.frame.closed) throw error('Brain tools need a live approving frame');
-          const plan = yield* memoryIO(state, 'identifying the Brain recipient', signal => memory.plan(operation, args, signal));
+          const state = toolJob(jobState('second-brain AI tool').session, cancel);
+          if (!state.frame || state.frame.closed) throw error('second-brain tools need a live approving frame');
+          const plan = yield* memoryIO(state, 'identifying the second-brain recipient', signal => memory.plan(operation, args, signal));
           return {
             preview: plan.preview,
-            *check() { yield* memoryIO(state, 'rechecking the Brain recipient', signal => plan.check(signal)); },
+            *check() { yield* memoryIO(state, 'rechecking the second-brain recipient', signal => plan.check(signal)); },
             *run() {
-              const text = yield* memoryIO(state, 'approved Brain access', signal => plan.run(signal));
+              const text = yield* memoryIO(state, 'approved second-brain access', signal => plan.run(signal));
               return operation === 'search' ? L.call('ai-tool-result', [text, intern('ai-brain-memory-source')]) : text;
             },
           };
@@ -204,7 +204,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
       }, 'edwin-brain-v2');
     };
     const brainSearch = memoryTool('search', ['query']), brainAdd = memoryTool('add', ['title', 'body']);
-    D('ai-brain-tools', '', 'Return the two opt-in Brain tools; each search or write needs live approval.', () =>
+    D('ai-brain-tools', '', 'Return the two opt-in second-brain tools; each search or write needs live approval.', () =>
       S.listOf([brainSearch, brainAdd]));
   }
   installAiProcedures(server, D, {

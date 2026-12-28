@@ -90,7 +90,7 @@ export interface TaskRec {
 }
 export interface ParseResult { file: FileRec; headings: HeadingRec[]; blocks: BlockRec[]; links: LinkRec[]; tasks: TaskRec[] }
 
-/* A link to a document of Brain; one written before there were id: links has the scheme brain:. */
+/* A link to a document of second-brain; one written before there were id: links has the scheme brain:. */
 const BRAIN_LINK = /^(?:id|brain):\S+$/i;
 export const MARKDOWN_REF = /^(?:id|brain):markdown-id:([A-Za-z0-9_-]+)$/i;
 function linkKind(target: string, G: Grammar): LinkKind {

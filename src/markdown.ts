@@ -1330,7 +1330,7 @@ async function openLink(target: string) {
   }
   if (anchor && visited instanceof Ed.Buffer) gotoHeading(visited, anchor);
 }
-D('%markdown-open-note-title', 'title', 'Open the note with TITLE or alias from the local corpus, then Brain.', async ([title]: SchemeValue[]) => {
+D('%markdown-open-note-title', 'title', 'Open the note with TITLE or alias from the local corpus, then second-brain.', async ([title]: SchemeValue[]) => {
   const [name, anchor] = str(title).split('#', 2);
   if (L.fnOrNull(intern('%local-notes-path'))) {
     const path = L.call('%local-notes-path', [name]);

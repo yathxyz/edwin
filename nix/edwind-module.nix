@@ -63,7 +63,7 @@ let
     ++ lib.optional (cfg.brain.keyFile != null) "${brainCredential}:${toString cfg.brain.keyFile}"
     ++ lib.optional (cfg.agentHub != null) "${agentHubCredential}:${toString cfg.agentHub.tokenFile}"
     ++ lib.mapAttrsToList (name: c: "${name}:${c.file}") cfg.credentials;
-  # edwind's key to brain is not among the credentials Scheme can name.
+  # edwind's key to second-brain is not among the credentials Scheme can name.
   brainCredential = "brain-key";
   agentHubCredential = "agent-hub-token";
 
@@ -311,7 +311,7 @@ in
         type = types.listOf types.str;
         default = [ ];
         example = [ "prv" ];
-        description = "The tags of a new note, beside its own. With none that hides, every key of brain can read it.";
+        description = "The tags of a new note, beside its own. With none that hides, every key of second-brain can read it.";
       };
     };
 
