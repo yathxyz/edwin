@@ -1227,7 +1227,7 @@ L.D('%brain-task-draft', 'TEXT POINT ROW DATA', 'Show *Task* in a window below w
   if (journal) Ed.isolateYanks(b);
   Ed.registerBuffer(b);
   Ed.switchMajorMode(b, 'markdown-mode');
-  Ed.makeLocal(b, 'brain-capture-enabled'); b.locals!.set('brain-capture-enabled', true);
+  Ed.makeLocal(b, 'second-brain-capture-enabled'); b.locals!.set('second-brain-capture-enabled', true);
   Ed.popToBuffer(b, true);
   b.pt = typeof at === 'number' && Number.isInteger(at) && at >= 1 && at <= s.length + 1 ? at - 1 : Math.min(HEAD.length, s.length);
   if (E.evil && !t && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);

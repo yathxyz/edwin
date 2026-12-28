@@ -83,7 +83,7 @@ export function brainMemoryPlan<T extends BrainMemoryTarget>(target: () => T,
     const identity = await who(signal);
     unchanged();
     return {
-      preview: `Separate second-brain recipient: ${to.recipient}${route}\nBrain identity: ${identity}\n`
+      preview: `Separate second-brain recipient: ${to.recipient}${route}\nsecond-brain identity: ${identity}\n`
         + (note ? `Save a note (tags: ${JSON.stringify(tags)}).\n` : 'Search memory (up to five titles).\n'),
       async check(signal) {
         unchanged();

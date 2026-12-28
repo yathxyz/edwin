@@ -179,7 +179,7 @@ test('plain http goes only to this host, and a service that is away has made not
 test('without brain in edit.json there is none; an old or wrong setting stops edwind', async () => {
   const none = makeDir(), run = await startEdwind(none), c = await connect(none.cfg.socket);
   try {
-    assert.match((await c.call('brain-request', [find])).error.report, /has no brain/);
+    assert.match((await c.call('brain-request', [find])).error.report, /has no second-brain/);
     assert.deepEqual((await c.call('brain-note-tags')).value, []);
   } finally { c.close(); await stopEdwind(run); }
   await assert.rejects(startEdwind(makeDir({ brain: { url, readCredential: 'brain-read-token' } })), /edit\.json: brain: unknown field \\?"readCredential/);
@@ -206,7 +206,7 @@ test('an AI memory tool pins who it was approved for, and saves a note with an I
   const plan = brainMemoryPlan(() => target, async (_t, p, body) => { if (p === '/v1/whoami') return who; sent.push([p, body]); return answer(body); });
 
   const search = await plan('search', { query: 'a & b' }, signal);
-  assert.match(search.preview, /^Separate second-brain recipient: https:\/\/brain\.example\/v1\/find\nBrain identity: \{"name":"edwind","sees":\["prv"\],"hiding":\["log","prv"\],"does_not_see":\["log"\]\}\n/);
+  assert.match(search.preview, /^Separate second-brain recipient: https:\/\/brain\.example\/v1\/find\nsecond-brain identity: \{"name":"edwind","sees":\["prv"\],"hiding":\["log","prv"\],"does_not_see":\["log"\]\}\n/);
   await search.check(signal);
   assert.equal(await search.run(signal), ['One', ...Array(3).fill('x'.repeat(200))].join('\n'));
   assert.equal(sent[0][0], '/v1/find?words=a%20%26%20b&limit=5');
