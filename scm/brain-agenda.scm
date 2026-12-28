@@ -620,12 +620,12 @@
 
 (for-each (lambda (c) (put c 'evil-repeat 'abort) (set-command-cooperative! c))
           '(second-brain-agenda second-brain-agenda-redo second-brain-task-state second-brain-task-done second-brain-task-schedule second-brain-task-due
-                         second-brain-task-priority second-brain-task-title second-brain-task-tag second-brain-agenda-open second-brain-agenda-quit
-                         second-brain-task-add second-brain-task-capture second-brain-task-edit second-brain-capture-finalize second-brain-capture-kill
-                         second-brain-capture-state second-brain-capture-priority second-brain-capture-schedule second-brain-capture-due second-brain-capture-tags
-                         second-brain-status second-brain-status-fold second-brain-status-refresh second-brain-status-done second-brain-status-state second-brain-status-priority
-                         second-brain-status-due second-brain-status-schedule second-brain-status-tag second-brain-status-title second-brain-status-add-task
-                         second-brain-status-add-note second-brain-status-undo second-brain-status-open second-brain-status-follow second-brain-status-backlinks
-                         second-brain-status-quit second-brain-status-help second-brain-status-follow-link))
+                                second-brain-task-priority second-brain-task-title second-brain-task-tag second-brain-agenda-open second-brain-agenda-quit
+                                second-brain-task-add second-brain-task-capture second-brain-task-edit second-brain-capture-finalize second-brain-capture-kill
+                                second-brain-capture-state second-brain-capture-priority second-brain-capture-schedule second-brain-capture-due second-brain-capture-tags
+                                second-brain-status second-brain-status-fold second-brain-status-refresh second-brain-status-done second-brain-status-state second-brain-status-priority
+                                second-brain-status-due second-brain-status-schedule second-brain-status-tag second-brain-status-title second-brain-status-add-task
+                                second-brain-status-add-note second-brain-status-undo second-brain-status-open second-brain-status-follow second-brain-status-backlinks
+                                second-brain-status-quit second-brain-status-help second-brain-status-follow-link))
 (put 'second-brain-task-add 'input-at-origin 'snapshot)
 (provide 'brain-agenda)
