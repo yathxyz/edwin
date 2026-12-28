@@ -157,6 +157,8 @@ export class Transport {
     if (!this.program) return structuredClone(this.fake.request(method, path, body === undefined ? undefined : structuredClone(body)));
     return new Promise((resolve, reject) => {
       const child = execFile(this.program!, ['request', method, path], { maxBuffer: 1 << 26 }, (e, out, err) => (e ? reject(new Error(err || String(e))) : resolve(JSON.parse(out))));
+      // The program may have answered and ended before it reads this.
+      child.stdin!.on('error', () => {});
       child.stdin!.end(body === undefined ? '' : JSON.stringify(body));
     });
   }
