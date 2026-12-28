@@ -713,12 +713,12 @@ openProc.gen = function* (args) {
   if (!L.S.canSuspendHere()) return openRef(args) as unknown as SchemeValue; // tail result awaited by the command loop
   return (yield new L.S.Block(openRef(args), 'the Brain document')) as SchemeValue;
 };
-Ed.blockingEditorPrimitive('%brain-titled', 'TITLE', 'The ID of the document with the title or name TITLE, or #f (internal).', async ([title]) => await noteTitled(titleOf(title)) ?? false);
-Ed.blockingEditorPrimitive('%brain-note-draft', 'TITLE TEXT POINT TAGS', 'Show a new document titled TITLE with TEXT and TAGS, and point at POINT in the text; Brain gets it on its first save (internal).', async ([title, contents, at, tags]) => {
+Ed.blockingEditorPrimitive('%brain-note-draft', 'TITLE TEXT POINT TAGS', 'Show a new document titled TITLE with TEXT and TAGS, from a journal entry also the tags that hide it, and point at POINT in the text; Brain gets it on its first save (internal).', async ([title, contents, at, tags]) => {
   requireBrain();
-  const { w, active } = brainTarget(), name = titleOf(title), all = await noteTags(texts(tags));
+  const { w, active } = brainTarget(), name = titleOf(title), j = Notes.journalSource(cur()), own = { title: name, tags: await noteTags(texts(tags)), text: L.S.str(contents) };
+  const body = j ? (await fromJournal(j, own)).body : own;
   if (!active()) return false;
-  const { head, text: s } = render({ title: name, tags: all.length ? all : undefined, text: L.S.str(contents) });
+  const { head, text: s } = render(words(body.tags).length ? body : { ...body, tags: undefined });
   Ed.setWindowBuffer(noteBuffer({ ...fresh(), title: name }, s, Math.min(s.length, head + Math.max(0, L.S.num(at)))), w);
   return false;
 });
@@ -727,6 +727,7 @@ Ed.blockingEditorPrimitive('%brain-note-create', 'TITLE TEXT TAGS', 'Make a docu
   const made = j ? await fromJournal(j, { ...body, tags: texts(tags) }) : { body: { ...body, tags: await noteTags(texts(tags)) } as BrainFields, via: undefined };
   return [(await create(made.body, made.via)).id, name];
 });
+L.D('%brain-require', '', 'An error in a frame that has no way to ask Brain (internal).', () => { requireBrain(); return false; });
 L.D('%brain-journal-privacy', '', 'In a journal entry, #(DATE PRIVACY TAGS): the hiding tags what is made from it inherits, said and listed; elsewhere #f (internal).', () => {
   const j = Notes.journalSource(cur());
   return j ? [j.date, inheritedPrivacy(j), L.listOf(copyTags(j))] : false;

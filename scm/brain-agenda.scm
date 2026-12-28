@@ -1,6 +1,6 @@
 ;;; Brain's agenda and open tasks: how their lines are laid out, and the keys that change a task. The host
-;;; reads the rows, keeps the revision each line showed and makes every change; a change names a row the
-;;; agenda shows, and goes to Brain against that row's revision.
+;;; reads the rows and makes every change; a change names a row the agenda shows, and goes to Brain against what
+;;; that row showed.
 
 ;; A task as the host gives it: #(REF TITLE STATE PRIORITY TAGS TRUST BY DUE SCHEDULED), each text on one line
 ;; and #f for one it has not.
@@ -157,20 +157,12 @@
     (if (string-null? s) (user-error "No ~a" what) s)))
 
 ;; Change TASK, a row or the id of a task the agenda shows, or the task at point: FIELDS, an alist, go to Brain
-;; against the revision its row showed, and the echo area says what SAY makes of the task Brain answers.
+;; against what its row showed, and the echo area says what SAY makes of the task then.
 (define (brain-task--change task fields say)
   (let* ((answer (%brain-task-change (%brain-agenda-row (or task #f)) fields))
-         (task (vector-ref answer 1)) (refresh (vector-ref answer 3)))
-    (message "~a" (string-append (vector-ref task 0) ": " (say task) (vector-ref answer 2)
-                                 (if refresh (string-append "; the agenda is not refreshed (r asks again): " refresh) "")))
+         (task (vector-ref answer 0)))
+    (message "~a" (brain-task--refreshed (string-append (vector-ref task 0) ": " (say task) (vector-ref answer 1)) (vector-ref answer 2)))
     #f))
-;; How a change that was not made is said: OUTCOME is #(KIND REPORT), KIND unknown when Brain may have made
-;; it. The host refuses the change whatever this does, and takes no other until the agenda is read again.
-(define (brain-task-change-outcome row outcome)
-  (if (eq? (vector-ref outcome 0) 'unknown)
-      (user-error "Brain may have made this change: ~a; r asks brain again" (vector-ref outcome 1))
-      (user-error "~a" (vector-ref outcome 1))))
-
 ;; The view brain-agenda shows when it is given no key: week or list, read after the window it shows it from.
 (define (brain-agenda-read-view)
   (if (equal? (brain-task--key "Agenda: [a] agenda  [t] all open tasks " '("a" "t")) "t") 'list 'week))
@@ -191,13 +183,9 @@
   (interactive (let ((row (%brain-agenda-row))) (list (brain-task-read-state) row)))
   (brain-task--change task (list (cons "state" (brain-task--given state "state"))) brain-task--state))
 (define-command (brain-task-done #!optional task)
-  "Close the task at point as done. A task that repeats moves to its next date instead (x)."
+  "Close the task at point as done (x)."
   (interactive)
-  (brain-task--change task '(("state" . "done"))
-                      (lambda (x)
-                        (cond ((equal? (brain-task--state x) "done") "done")
-                              ((null? (brain-task--dates x)) (string-append "done; it repeats, " (brain-task--state x)))
-                              (else (string-append "done; it repeats, " (string-join (brain-task--dates x) ", ")))))))
+  (brain-task--change task '(("state" . "done")) brain-task--state))
 ;; Set FIELD (due or scheduled) of TASK to WHEN, or clear it for #f.
 (define (brain-task--set-date field k when task)
   (brain-task--change task (list (cons field (and when (brain-task--given when "date"))))
@@ -244,7 +232,7 @@
               (loop (cdr words) (cons tag add) remove))))))
 
 (define-command (brain-agenda-open)
-  "Open the record of the task at point, with its links and who wrote it (o)."
+  "Open the document of the task at point, with all its fields (o)."
   (interactive)
   (%brain-agenda-open (%brain-agenda-row)))
 (define-command (brain-agenda-quit)
@@ -269,13 +257,13 @@
                 '(8 7) '("scheduled" "due")))))
 (define-command (brain-task-add title #!optional body)
   "Add a Brain task with the tags of brain-task-tags, plus any hiding tags inherited from the journal. Interactively copy the Visual selection and a link to the identified note at point. Use brain-task-capture (SPC o) to edit the other fields."
-  (interactive (let ((about (%brain-task-about)) (j (%brain-task-journal)))
+  (interactive (let ((about (%brain-task-about)) (j (%brain-journal-privacy)))
                  (list (read-minibuffer-string (if j (string-append "Task title (copies any selection; " (vector-ref j 1) "): ") "Task: ") "" #f (not j))
                        (if (string-null? about) #f about))))
   (let ((tags (brain-task--named-tags)))
     (%brain-task-add (append (list (cons "title" (brain-task--given title "title")))
                              (if (null? tags) '() (list (cons "tags" tags)))
-                             (if (and (string? body) (not (string-null? (string-trim body)))) (list (cons "body" body)) '())))))
+                             (if (and (string? body) (not (string-null? (string-trim body)))) (list (cons "text" body)) '())))))
 ;; What an added TASK is said as: TASK as the agenda has it, or the date of the journal it was copied from, and
 ;; REFRESH as brain-task--refreshed takes it.
 (define (brain-task-added task refresh)
@@ -285,9 +273,9 @@
 ;;; front matter, a line each, and its text below; it starts with a title and a state, and another field has a
 ;;; line when it has a value. A field can be typed, with dates as fri 17:00 or +2d and tags separated by spaces;
 ;;; an empty one is not sent. The host opens and closes it, keeps the tab it belongs to and saves it: a change
-;;; goes against the revision the agenda showed, and a save whose answer was lost is never sent again unchecked.
+;;; goes against what Brain had when the draft was opened, and a save whose answer was lost can be sent again.
 (define brain-task--listed '("title" "state"))
-(define brain-task--fields (append brain-task--listed '("priority" "scheduled" "due" "tags" "recur" "waiting_on")))
+(define brain-task--fields (append brain-task--listed '("priority" "scheduled" "due" "tags" "waiting_on")))
 ;; The draft as the host keeps it: #(BUFFER REF PRIVACY WAS DONE CURRENT LOST), WAS (FIELDS . BODY) as it was opened.
 (define (brain-task--draft) (or (%brain-task-draft-state) (user-error "No task is being written (SPC o writes one)")))
 (define (brain-task--keys d)
@@ -345,7 +333,7 @@
                           (vector-ref m 2)))
          (body (brain-task--body m)))
     (unless (assoc "title" out) (user-error "No title"))
-    (if (string-null? body) out (append out (list (cons "body" body))))))
+    (if (string-null? body) out (append out (list (cons "text" body))))))
 ;; What the draft changed of the task WAS, as a change takes it: a field whose line is as it was is left out, and
 ;; one that is empty now is cleared. Tags go as those added and those removed, so a tag Brain was given meanwhile
 ;; stays.
@@ -366,7 +354,7 @@
                       ((and (member k brain-task--listed) (string-null? v)) (user-error "No ~a" k))
                       (else (list (cons k (if (string-null? v) #f v)))))))))
       brain-task--fields)
-     (if (equal? body (cdr was)) '() (list (cons "body" (if (string-null? body) #f body)))))))
+     (if (equal? body (cdr was)) '() (list (cons "text" (if (string-null? body) #f body)))))))
 ;; Write VALUE, as typed, as the field KEY of the draft; "" is no value. A field that has no line gets one where
 ;; the fields are in their order, and one that is emptied loses it.
 (define (brain-task--set key value)
@@ -403,49 +391,46 @@
   (interactive)
   (let ((text (%brain-task-about)))
     (unless (brain-task--resumed)
-      (let ((j (%brain-task-journal)) (tags (brain-task--named-tags)))
+      (let ((j (%brain-journal-privacy)) (tags (brain-task--named-tags)))
         (when (evil-visual-state?) (evil-exit-visual-state))
         (brain-task--write (list (cons "state" "todo") (cons "tags" (string-join (if j (delete-duplicates (append tags (vector-ref j 2))) tags) " ")))
                            text #f))))
   #f)
 (define-command (brain-task-edit #!optional task)
-  "Change the task at point in a buffer of its own, as brain-task-capture writes a new one: its title, its state and the other fields it has in the front matter, and its text below. C-c C-c saves what was changed there, against the revision the agenda shows, and C-c C-k leaves the task as it was (RET)."
+  "Change the task at point in a buffer of its own, as brain-task-capture writes a new one: its title, its state and the other fields it has in the front matter, and its text below. C-c C-c saves what was changed there, and C-c C-k leaves the task as it was (RET)."
   (interactive)
-  (let* ((row (%brain-agenda-row (or task #f))) (f (%brain-task-fields row)))
-    (unless (brain-task--resumed) (brain-task--write (vector-ref f 0) (vector-ref f 1) row)))
+  (let ((row (%brain-agenda-row (or task #f))))
+    (unless (brain-task--resumed)
+      (let ((f (%brain-task-fields row))) (brain-task--write (vector-ref f 0) (vector-ref f 1) (vector-ref f 2)))))
   #f)
 
 ;; What a saved draft is said as: the task REF named was saved, or with REF #f a new one added. OUTCOME is
-;; #(KIND TASK REPLACED ...), TASK the task Brain answered, or the date of the journal it was copied from, and
-;; REPLACED what the change replaced that had changed since.
+;; #(KIND TASK ALSO ...), TASK the task as Brain has it, or the date of the journal it was copied from, and ALSO what
+;; somebody else changed beside it.
 (define (brain-task--saved ref outcome)
   (let ((task (vector-ref outcome 1)))
-    (string-append (cond ((string? task) (string-append "Journal " task ": task added"))
-                         (ref (string-append (vector-ref task 0) ": saved" (vector-ref outcome 2)))
-                         (else (brain-task--added task)))
-                   (if (eq? (vector-ref outcome 0) 'confirmed) "; Brain had the earlier save" ""))))
+    (cond ((string? task) (string-append "Journal " task ": task added"))
+          (ref (string-append (vector-ref task 0) ": saved" (vector-ref outcome 2)))
+          (else (brain-task--added task)))))
 ;; How a save of the draft for the task REF (#f for a new one) is said. OUTCOME is #(KIND TEXT EXTRA STAY REFRESH).
-;; KIND saved or confirmed: TEXT and EXTRA as brain-task--saved takes them, STAY #f when the draft was left, #t when
-;; it was edited since and kept, or why the windows could not be returned to, and REFRESH as brain-task--refreshed
-;; takes it. Otherwise nothing was saved, TEXT says why, and the draft stays whatever this does: conflict, with
-;; the task as Brain has it now as EXTRA; unknown, Brain may have it, EXTRA #t for a new task; rebased, Brain has
-;; an earlier save and the draft was edited since; not-saved, refused or unavailable.
+;; KIND saved: TEXT and EXTRA as brain-task--saved takes them, STAY #f when the draft was left, #t when it was edited
+;; since and kept, or why the windows could not be returned to, and REFRESH as brain-task--refreshed takes it.
+;; Otherwise nothing was saved, TEXT says why, and the draft stays whatever this does: conflict, with the task as
+;; Brain has it now as EXTRA; unknown, Brain may have it; refused or unavailable.
 (define (brain-task-draft-outcome ref outcome)
-  (let ((kind (vector-ref outcome 0)) (text (vector-ref outcome 1)) (stay (vector-ref outcome 3)))
-    (case kind
-      ((saved confirmed)
+  (let ((text (vector-ref outcome 1)) (stay (vector-ref outcome 3)))
+    (case (vector-ref outcome 0)
+      ((saved)
        (let ((said (brain-task--saved ref outcome)))
          (message "~a" (cond ((eq? stay #t) (string-append said "; later edits kept; C-c C-k can discard the draft"))
                              (stay (string-append said "; could not return to your windows" (if (string-null? stay) "" (string-append ": " stay))
                                                   ". C-c C-c retries only the return."))
                              (else (brain-task--refreshed said (vector-ref outcome 4)))))))
       ((conflict) (let ((now (vector-ref outcome 2)))
-                    (user-error "~a The draft is kept; Brain has ~a as ~a, ~a" text (vector-ref now 0) (brain-task--text now 1) (brain-task--state now))))
-      ((unknown) (user-error "~a; ~a" text (if (vector-ref outcome 2) "C-c C-c asks before adding it again" "C-c C-c checks whether Brain has it")))
-      ((not-saved) (user-error "~a; C-c C-c sends it again" text))
+                    (user-error "~a. The draft is kept; Brain has ~a as ~a, ~a; C-c C-c again puts yours over it"
+                                text (vector-ref now 0) (brain-task--text now 1) (brain-task--state now))))
+      ((unknown) (user-error "~a; it may have been saved, and C-c C-c again is safe" text))
       (else (user-error "~a" text)))))
-(define (brain-task-create-again-question)
-  "Brain did not confirm adding this task; adding it again may make a duplicate. Add it?")
 (define-command (brain-capture-finalize)
   "Add the task being written to brain, or save what was changed of the one being changed, and leave its buffer. A field brain cannot take is said with its line, and what brain refuses in its words: the buffer stays as it is (C-c C-c)."
   (interactive)
@@ -494,10 +479,10 @@
                                                #f (not (vector-ref d 2))))))
   (brain-task--set "tags" (if (string? tags) tags "")))
 
-;; The Brain dashboard (M-x brain-status), on the Brain CLI. The host reads it and makes its changes, each
-;; against the revision its row showed; these say what its keys ask for and how its lines read.
+;; The Brain dashboard (M-x brain-status). The host reads it and makes its changes, each against what its row
+;; showed; these say what its keys ask for and how its lines read.
 (define brain-status--sections
-  '((agenda . "Today’s agenda") (next . "Next tasks") (waiting . "Waiting") (notes . "Recently changed notes") (done . "Recently done")))
+  '((agenda . "Today’s agenda") (next . "Next tasks") (waiting . "Waiting") (notes . "Recently changed") (done . "Recently done")))
 (define (brain-status-heading section count folded error)
   "The heading of SECTION (agenda, next, waiting, notes or done) with COUNT rows, FOLDED or not; ERROR is why it could not be read, or #f."
   (string-append (if folded "▸ " "▾ ") (cdr (assq section brain-status--sections)) " (" (number->string count) ")"
@@ -530,7 +515,7 @@
               (loop (cdr words) add (cons tag remove))
               (loop (cdr words) (cons tag add) remove))))))
 (define-command (brain-status)
-  "Show the Brain dashboard, read again from the Brain CLI."
+  "Show the Brain dashboard, read again from Brain."
   (interactive)
   (%brain-status-show))
 (define-command (brain-status-fold) "Fold or unfold the section at point (TAB)." (interactive) (%brain-status-fold))
@@ -568,27 +553,6 @@
        (if (and (vector-ref pick 2) (equal? input prefill))
            '()
            (list (cons "title" (brain-task--given input "title"))))))))
-(define-command (brain-status-body)
-  "Edit the body of the item at point in a buffer of its own: a note's draft, or the task's text. C-x C-s saves it, whether or not the dashboard is open (b)."
-  (interactive) (%brain-status-body))
-;; What the host did with a save of the task text BUFFER, as #(KIND TEXT EXTRA), TEXT the task's title or why
-;; nothing was saved: saved or confirmed, EXTRA the text Brain replaced, changed there between its check and the
-;; write, or #f; conflict, EXTRA what Brain has now; unknown, rebased, not-saved, refused or unavailable. A save
-;; Brain did not take fails whatever this returns.
-(define (brain-task-text-save-outcome buffer outcome)
-  (let ((kind (vector-ref outcome 0)) (text (vector-ref outcome 1)) (extra (vector-ref outcome 2)))
-    (case kind
-      ((saved confirmed)
-       (when extra (%brain-show-current buffer extra))
-       (message "~a: ~a~a" (if (eq? kind 'saved) "Saved the text of" "Brain had saved the text of") (brain--one-line text)
-                (cond (extra "; it replaced a text changed meanwhile, shown in another window")
-                      ((buffer-modified-p buffer) "; later edits are not saved yet")
-                      (else ""))))
-      ((unchanged) (message "(No changes need to be saved)"))
-      ((conflict) (%brain-show-current buffer extra) (user-error "~a — current text shown in another window" text))
-      ((unknown) (user-error "~a — the text may have been saved; the next save checks Brain before writing" text))
-      ((not-saved) (user-error "~a; save again to send it" text))
-      (else (user-error "~a" text)))))
 (define-command (brain-status-add-task)
   "Write a next task in the task draft, as SPC o does; C-c C-c adds it, C-c C-k drops it (a)."
   (interactive)
@@ -596,11 +560,11 @@
     (brain-task--write (list (cons "state" "next") (cons "tags" (string-join (brain-task--named-tags) " "))) "" #f))
   #f)
 (define-command (brain-status-add-note)
-  "Write a note held by Brain in a draft of its own, as brain-new-note does; its first save creates it (n)."
+  "Write a new document in a draft of its own, as brain-new-note does; its first save creates it (n)."
   (interactive)
   (call-interactively 'brain-new-note))
 (define-command (brain-status-undo) "Undo the last change made from the dashboard (u)." (interactive) (%brain-status-undo))
-(define-command (brain-status-open) "Open the item at point (RET)." (interactive) (%brain-status-visit))
+(define-command (brain-status-open) "Open the item at point to read or change it; C-x C-s saves it (RET, b)." (interactive) (%brain-status-visit))
 (define-command (brain-status-follow) "Follow the link of the item at point, or list them when it has several (o)." (interactive) (%brain-status-links #f))
 (define-command (brain-status-backlinks) "List the backlinks of the item at point (l)." (interactive) (%brain-status-links #t))
 (define-command (brain-status-quit) "Quit the dashboard's window (q)." (interactive) (quit-window) #f)
@@ -615,15 +579,16 @@
   (interactive)
   (unless (%brain-status-link-list?) (user-error "Not in a Brain status link list"))
   (let ((target (%brain-line-link)))
-    (unless (and (string? target) (string-prefix? "brain:" target) (> (string-length target) 6))
-      (user-error "No Brain link on this line"))
-    (guard (e ((error? e) (message "Brain link: ~a" (condition/report-string e)) #f))
-      (%brain-status-open-link (substring target 6 (string-length target))))))
+    (cond ((not target) (user-error "No link on this line"))
+          ((string-prefix? "id:" target)
+           (guard (e ((error? e) (message "Brain link: ~a" (condition/report-string e)) #f))
+             (%brain-status-open-link (substring target 3 (string-length target)))))
+          (else (%markdown-open-link target)))))
 (define brain-status--keys
   '(("TAB" brain-status-fold "Fold or unfold section") ("g" brain-status-refresh "Refresh") ("x" brain-status-done "Mark done")
     ("t" brain-status-state "Change state") ("p" brain-status-priority "Set priority") ("d" brain-status-due "Set or clear due date")
     ("s" brain-status-schedule "Set or clear scheduled date") (":" brain-status-tag "Add or remove tags") ("e" brain-status-title "Edit title")
-    ("b" brain-status-body "Edit body") ("a" brain-status-add-task "Add task") ("n" brain-status-add-note "Add note")
+    ("b" brain-status-open "Edit item") ("a" brain-status-add-task "Add task") ("n" brain-status-add-note "Add note")
     ("u" brain-status-undo "Undo last Brain change") ("RET" brain-status-open "Open item") ("o" brain-status-follow "Follow outgoing link")
     ("l" brain-status-backlinks "Show backlinks") ("q" brain-status-quit "Quit window") ("?" brain-status-help "Show this menu")))
 (define-command (brain-status-help)
@@ -659,7 +624,7 @@
                          brain-task-add brain-task-capture brain-task-edit brain-capture-finalize brain-capture-kill
                          brain-capture-state brain-capture-priority brain-capture-schedule brain-capture-due brain-capture-tags
                          brain-status brain-status-fold brain-status-refresh brain-status-done brain-status-state brain-status-priority
-                         brain-status-due brain-status-schedule brain-status-tag brain-status-title brain-status-body brain-status-add-task
+                         brain-status-due brain-status-schedule brain-status-tag brain-status-title brain-status-add-task
                          brain-status-add-note brain-status-undo brain-status-open brain-status-follow brain-status-backlinks
                          brain-status-quit brain-status-help brain-status-follow-link))
 (put 'brain-task-add 'input-at-origin 'snapshot)
