@@ -126,6 +126,27 @@ test('typing during a save that took over another text does not put the old text
   assert.deepEqual((await brain.doc(id)).body, { title: 'Very Busy', text: 'Mine Base\n' });
 });
 
+test('an edit that says nothing, made during such a save, does not hide the text that was taken over', async () => {
+  const [id] = await start({ title: 'Blank', text: 'Base\n' }), b = await open(id);
+  await brain.set(id, { text: 'Theirs\n' });
+  const at = b.text.indexOf('Blank'), h = brain.hold('/v1/save');
+  Ed.applyBufferEdits(b, [{ pos: at, del: 0, ins: 'Very ', target: at }]);
+  await save(); await h.arrived;
+  Ed.applyBufferEdits(b, [{ pos: 4, del: 0, ins: '\n', target: 4 }]);
+  await saying(/later edits are not saved yet/, () => h.release());
+  await saying(/changed there meanwhile: the text/, save);
+  assert.match(b.text, /Theirs\n$/); assert.equal(b.modified, false);
+});
+
+test('a read that was on its way during a save does not put the older text back', async () => {
+  const [id] = await start({ title: 'Slow', text: 'Base\n' }), b = await open(id), h = brain.hold('/v1/show/');
+  const reopened = open(id); await h.arrived;
+  Ed.insertText(b, 'Mine ');
+  await saying(/Saved in Brain: Slow/, save);
+  h.release(); await reopened;
+  assert.match(b.text, /Mine Base\n$/); assert.equal((await brain.doc(id)).body.text, 'Mine Base\n');
+});
+
 test('typing during a save that conflicts meets the conflict again', async () => {
   const [id] = await start({ title: 'Clash', text: 'Base\n', state: 'one' }), b = await open(id);
   await brain.set(id, { text: 'Theirs\n', state: 'two' });
@@ -152,6 +173,31 @@ test('a text taken back after a save whose answer was lost is taken back in Brai
     await saying(/Saved in Brain/, save);
     assert.equal((await brain.doc(id)).body.text, 'Base\n'); assert.equal(b.modified, false);
   }
+});
+
+test('a save that is cut off after it took over another text leaves the draft on what it shows', async () => {
+  const [id] = await start({ title: 'Cut', text: 'Base\n' }), b = await open(id);
+  await brain.set(id, { text: 'Theirs\n' });
+  const at = b.text.indexOf('Cut'), h = brain.hold('/v1/save');
+  Ed.applyBufferEdits(b, [{ pos: at, del: 0, ins: 'Clean ', target: at }]);
+  await save(); await h.arrived;
+  brain.lose = 'before';
+  await saying(/may have been saved/, () => h.release());
+  assert.match(b.text, /Base\n$/);
+  await saying(/Saved in Brain: Clean Cut; changed there meanwhile: the text/, save);
+  assert.deepEqual((await brain.doc(id)).body, { title: 'Clean Cut', text: 'Theirs\n' }); assert.match(b.text, /Theirs\n$/);
+});
+
+test('a new document that somebody changed before its lost save was sent again shows that change', async () => {
+  await start();
+  await command('brain-new-note', 'Shared soon');
+  const b = cur();
+  await keys('i'); await type('Mine');
+  brain.lose = 'after';
+  await saying(/may have been saved/, save);
+  await brain.set(b.brainNote.id, { text: 'Theirs' });
+  await saying(/Saved in Brain: Shared soon; changed there meanwhile: the text/, save);
+  assert.match(b.text, /Theirs$/); assert.equal((await brain.doc(b.brainNote.id)).body.text, 'Theirs');
 });
 
 test('an empty field and a name that ends in a space are kept as they are written', async () => {

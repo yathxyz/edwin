@@ -154,6 +154,19 @@ test('a task draft that conflicts is kept; C-c C-c again puts it over what Brain
   assert.match(String((await body(id)).title), /Really: /);
 });
 
+test('a text of a task that somebody else changed is shown beside the draft', async () => {
+  const [, , id] = await show('t');
+  await brain.set(id, { text: 'Base' });
+  await keys('r'); on('Write the report'); await keys('RET'); await until(() => cur() === draft(), 'the draft');
+  draft().pt = draft().text.indexOf('Base'); Ed.insertText(draft(), 'Mine ');
+  await brain.set(id, { text: 'Theirs' });
+  await saying(/Changed there meanwhile: the text\. The draft is kept/, () => keys('C-c C-c'));
+  assert.equal(cur(), draft());
+  assert.ok(Ed.windowList().some((w: { buffer: { text: string; readOnly: boolean } }) => w.buffer.readOnly && /Theirs$/.test(w.buffer.text)));
+  await saying(/: saved/, () => keys('C-c C-c'));
+  assert.equal((await body(id)).text, 'Mine Base');
+});
+
 test('C-c C-k drops a draft after a question', async () => {
   await show('t');
   await keys('SPC o'); await until(() => cur() === draft(), 'the draft'); await type('Never mind');

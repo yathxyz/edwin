@@ -420,7 +420,7 @@ prim('%brain-status-pick', '', 'The tasks of the region, or the task at point, a
   const sections = [...new Set(lines.map(l => l.section!).filter(Boolean))];
   readable(s, sections);
   s.reselect = false;
-  return [new StatusPick(s, shown, sections, s.regionEpoch), shown.length, shown.length === 1 ? brain.oneLine(shown[0].title).slice(0, TEXT) : false];
+  return [new StatusPick(s, shown, sections, s.regionEpoch), shown.length, shown.length === 1 ? brain.oneLine(shown[0].title.slice(0, TEXT)) : false];
 });
 prim('%brain-status-change', 'PICK FIELDS', 'Change the tasks of PICK with FIELDS, an alist, each against the revision it showed', ([p, f]) => {
   if (!(p instanceof StatusPick)) return signal('wrong-type-argument', 'Expected the tasks a Brain status key was pressed on', p);
@@ -432,7 +432,7 @@ prim('%brain-status-change', 'PICK FIELDS', 'Change the tasks of PICK with FIELD
   const plans = p.shown.map(old => {
     if (existing(s, old.id).kind !== 'task') return signal('user-error', 'That item is no longer a Brain task');
     return { before: old, fields };
-  }).filter(({ before }) => Object.keys(inverse(before, patched(before, fields), fields)).length);
+  }).filter(({ before }) => [before, existing(s, before.id) as Task].every(t => Object.keys(inverse(t, patched(t, fields), fields)).length));
   if (!plans.length) { Ed.message('No Brain changes'); return false; }
   if (Evil.stateOf(s.b) === 'visual') Evil.setState(s.b, 'motion');
   s.b.markActive = false;

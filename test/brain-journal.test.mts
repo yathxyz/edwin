@@ -60,6 +60,16 @@ test('a first save whose answer was lost makes no second entry', async () => {
   assert.equal((await brain.titled('2026-10-20')).length, 1);
 });
 
+test('a first save whose answer was lost can be taken back', async () => {
+  await start();
+  const b = await goto('2026-10-20'); await type('Wrong.');
+  brain.lose = 'after';
+  await saying(/may have been saved/, () => keys('C-x C-s'));
+  Ed.applyBufferEdits(b, [{ pos: 0, del: b.text.length, ins: '', target: 0 }]);
+  await saying(/Saved in Brain: journal/, () => keys('C-x C-s'));
+  assert.equal((await body(b.brainNote.id)).text ?? '', '');
+});
+
 test('an entry that is open is read-only, and one that lost its hiding tag is not written to', async () => {
   const [open, id] = await start(entry('2026-10-19', 'Open.', ['journal']), entry('2026-10-20', 'Hidden.'));
   const b = await goto('2026-10-19');
