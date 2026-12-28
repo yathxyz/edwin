@@ -1,6 +1,6 @@
 # Edwin release highlights
 
-## Unreleased
+## 0.39.0
 
 **Brain**
 
