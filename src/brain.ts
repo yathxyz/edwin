@@ -20,7 +20,8 @@ interface BrainRow { id: string; title: string; place: string; at: string; tags:
 interface BrainLink { section: string; target: string | null; title: string; note: string }
 interface BrainNode extends BrainRow { text: string; links: BrainLink[] }
 interface BrainError { kind: 'missing' | 'unavailable' | 'refused' | 'conflict'; report: string; unknown: boolean; more?: unknown }
-type BrainReply = { via: BrainVia; value: unknown; error?: undefined } | { via: BrainVia; value?: undefined; error: BrainError };
+/* NOTETAGS: the tags this machine has set for its owner's new notes. */
+type BrainReply = { via: BrainVia; value: unknown; noteTags?: string[]; error?: undefined } | { via: BrainVia; value?: undefined; error: BrainError };
 /* A document being written: BASE 0 until it is saved, VIEW its fields as they were read, and LOST what was sent
    without an answer. */
 interface BrainDraft { id: string; base: number; view: BrainFields; lost: BrainFields[] }
@@ -97,7 +98,7 @@ const oneLine = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u202
 function said(x: unknown, via: BrainVia, write: boolean): BrainReply {
   if (!isObj(x) || typeof x.code !== 'number') return { via, error: { kind: 'unavailable', report: 'Brain gave an answer that cannot be read', unknown: write } };
   const { code, answer } = x;
-  if (code >= 200 && code < 300) return { via, value: answer };
+  if (code >= 200 && code < 300) return { via, value: answer, noteTags: tagsOf(x.note_tags) };
   const report = isObj(answer) && typeof answer.error === 'string' && answer.error ? oneLine(answer.error) : `Brain refused this (${code})`;
   const refused = code >= 400 && code < 500;
   return { via, error: { kind: code === 409 ? 'conflict' : refused ? 'refused' : 'unavailable', report, unknown: write && !refused, more: isObj(answer) ? answer.more : undefined } };
@@ -187,7 +188,7 @@ async function identity(o?: AskOptions) {
   const r = await ask('GET', '/v1/whoami', undefined, o), v = answered(r);
   if (!isObj(v) || !isObj(v.key) || typeof v.key.name !== 'string' || !isObj(v.hiding)) return signal('user-error', 'Brain did not say whose key this is');
   const unseen = words(v.does_not_see);
-  return { name: v.key.name, hiding: new Set(Object.keys(v.hiding).filter(t => !unseen.includes(t))), via: r.via, value: v };
+  return { name: v.key.name, hiding: new Set(Object.keys(v.hiding).filter(t => !unseen.includes(t))), via: r.via, noteTags: r.noteTags ?? [], value: v };
 }
 const NOTE_SCHEME = 'markdown-id';
 function noteRefAt(b: EdBuffer) {
@@ -214,8 +215,8 @@ const same = (k: string, a: unknown, b: unknown) => plainField(k, a) === plainFi
 const brief = (x: unknown) => { const t = oneLine(typeof x === 'string' ? x : x === null || x === undefined ? 'nothing' : JSON.stringify(x)); return t.length > 60 ? t.slice(0, 60) + '…' : t; };
 const fresh = (): BrainDraft => ({ id: crypto.randomUUID(), base: 0, view: {}, lost: [] });
 /* Save NOW, all fields of draft D, as the fields that differ from those read; D.view is then what Brain has.
-   Somebody else's change to other fields is no conflict and is taken over; one to the same field is, and a change
-   of tags stops a new text once, as it may have opened a private document. A conflict moves D on to what Brain has
+   Somebody else's change to other fields is no conflict and is taken over; one to the same field is, but tags put
+   on and taken off by both are joined. A change of tags stops a new text once, as it may have opened a private document. A conflict moves D on to what Brain has
    now, so that a save after it goes on top. A write whose answer was lost may be sent again: Brain takes a new
    document's ID once, and a change only on the state it was made from; D.lost tells our own earlier write from
    somebody else's. */
@@ -244,10 +245,12 @@ async function put(d: BrainDraft, now: BrainFields, via?: BrainVia): Promise<Bra
     }
     const newest = body, ours = (k: string) => d.lost.some(x => Object.hasOwn(x, k) && same(k, newest[k], x[k]));
     const theirs = [...new Set([...Object.keys(d.view), ...Object.keys(newest)])].filter(k => !same(k, newest[k], d.view[k]) && !same(k, newest[k], now[k]) && !ours(k));
-    const clash = theirs.filter(k => Object.hasOwn(set, k)), beside = theirs.filter(k => !Object.hasOwn(set, k));
+    const clash = theirs.filter(k => k !== 'tags' && Object.hasOwn(set, k)), beside = theirs.filter(k => !clash.includes(k));
     const said = (ks: string[]) => ks.map(k => (k === 'text' ? 'the text' : `${k} is now ${brief(newest[k])}`)).join(', ');
+    const was = words(d.view.tags), mine = words(now.tags);
     now = { ...now };
-    for (const k of beside) if (Object.hasOwn(newest, k)) now[k] = newest[k]; else delete now[k];
+    for (const k of beside) if (k === 'tags') now.tags = [...new Set([...words(newest.tags).filter(t => mine.includes(t) || !was.includes(t)), ...mine.filter(t => !was.includes(t))])];
+      else if (Object.hasOwn(newest, k)) now[k] = newest[k]; else delete now[k];
     Object.assign(d, { base: change, view: newest, lost: [] });
     if (clash.length || 'text' in set && beside.includes('tags')) return { kind: 'conflict', report: `Changed there meanwhile: ${said(theirs)}`, now };
     if (beside.length) also += `; changed there meanwhile: ${said(beside)}`;
@@ -261,18 +264,17 @@ async function create(body: BrainFields, via?: BrainVia): Promise<BrainDraft> {
   if (r.kind === 'unknown') r = await put(d, body, via);
   return 'report' in r ? signal('user-error', r.kind === 'unknown' ? `${r.report}; it may have been made: look for it before making it again` : r.report) : d;
 }
-/* The tags a new note starts with: those of brain-note-tags, MORE, and what edwind adds for the notes it saves. */
+/* The tags a new note starts with: MORE, those of brain-note-tags, and what the machine that asks has set for them. */
 async function noteTags(more: string[]) {
   const own = L.get('brain-note-tags');
   if (!L.isList(own) || !L.arr(own).every(t => typeof t === 'string')) return signal('user-error', 'Set brain-note-tags to a list of tag strings');
-  const { via } = await identity();
-  let served: string[] = [];
+  let { via, noteTags: set } = await identity();
   if (via === 'edwind') {
     const r = await Ed.sync.call({ cmd: 'brain-note-tags', args: [] });
     if (r.error) return signal('user-error', r.error.report || r.error.condition);
-    served = tagsOf(r.value);
+    set = tagsOf(r.value);
   }
-  return [...new Set([...L.arr(own) as string[], ...more, ...served])];
+  return [...new Set([...more, ...L.arr(own) as string[], ...set])];
 }
 
 /* ---------- a document as text ---------- */
@@ -284,7 +286,7 @@ const json = (s: string): { value: unknown } | null => { try { return { value: J
 function fieldText(k: string, v: unknown) {
   if (k === 'tags' && plainWords(v)) return v.join(' ');
   const plain = typeof v === 'string' && v && v === v.trim() && !/[\n\r\u2028\u2029]/.test(v) && !/^["[{]/.test(v) && (k === 'title' || !json(v));
-  return plain ? v : JSON.stringify(v);
+  return plain ? v : JSON.stringify(v).replace(/[\u2028\u2029]/g, c => (c === '\u2028' ? '\\u2028' : '\\u2029'));
 }
 function render(body: BrainFields) {
   const { title, tags, text: t, ...rest } = body;
@@ -323,15 +325,16 @@ const tagText = (x: unknown) => { const ts = tagsOf(x); return ts.length ? `:${t
 const linkText = (s: string) => oneLine(s).replace(/\[/g, '(').replace(/\]/g, ')');
 const brainLink = (s: string, ref: string) => `[${linkText(s) || ref}](id:${ref})`;
 const LIMIT = 50;
-/* What answers to Q as it is typed: titles and names with words that begin so, then what has its words in the
-   text. With nothing typed, what changed last. */
-async function titles(q: string, limit: number, o?: AskOptions): Promise<BrainRow[]> {
+/* What answers to Q as it is typed: titles and names with words that begin so (NAMED), then what has its words in
+   the text. With nothing typed, what changed last. */
+interface BrainHit extends BrainRow { named: boolean }
+async function titles(q: string, limit: number, o?: AskOptions): Promise<BrainHit[]> {
   const t = q.trim(), stops: (() => void)[] = [], onCancel = (stop: () => void) => { stops.push(stop); };
   o?.onCancel?.(() => { for (const stop of stops) stop(); });
   const read = (by: Query) => ask('GET', query('/v1/find', { ...by, limit }), undefined, { ...o, ...(o?.onCancel ? { onCancel } : {}) }).then(answered);
   const lists = await Promise.all(t ? [read({ title: t }), read({ words: t })] : [read({})]);
-  const rows = new Map<string, BrainRow>();
-  for (const v of lists) for (const r of isObj(v) && Array.isArray(v.found) ? v.found.map(rowOf) : []) if (!rows.has(r.id)) rows.set(r.id, r);
+  const rows = new Map<string, BrainHit>();
+  lists.forEach((v, i) => { for (const r of isObj(v) && Array.isArray(v.found) ? v.found.map(rowOf) : []) if (!rows.has(r.id)) rows.set(r.id, { ...r, named: i === 0 }); });
   return [...rows.values()].slice(0, limit);
 }
 /* An opaque session for Scheme: its frame, the route generation when it was attached, the serial of its
@@ -352,7 +355,7 @@ function detach(s: BrainSession) { s.detached = true; attachedSessions.delete(s)
 Ed.onFrameEvent(() => { for (const s of attachedSessions) if (!frameLive(s.frame)) detach(s); });
 const ended = () => new L.SchemeError('thread-cancelled', 'The Brain session has ended', []);
 const validRef = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && x.length <= 300 && !/[\x00-\x1f\x7f]/.test(x);
-const rowData = (r: BrainRow): SchemeValue => [r.id, r.title, r.place, L.listOf(r.tags)];
+const rowData = (r: BrainHit): SchemeValue => [r.id, r.title, r.place, L.listOf(r.tags), r.named];
 const nodeData = (n: BrainNode): SchemeValue => [n.id, n.title, n.links.slice(0, 1000).map(l => [l.section, l.target ?? false, l.title, l.note])];
 L.D('brain-attach', '[FRAME]', 'A Brain session for FRAME, the current frame by default, or the symbol unavailable.', ([f]: SchemeValue[]) => {
   const frame = L.absent(f) ? E.frame ?? E.implicit : f as object;
@@ -365,7 +368,7 @@ L.D('brain-attach', '[FRAME]', 'A Brain session for FRAME, the current frame by 
 L.D('brain-detach', 'SESSION', 'End SESSION and cancel its pending reads. Detaching twice does nothing.', ([s]: SchemeValue[]) => { detach(sessionOf(s)); return false; });
 L.D('brain-session-state', 'SESSION', 'The route generation and last request serial of SESSION as #(GENERATION SERIAL), or #f once it has ended.',
   ([x]: SchemeValue[]) => { const s = sessionOf(x); return sessionLive(s) ? [s.generation, s.serial] : false; });
-L.D('brain-query', 'SESSION QUERY', 'A future of #(GENERATION SERIAL RECORDS) for QUERY: #(titles TEXT LIMIT) gives rows #(ID TITLE PLACE TAGS), #(node REF) one #(ID TITLE LINKS) with links #(SECTION TARGET-or-#f TITLE NOTE), SECTION Backlinks, Links or Thread.',
+L.D('brain-query', 'SESSION QUERY', 'A future of #(GENERATION SERIAL RECORDS) for QUERY: #(titles TEXT LIMIT) gives rows #(ID TITLE PLACE TAGS NAMED?), NAMED? #f for one with TEXT only in its text, #(node REF) one #(ID TITLE LINKS) with links #(SECTION TARGET-or-#f TITLE NOTE), SECTION Backlinks, Links or Thread.',
   ([x, q]: SchemeValue[]) => {
     const s = sessionOf(x);
     if (!sessionLive(s)) throw ended();
@@ -395,13 +398,15 @@ L.D('%brain-debounce', 'MS CALLBACK', 'Schedule CALLBACK with background editor 
   return () => { clearTimeout(timer); return false; };
 });
 /* The node picker's minibuffer. Scheme owns the rows, labels, questions and which reply is current; PUBLISH
-   installs labels only while this reader is live in its frame, and a moved highlight stays on its node's ID.
-   Returns #(TEXT ROW MOVED?), with ROW #f for text that names no shown row. */
+   installs labels only while this reader is live in its frame, and a moved highlight stays on its node's ID. What
+   Brain gave for the text that stands there is not filtered again. A row that has it only in its text is taken when
+   the highlight is moved onto it. Returns #(TEXT ROW MOVED?), with ROW #f for text that names no shown row. */
 Ed.blockingEditorPrimitive('%brain-read-node', 'PROMPT INITIAL LABELS ROWS CHANGE ANNOTATE EXIT', 'Read a Brain node in the minibuffer, starting with LABELS for ROWS (internal).', async ([prompt, initial, ls, rows, change, annotate, exit]) => {
   const owner = E.frame, shown = new Map<string, SchemeValue>();
-  let labels: string[] = [], moved = false;
+  let labels: string[] = [], moved = false, first = 0, answered = L.S.str(initial);
   const mini = () => (E.frame === owner && E.mini?.opts === opts && !E.mini.done ? E.mini : null);
   const idOf = (label: string | null) => label !== null && (shown.get(label) as SchemeValue[] | undefined)?.[0];
+  const isNamed = (label: string | undefined) => label === undefined || (shown.get(label) as SchemeValue[] | undefined)?.[4] !== false;
   const install = (ls: SchemeValue, rows: SchemeValue) => {
     if (!Array.isArray(ls) || !Array.isArray(rows) || ls.length !== rows.length || !ls.every(l => typeof l === 'string'))
       return signal('wrong-type-argument', 'Expected labels and their rows');
@@ -410,19 +415,22 @@ Ed.blockingEditorPrimitive('%brain-read-node', 'PROMPT INITIAL LABELS ROWS CHANG
   const publish = ([ls, rows]: SchemeValue[]) => {
     const m = mini();
     if (!m) return false;
-    const c = m.cache, held = c && m.index > 0 && m.index < c.length ? idOf(c[m.index]) : false;
+    const c = m.cache, held = c && moved && m.index < c.length ? idOf(c[m.index]) : false;
     install(ls, rows);
-    m.cache = null; m.scroll = 0;
-    if (held) m.index = Math.max(0, Ed.miniCandidates().findIndex(l => idOf(l) === held));
+    m.cache = null; m.scroll = 0; answered = E.minibuf.text;
+    const now = Ed.miniCandidates(), at = held ? now.findIndex(l => idOf(l) === held) : -1;
+    first = isNamed(now[0]) ? 0 : -1; moved = at >= 0; m.index = moved ? at : first;
     Ed.scheduleRender();
     return false;
   };
   install(ls, rows);
   const flash = ([text]: SchemeValue[]) => { if (mini()) { E.miniFlash = ` [${L.S.str(text)}]`; Ed.scheduleRender(); } return false; };
   const opts: EdMiniOpts = { kind: 'brain-node', keepOrder: true, query: t => t.toLowerCase(),
+    label: l => l, match: l => `${l} ${answered}`, group: l => (isNamed(l) ? 0 : 1),
     annotate: l => L.S.str(L.apply(annotate, [shown.get(l) ?? false])),
-    onChange: text => { L.apply(change, [text, publish, flash]); },
-    onSelect: c => { moved = c !== null && (E.mini?.index ?? 0) > 0; },
+    onChange: text => { first = 0; L.apply(change, [text, publish, flash]); },
+    onOpen: () => { if (!isNamed(Ed.miniCandidates()[0])) E.mini!.index = first = -1; },
+    onSelect: c => { moved = c !== null && E.mini!.index !== first; },
     onExit: () => { L.apply(exit, []); } };
   const text = await Ed.readMini(L.S.str(prompt), L.S.str(initial), () => labels, opts);
   return [text, shown.get(text) ?? false, moved];

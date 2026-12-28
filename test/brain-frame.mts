@@ -1,4 +1,5 @@
 // An Edwin with a second-brain program to ask (fake-brain.mts), and what the Brain tests do with it.
+import { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { startEdwin } from './headless.mts';
 import { Transport, installProgram, type Fields } from './fake-brain.mts';
@@ -11,12 +12,12 @@ export const brain = new Transport();
 installProgram(edwin, brain);
 
 export const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
-export async function until(pred: () => unknown, what: string) {
-  for (let i = 0; !pred(); i++) { if (i > 500) throw new Error(`timeout waiting for ${what}; in ${cur().name}: ${cur().text}\n${messages().slice(-600)}`); await sleep(10); }
+export async function until(pred: () => unknown, what: string, ms = 5000) {
+  for (const t = performance.now(); !pred();) { if (performance.now() - t > ms) throw new Error(`timeout waiting for ${what}; in ${cur().name}: ${cur().text}\n${messages().slice(-600)}`); await sleep(10); }
 }
 export const cur = (): Core => E.current;
 export const messages = (): string => Ed.getBuffer('*Messages*').text;
-const press = (ks: string[]) => { for (const k of ks) Ed.feedKey(k); };
+const press = (ks: string[]) => { for (const k of ks) Ed.feedKey(k, true, undefined, true); };
 const named = (s: string) => [...s].map(ch => (ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch));
 /* Keys as they are typed, without waiting for what a command asks of Brain. */
 export const type = async (s: string) => { press(named(s)); await sleep(20); };
@@ -38,6 +39,8 @@ export const command = (name: string, ...args: unknown[]) => Ed.callWithEditorIO
 /* One window on *scratch* with nothing of Brain open, and Brain with nothing in it. */
 export async function start(...docs: Fields[]): Promise<string[]> {
   if (E.mini || E.prompt) { press(['C-g']); await sleep(10); }
+  const task = Ed.getBuffer('*Task*');
+  if (task) Ed.retireOwnedBuffer(task, () => true);
   Ed.deleteOtherWindows();
   Ed.setWindowBuffer(Ed.getBufferCreate('*scratch*'));
   for (const b of [...E.buffers]) if (b.brainNote || /^\*(brain|Journal|Agenda|Task|Brain Status)/.test(b.name)) { b.modified = false; b.brainNote = undefined; Ed.forgetBuffer?.(b); try { L.call('kill-buffer', [b]); } catch { /* a draft that a failed case left */ } }
@@ -49,5 +52,7 @@ export async function start(...docs: Fields[]): Promise<string[]> {
 export async function open(ref: string) { await command('brain-node-find', ref); return cur(); }
 export const save = () => keys('ESC C-x C-s');
 export const lastSave = () => { const w = brain.writes.at(-1)!; assert.equal(w.path, '/v1/save'); return w.body; };
+/* An agenda that is shown keeps asking. */
+after(async () => { await start(); });
 /* 9 in the morning of Tuesday 10 November 2026. */
 export const tuesday = () => scheme(`(define (current-time) ${+new Date(2026, 10, 10, 9) / 1000})`);

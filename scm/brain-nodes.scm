@@ -1,7 +1,8 @@
 ;;; Documents of Brain: the picker, links and backlinks. The host keeps the way Brain is asked and opens documents;
 ;;; a session's queries come back as plain rows with their route generation and request serial.
 
-;; Rows: titles #(ID TITLE PLACE TAGS); a node #(ID TITLE LINKS), each link #(SECTION TARGET-or-#f TITLE NOTE).
+;; Rows: titles #(ID TITLE PLACE TAGS NAMED?), NAMED? #f for one that has what was typed only in its text; a node
+;; #(ID TITLE LINKS), each link #(SECTION TARGET-or-#f TITLE NOTE).
 (define brain--limit 50)
 (define brain--debounce-ms 120)
 (define brain--follow-ms 200)
@@ -71,8 +72,7 @@
 ;; the latest question on the session's route is shown. RET takes a highlight moved onto a row, a typed task
 ;; reference, a row of the reply for what was typed, or else asks Brain afresh for the typed title.
 (define (brain--pick session prompt initial)
-  (let* ((seed (brain--titles session initial))
-         (shown (brain--label-rows seed)) (answered initial) (typed initial) (timer #f) (pending #f))
+  (let* ((shown (brain--label-rows (brain--titles session initial))) (answered initial) (typed initial) (timer #f) (pending #f))
     (define (current?) (or (string=? typed answered) (assoc typed shown)))
     (define (supersede)
       (when timer (timer) (set! timer #f))
@@ -85,11 +85,9 @@
           (let ((reply (future-wait f)))
             (when (and (eq? pending f) (brain--latest? session reply))
               (set! pending #f)
-              (let* ((rows (vector->list (vector-ref reply 2)))
-                     (old (filter (lambda (r) (not (find (lambda (n) (equal? (vector-ref n 0) (vector-ref r 0))) rows))) seed)))
-                (set! shown (brain--label-rows (append rows old)))
-                (set! answered text)
-                (publish (list->vector (map car shown)) (list->vector (map cdr shown)))))))))
+              (set! shown (brain--label-rows (vector->list (vector-ref reply 2))))
+              (set! answered text)
+              (publish (list->vector (map car shown)) (list->vector (map cdr shown))))))))
     (define (change text publish flash)
       (set! typed text)
       (supersede)
@@ -103,10 +101,10 @@
             ((regexp-match brain--task-ref input) (cons input input))
             (else
              (let* ((timely (current?)) (name (if timely (string-trim text) input)))
-               (cond ((and timely row) (pick row))
+               (cond ((and timely row (vector-ref row 4)) (pick row))
                      ((string-null? name) (cons #f name))
                      (else (let* ((rows (brain--titles session name))
-                                  (hit (or (brain--named rows name) (and (not timely) (pair? rows) (car rows)))))
+                                  (hit (or (brain--named rows name) (and (not timely) (pair? rows) (vector-ref (car rows) 4) (car rows)))))
                              (if hit (pick hit) (cons #f name)))))))))))
 
 ;; The same choice from a journal entry J: the title is asked for alone, kept in no history and searched on RET, so
@@ -142,7 +140,7 @@
     (when (buffer-read-only? buffer) (signal 'buffer-read-only buffer))
     (let* ((ref (and (string? ref) (not (string-null? (string-trim ref))) (string-trim ref)))
            (target (cond (ref (brain--call-with-session (lambda (s) (brain--node s ref))))
-                         ((%brain-journal-privacy) (%brain-note-create title (or label "") '()))
+                         ((%brain-journal-privacy) (%brain-note-create title (or label "") '("note")))
                          (else (let ((new (notes--capture title))) (%brain-note-create title (vector-ref new 0) (vector-ref new 2))))))
            (text (brain-link (or label (vector-ref target 1)) (vector-ref target 0))))
       (with-current-buffer buffer

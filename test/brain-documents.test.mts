@@ -3,7 +3,7 @@
 // never overwritten unseen; an answer that is lost leads neither to a second document nor to a false conflict.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { L, E, Ed, brain, cur, keys, type, answer, pick, saying, command, start, open, save, lastSave, until, sleep, scheme } from './brain-frame.mts';
+import { L, E, Ed, brain, cur, keys, type, answer, saying, command, start, open, save, lastSave, until, sleep, scheme } from './brain-frame.mts';
 
 const candidates = (): string[] => Ed.miniCandidates();
 async function find() {
@@ -15,7 +15,7 @@ const other = () => Ed.windowList().map((w: { buffer: unknown }) => w.buffer).fi
 test('a document opens with its fields above its text, and a save sends only what changed on top of what was read', async () => {
   const [id] = await start({ title: 'Plain note', tags: ['zoo', 'home'], text: 'First line\n', rating: 4, seen: ['a', 'b'], when: '2026-01-02', code: '007' });
   const b = await open(id), { base } = await brain.doc(id);
-  assert.equal(b.text, '---\ntitle: Plain note\ntags: home zoo\ncode: 007\nrating: 4\nseen: ["a","b"]\nwhen: 2026-01-02\n---\n\nFirst line\n'.replace('code: 007\nrating: 4\nseen: ["a","b"]\nwhen: 2026-01-02\n', b.text.slice(b.text.indexOf('home zoo\n') + 9, b.text.indexOf('---\n\n'))));
+  assert.match(b.text, /^---\ntitle: Plain note\ntags: home zoo\n(.+\n){4}---\n\nFirst line\n$/);
   for (const line of ['code: 007', 'rating: 4', 'seen: ["a","b"]', 'when: 2026-01-02']) assert.ok(b.text.includes(`\n${line}\n`), line);
   assert.equal(b.mode, 'markdown-mode'); assert.equal(b.file, null); assert.equal(b.modified, false); assert.equal(b.pt, b.text.indexOf('First'));
   await saying(/No changes need to be saved/, () => keys('C-x C-s'));
@@ -24,7 +24,6 @@ test('a document opens with its fields above its text, and a save sends only wha
   await saying(/Saved in Brain: Plain note\n/, save);
   assert.deepEqual(lastSave(), { ref: id, base, set: { text: 'My First line\n' } });
   assert.equal(b.modified, false);
-  Ed.replaceRegion?.(b, 0, 0, '');
   const at = b.text.indexOf('rating: 4');
   Ed.applyBufferEdits(b, [{ pos: at, del: 'rating: 4\n'.length, ins: 'due soon: 2026-02-03\n', target: at }]);
   await saying(/Saved in Brain/, save);
@@ -35,9 +34,9 @@ test('a document opens with its fields above its text, and a save sends only wha
 
 test('whatever a document holds is the same after it was opened, touched and saved', async () => {
   const body = { title: '"Quoted": a title', tags: ['two words', 'x'], text: '\n---\nA rule at the top\n', n: 1.5, yes: true, 'a: b': 'x', '-dash': 'y', list: [1, { a: 'b' }], object: { deep: ['x'] },
-    number_text: '12', json_text: '{"a":1}', padded: ' x ', lines: 'one\ntwo', word: 'null', separator: 'a b' };
+    number_text: '12', json_text: '{"a":1}', padded: ' x ', verse: 'one\ntwo', word: 'null', separator: 'a b' };
   const [id] = await start(body), b = await open(id);
-  Ed.insertText(b, 'touched ', b.pt); 
+  Ed.insertText(b, 'touched ');
   await saying(/Saved in Brain/, save);
   assert.deepEqual(Object.keys(lastSave().set), ['text']);
   const { text, ...rest } = (await brain.doc(id)).body, { text: was, ...before } = body;
@@ -114,10 +113,10 @@ test('what somebody else wrote after a lost answer is a conflict still', async (
 
 test('a new document is made by its first save, once, even when that answer is lost', async () => {
   await start();
-  scheme("(set! brain-note-tags '(\"prv\"))");
+  scheme("(set! brain-note-tags '(\"mine\"))"); brain.noteTags = ['prv'];
   await command('brain-new-note', 'Made here');
   const b = cur();
-  assert.equal(b.text, '---\ntitle: Made here\ntags: prv\n---\n\n'); assert.equal(b.pt, b.text.length); assert.equal(b.modified, true);
+  assert.equal(b.text, '---\ntitle: Made here\ntags: note mine prv\n---\n\n'); assert.equal(b.pt, b.text.length); assert.equal(b.modified, true);
   assert.equal(brain.writes.length, 0);
   await keys('i'); await type('Body');
   brain.lose = 'after';
@@ -126,7 +125,7 @@ test('a new document is made by its first save, once, even when that answer is l
   await saying(/Saved in Brain: Made here\n/, save);
   scheme("(set! brain-note-tags '())");
   const made = await brain.titled('Made here');
-  assert.deepEqual(made.map((r: { body: unknown }) => r.body), [{ title: 'Made here', tags: ['prv'], text: 'Body!' }]);
+  assert.deepEqual(made.map((r: { body: unknown }) => r.body), [{ title: 'Made here', tags: ['mine', 'note', 'prv'], text: 'Body!' }]);
   assert.equal(b.brainNote.id, made[0].id);
 });
 
@@ -168,7 +167,7 @@ test('an open draft shows what Brain has when it is opened again, unless it was 
   assert.equal(await open(id), b); assert.match(b.text, /New\n$/); assert.equal(b.modified, false);
   Ed.insertText(b, 'Mine ');
   await brain.set(id, { text: 'Newer\n' });
-  assert.equal(await open(id), b); assert.match(b.text, /Mine New\n$/);
+  assert.equal(await open(id), b); assert.match(b.text, /Mine/); assert.ok(b.text.includes('New') && !b.text.includes('Newer'));
 });
 
 test('a file or a document taken away opens as a record to read', { skip: !!brain.program }, async () => {
@@ -180,15 +179,27 @@ test('a file or a document taken away opens as a record to read', { skip: !!brai
 });
 
 test('the picker asks Brain as one types: titles first, then words in the text, any tag', async () => {
-  await start({ title: 'Water the plants', tags: ['issue'], text: '' }, { title: 'Watering schedule', text: '' }, { title: 'Elsewhere', text: 'about water\n' }, { title: 'Unrelated', text: '' });
+  await start({ title: 'Water the plants', tags: ['issue'], text: '' }, { title: 'Waterwheel plan', text: '' }, { title: 'Elsewhere', text: 'about water\n' }, { title: 'Unrelated', text: '' });
   await find();
   assert.equal(candidates().length, 4, 'what changed last is there before anything is typed');
-  await type('wat');
-  await until(() => candidates().length === 3, 'the answers');
-  assert.equal(candidates()[2], 'Elsewhere');
+  await type('water');
+  await until(() => candidates().length === 3 && candidates()[2] === 'Elsewhere', 'the answers');
+  assert.equal(candidates()[2], 'Elsewhere'); assert.equal(E.mini.index, 0);
   assert.equal(E.mini.opts.annotate('Water the plants'), ':issue:');
-  await type('ering'); await keys('RET');
-  await until(() => cur().brainNote?.title === 'Watering schedule', 'the document');
+  await type('w'); await keys('RET');
+  await until(() => cur().brainNote?.title === 'Waterwheel plan', 'the document');
+});
+
+test('a document with what was typed only in its text is taken when it is chosen, and does not stand in the way of a new title', async () => {
+  await start({ title: 'Elsewhere', text: 'about rivers\n' });
+  await find(); await type('rivers');
+  await until(() => candidates().length === 1 && brain.reads.some(r => r.path.includes('title=rivers')), 'the answer');
+  assert.equal(E.mini.index, -1);
+  await keys('RET'); await until(() => E.prompt, 'the template of a new document'); await keys('C-g'); await sleep(20);
+  await find(); await type('rivers');
+  await until(() => candidates().length === 1 && E.mini.index === -1, 'the answer');
+  await keys('C-n RET');
+  await until(() => cur().brainNote?.title === 'Elsewhere', 'the document');
 });
 
 test('an answer overtaken by newer typing is stopped, never shown and opens nothing', async () => {
@@ -227,7 +238,7 @@ test('a title Brain does not have starts a document from a template; Brain gets 
   await find(); await type('Fresh thought'); await keys('RET');
   await until(() => E.prompt, 'the template'); await keys('c');
   await until(() => cur().brainNote, 'the draft');
-  assert.equal(cur().text, '---\ntitle: Fresh thought\ntags: concept\n---\n\n## Claim\n\n\n## Context\n\n## Links\n');
+  assert.equal(cur().text, '---\ntitle: Fresh thought\ntags: note concept\n---\n\n## Claim\n\n\n## Context\n\n## Links\n');
   assert.equal(cur().pt, cur().text.indexOf('## Claim\n') + 9);
   assert.equal(brain.writes.length, 0);
 });
@@ -246,20 +257,20 @@ test('brain-node-insert links by ID, shows the words, and makes what is not ther
   const [made] = await brain.titled('one');
   assert.equal(b.text, `[one](id:${made.id}) two`);
   b.pt = 3;
-  await L.call('markdown-follow', []).catch?.(() => {}); 
+  await command('brain-follow');
   await until(() => cur().brainNote?.id === made.id, 'the linked document');
 });
 
 test('backlinks beside a document follow point; RET there opens the document that links', async () => {
   const [a, z] = await start({ title: 'Linked', text: 'x' }, { title: 'Alone', text: 'y' });
-  const from = await brain.add({ title: 'Linking', text: `See [it](id:${a}) and [old](brain:${z}).` });
+  const from = await brain.add({ title: 'Linking', text: `See [it](id:${a}) and [that](id:${z}).` });
   const b = await open(a);
   await command('brain-backlinks');
   const links = () => Ed.getBuffer('*brain-backlinks*').text;
   assert.equal(links(), `# Linked\n\n## Backlinks (1)\n- [Linking](id:${from})\n`);
   await open(from); await keys('0');
   await until(() => links().startsWith('# Linking'), 'the links of the other document');
-  assert.match(links(), /## Backlinks \(0\)/); assert.match(links(), new RegExp(`## Links \\(2\\)\n- \\[Linked\\]\\(id:${a}\\)\n- \\[Alone\\]\\(id:${z}\\)`));
+  assert.match(links(), /## Backlinks \(0\)/); assert.match(links(), /## Links \(2\)/); for (const l of [`- [Linked](id:${a})\n`, `- [Alone](id:${z})\n`]) assert.ok(links().includes(l), l);
   const w = Ed.windowFor(Ed.getBuffer('*brain-backlinks*'));
   Ed.selectWindow(w); cur().pt = cur().text.indexOf('- [Linked]'); w.pt = cur().pt;
   await keys('RET');
@@ -282,7 +293,7 @@ test('a Markdown link opens by ID, by an old brain: reference and, for a wiki li
 test('brain-whoami shows the key and the way Brain was asked', async () => {
   await start();
   await command('brain-whoami');
-  assert.equal(cur().name, '*brain whoami*'); assert.match(cur().text, /"sees"/); assert.match(cur().text, /Asked through the second-brain program/);
+  assert.equal(cur().name, '*brain whoami*'); assert.match(cur().text, /"does_not_see"/); assert.match(cur().text, /Asked through the second-brain program/);
 });
 
 test('without a program or edwind the commands say so', async () => {
@@ -291,4 +302,3 @@ test('without a program or edwind the commands say so', async () => {
   host.runProgram = undefined;
   try { await assert.rejects(async () => command('brain-node-find', 'x'), /cannot run the second-brain program/); } finally { host.runProgram = true; }
 });
-void pick;

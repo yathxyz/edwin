@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 
 type Core = any; // any: Edwin's core (src) is outside this program's types
 export type Fields = Record<string, unknown>;
-export interface Answer { code: number; answer: any }
+export interface Answer { code: number; answer: any; note_tags?: string[] }
 interface Doc { id: string; place: string; body: Fields; first: string; change: number; gone: boolean; by: string; made: string; at: string }
 
 const isObj = (x: unknown): x is Fields => !!x && typeof x === 'object' && !Array.isArray(x);
@@ -46,9 +46,9 @@ export class FakeBrain {
     return one.length ? one : all.filter(d => !d.gone && [d.body.title, ...words(d.body.names)].some(n => String(n ?? '').toLowerCase() === r));
   }
   private linksOf(d: Doc) {
-    return [...String(d.body.text ?? '').matchAll(/\]\((id|brain):([^)\s]+)\)/g)].flatMap(([, scheme, target]) => {
+    return [...String(d.body.text ?? '').matchAll(/\]\(id:([^)\s]+)\)/g)].map(([, target]) => {
       const written = decodeURIComponent(target), is = this.named(written).map(x => x.id);
-      return scheme === 'brain' && !is.length ? [] : [{ field: 'text', written: `${scheme}:${written}`, is, title: String(this.docs.get(is[0])?.body.title ?? ''), tags: words(this.docs.get(is[0])?.body.tags) }];
+      return { field: 'text', written: `id:${written}`, is, title: String(this.docs.get(is[0])?.body.title ?? ''), tags: words(this.docs.get(is[0])?.body.tags) };
     });
   }
   private show(ref: string): Answer {
@@ -62,11 +62,13 @@ export class FakeBrain {
   private find(q: URLSearchParams) {
     const lower = (s: unknown) => String(s ?? '').toLowerCase(), parts = (k: string) => lower(q.get(k)).split(/\s+/).filter(Boolean);
     const tags = q.getAll('tag'), title = parts('title'), text = parts('words'), where = q.has('where') ? JSON.parse(q.get('where')!) : {};
-    const begins = (s: string, ps: string[]) => ps.every(p => s.split(/[^\p{L}\p{N}]+/u).some(w => w.startsWith(p.replace(/[^\p{L}\p{N}]/gu, ''))));
+    const split = (s: string) => s.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+    const begins = (s: string, ps: string[]) => ps.flatMap(split).every(p => split(s).some(w => w.startsWith(p)));
+    const holds = (s: string, ps: string[]) => ps.flatMap(split).every(p => split(s).includes(p));
     const rows = [...this.docs.values()].reverse().filter(d => {
       const has = words(d.body.tags);
       return !d.gone && this.sees(d) && tags.every(t => (t.startsWith('-') ? !has.includes(t.slice(1)) : has.includes(t))) && !has.some(t => ASIDE.includes(t) && !tags.includes(t)) &&
-        begins([d.body.title, ...words(d.body.names)].map(lower).join(' '), title) && begins(lower(d.body.title) + ' ' + lower(d.body.text), text) && contains(d.body, where) &&
+        begins([d.body.title, ...words(d.body.names)].map(lower).join(' '), title) && holds(lower(d.body.title) + ' ' + lower(d.body.text), text) && contains(d.body, where) &&
         (!q.has('has') || Object.hasOwn(d.body, q.get('has')!)) && (!q.has('open') || !d.body.resolved);
     });
     const skip = Number(q.get('skip') ?? 0);
@@ -130,6 +132,8 @@ export class Transport {
   readonly fake = new FakeBrain();
   readonly program = process.env.BRAIN_TEST_PROGRAM;
   asked: Asked[] = [];
+  /* What the program says of the tags for the owner's new notes. */
+  noteTags: string[] = [];
   /* The next save is lost before it arrives, or its answer after it was made. */
   lose: 'before' | 'after' | null = null;
   /* Gives the answer to a request instead of the service. */
@@ -174,7 +178,7 @@ export class Transport {
       if (!found.length) break;
       for (const r of found) await this.raw('POST', '/v1/hide', { ref: r.id });
     }
-    Object.assign(this, { asked: [], lose: null, instead: null, holds: [] });
+    Object.assign(this, { asked: [], lose: null, instead: null, holds: [], noteTags: [] });
   }
   async add(body: Fields): Promise<string> {
     const r = await this.raw('POST', '/v1/save', { id: crypto.randomUUID(), body });
@@ -201,7 +205,7 @@ export function installProgram({ L, host }: { L: Core; host: object }, t: Transp
     const r = await t.request({ method, path, body: input === false ? undefined : JSON.parse(String(input)) },
       stop => { if (cancel !== false) L.apply(cancel, [() => { stopped = true; stop(); return false; }]); });
     if (stopped) return [L.intern('cancelled'), false, '', '', '', false];
-    return r ? [exited, 0, JSON.stringify(r), '', '', false] : [exited, 1, '', 'no answer from http://brain; it may have been saved all the same', '', false];
+    return r ? [exited, 0, JSON.stringify({ ...r, ...(t.noteTags.length ? { note_tags: t.noteTags } : {}) }), '', '', false] : [exited, 1, '', 'no answer from http://brain; it may have been saved all the same', '', false];
   });
 }
 

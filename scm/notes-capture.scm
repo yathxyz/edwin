@@ -1,8 +1,8 @@
 (defvar note-capture-templates
-  '(("n" "note" "%?" ())
-    ("c" "concept" "## Claim\n%?\n\n## Context\n\n## Links\n" ("concept"))
-    ("p" "project" "## Outcome\n%?\n\n## Notes\n\n## Links\n" ("project"))
-    ("s" "source" "## Summary\n%?\n\n## Notes\n\n## Links\n" ("source")))
+  '(("n" "note" "%?" ("note"))
+    ("c" "concept" "## Claim\n%?\n\n## Context\n\n## Links\n" ("note" "concept"))
+    ("p" "project" "## Outcome\n%?\n\n## Notes\n\n## Links\n" ("note" "project"))
+    ("s" "source" "## Summary\n%?\n\n## Notes\n\n## Links\n" ("note" "source")))
   "What a new document starts with, as (KEY DESCRIPTION TEXT TAGS). In TEXT, %? is where point goes, %<FORMAT> the date and ${title} the title.")
 
 (define (notes--choose-template templates)

@@ -4,7 +4,7 @@
 (define-command (brain-new-note title)
   "Open a new document titled TITLE as a Markdown buffer. Brain gets it on its first save."
   (interactive (begin (%brain-require) (list (read-minibuffer-string "Note title: " "" #f #t))))
-  (%brain-note-draft title "" 0 '())
+  (%brain-note-draft title "" 0 '("note"))
   #f)
 
 ;; :wq and ZZ in a draft: close it once saved, if the save left it the current buffer.
