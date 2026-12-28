@@ -1,5 +1,19 @@
 # Edwin release highlights
 
+## Unreleased
+
+**Brain**
+
+- edwind and the AI's memory tools talk to `second-brain`; the old `brain` service no longer works with them.
+- edwind has one key to it instead of five tokens. In NixOS set `services.edwind.brain.url`, `.keyFile` and `.noteTags`; in
+  `edit.json`, `brain` is `{url, credential, noteTags}`. The old options and fields are refused, so take them out before you update.
+- Edwin no longer sends the titles, tags and links of your note files to Brain. The files stay as they are, and Edwin removes
+  nothing that Brain already has of them. `projector.json` in edwind's state directory can be deleted.
+- Flashcards can no longer be read or reviewed through edwind: `brain-decks`, `brain-cards`, `brain-reviews` and
+  `brain-reviews-add` are gone.
+- In standalone Edwin the AI's memory tools take their address and key from `brain` in `edit.json`, no longer from `BRAIN_URL` and
+  `BRAIN_TOKEN_FILE`. Before you approve a request, it also shows which key is used and what that key can see.
+
 ## 0.38.0
 
 **Starting an agent**

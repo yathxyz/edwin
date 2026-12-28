@@ -57,7 +57,7 @@ const provider = http.createServer(async (req, res) => {
 let dir: TestDir, child: EdwindChild, origin: string, memoryTrace: string;
 before(async () => {
   origin = await new Promise(resolve => provider.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${(provider.address() as AddressInfo).port}`)));
-  dir = makeDir({ brain: { url: 'https://brain.invalid/', readCredential: 'ai-fixture-read', notesCredential: 'ai-fixture-notes' } });
+  dir = makeDir({ brain: { url: 'https://brain.invalid/', credential: 'ai-fixture-key', noteTags: ['prv'] } });
   fs.writeFileSync(path.join(dir.dirs.notes, 'target.txt'), 'Before\n');
   fs.writeFileSync(path.join(dir.dirs.notes, 'other.txt'), 'Private note fixture\n');
   const mock = path.join(dir.root, 'recorded-memory.mjs');
@@ -65,10 +65,11 @@ before(async () => {
   fs.writeFileSync(mock, `
     import fs from 'node:fs';
     import { BrainClient } from ${JSON.stringify(pathToFileURL(path.join(EDWIN, 'server/brain.mts')).href)};
-    BrainClient.prototype.ask = async function (what, _credential, method, route, query, body, signal) {
+    BrainClient.prototype.ask = async function (request, signal) {
       signal.throwIfAborted();
-      fs.appendFileSync(${JSON.stringify(memoryTrace)}, JSON.stringify({method, route, query, body}) + '\\n');
-      return { value: { results: [{ title: 'Saturday hike', internal_fixture: 'not disclosed' }] } };
+      if (request.path === '/v1/whoami') return { code: 200, answer: { key: { name: 'fixture-agent', sees: ['prv'] }, hiding: { prv: { seals: false } }, does_not_see: [] } };
+      fs.appendFileSync(${JSON.stringify(memoryTrace)}, JSON.stringify(request) + '\\n');
+      return { code: 200, answer: request.body ? { id: request.body.id, change: 1 } : { found: [{ title: 'Saturday hike', internal_fixture: 'not disclosed' }] } };
     };`);
   child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: undefined, NODE_OPTIONS: `--import=${pathToFileURL(mock).href}` } });
 });
@@ -208,24 +209,26 @@ test('Brain calls are separately reviewed against the service; only approved req
       const rid = frame.newRid();
       frame.send({ t: 'call', cmd: 'ai-review-tool', rid, ctx: {} });
       const ask = await frame.next(m => m.t === 'ask' && m.rid === rid);
+      assert.match(ask.preview, /Brain identity: \{"name":"fixture-agent","sees":\["prv"\]/);
       if (operation === 'search') {
-        assert.match(ask.preview, /https:\/\/brain\.invalid\/v1\/titles/);
+        assert.match(ask.preview, /https:\/\/brain\.invalid\/v1\/find/);
         assert.match(ask.preview, /weekend plans/);
         assert.equal(fs.existsSync(memoryTrace), false);
       } else {
-        assert.match(ask.preview, /https:\/\/brain\.invalid\/v1\/nodes/);
+        assert.match(ask.preview, /https:\/\/brain\.invalid\/v1\/save/);
         assert.match(ask.preview, /Pack a map\./);
         assert.equal(fs.readFileSync(memoryTrace, 'utf8').trim().split('\n').length, 1);
       }
       frame.send({ t: 'answer', rid, value: { review: true, approved } });
       assert.match(value(await wait), /Final reply/);
     }
-    assert.deepEqual(fs.readFileSync(memoryTrace, 'utf8').trim().split('\n').map(line => JSON.parse(line)),
-      [{ method: 'GET', route: 'v1/titles', query: { q: 'weekend plans', limit: '5' } },
-       { method: 'POST', route: 'v1/nodes', query: {}, body: { kind: 'note', tags: [], title: 'Trip', body: 'Pack a map.' } }]);
+    const requests = fs.readFileSync(memoryTrace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.match(requests[1].body.id, /^[\da-f]{8}-/);
+    assert.deepEqual(requests, [{ method: 'GET', path: '/v1/find?words=weekend%20plans&limit=5' },
+      { method: 'POST', path: '/v1/save', body: { id: requests[1].body.id, body: { title: 'Trip', text: 'Pack a map.', tags: ['note', 'prv'] } } }]);
     const wire = JSON.stringify(streams.findLast(s => s.route === '/anthropic/memory-search')!.body.messages);
     assert.match(wire, /Saturday hike/);
-    assert.doesNotMatch(wire, /internal_fixture|ai-brain-memory-source|brain\.invalid/);
+    assert.doesNotMatch(wire, /internal_fixture|ai-brain-memory-source|brain\.invalid|fixture-agent/);
   } finally { frame.close(); cli.close(); }
 });
 

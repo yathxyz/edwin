@@ -24,9 +24,8 @@ and Brain, not an Org major mode. The interfaces below are proposals.
   [`brain.scm`](../../scm/brain.scm) already constructs literal CLI arguments.
 - [`brain-status.ts`](../../src/brain-status.ts) is a native dashboard. It retains
   a failed section's rows, overlays writes, and reconciles each result. Agenda
-  refresh separately compares text, task IDs and task revisions. The daemon task
-  feed reports that tasks changed, not which revision is safe to edit
-  ([`server/brain.mts`](../../server/brain.mts), `TaskFeed` and `BrainClient.follow`).
+  refresh separately compares text, task IDs and task revisions.
+  edwind holds the key and passes the frame's requests on ([`server/brain.mts`](../../server/brain.mts)).
 
 ## Boundary
 
@@ -153,8 +152,7 @@ a credential; Scheme, frame options and prompts cannot override this choice.
 Frame attachment is already host-owned: [`src/sync.ts`](../../src/sync.ts)
 `start`, `onClose`, `close` manage transport; `started` is not `online`.
 `brain-attach`/`brain-detach` acquire/release a *feature lease*, not new transport
-commands or a Brain login. The [projector](../../server/projector.mts) remains
-edwind's file-to-Brain publisher; this proposal adds no operation to attach a
+commands or a Brain login. This proposal adds no operation to attach a
 file to a node or convert a projected note to a held note.
 
 Move command definitions, prompts, templates, node/link labels, backlinks

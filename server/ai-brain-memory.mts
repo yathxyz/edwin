@@ -1,8 +1,8 @@
-// The reviewed tools share input bounds and return only titles (never snippets or node bodies).
-import type { ModelSignal, ModelsPlatform } from './ai-models.mts';
+// The second brain's settings and the reviewed memory tools, for edwind and standalone Edwin. The tools share
+// input bounds and return only titles (never documents).
+import type { ModelSignal } from './ai-models.mts';
 
-export const MEMORY_SEARCH_LIMIT = 5;
-export const MEMORY_CREATED = 'Memory note created.';
+const SEARCH_LIMIT = 5;
 const TITLE_LIMIT = 200, BODY_LIMIT = 4096;
 
 export type BrainMemoryOperation = 'search' | 'add';
@@ -20,75 +20,71 @@ export interface BrainMemoryAdapter {
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const text = (value: unknown, limit: number): value is string => typeof value === 'string' && value.length <= limit;
 
-export function memoryQuery(args: Readonly<Record<string, unknown>>): string {
+/* What is a word for a tag, in Scheme lists and on a command line too. */
+const TAG = /^[^\s"(),:+.\-][^\s"(),:]{0,63}$/u;
+export interface BrainConfig { url: string; credential: string; noteTags: string[] }
+/* The `brain` of edit.json. Scheme can name the credentials in MODELS, so the key may not be one of those. */
+export function brainConfig(raw: unknown, models: unknown): BrainConfig {
+  if (!record(raw)) throw new Error('brain must be an object');
+  const { url, credential, noteTags = [], ...rest } = raw;
+  const [other] = Object.keys(rest);
+  if (other !== undefined) throw new Error(`brain: unknown field ${JSON.stringify(other)}`);
+  if (typeof url !== 'string' || !/^https?:\/\/[^\s/?#@]+(?:\/[^\s?#]*)?$/i.test(url)) throw new Error('brain.url must be an http or https URL without a query');
+  if (typeof credential !== 'string' || !/^[a-z0-9-]{1,32}$/.test(credential)) throw new Error('brain.credential must be a credential name');
+  if (record(models) && (record(models.credentials) && Object.hasOwn(models.credentials, credential)
+      || Object.values(models).some(m => record(m) && m.credential === credential)))
+    throw new Error(`brain.credential ${JSON.stringify(credential)} is also a models credential`);
+  if (!Array.isArray(noteTags) || !noteTags.every(t => typeof t === 'string' && TAG.test(t))) throw new Error('brain.noteTags must be a list of tags such as ["prv"]');
+  return { url, credential, noteTags };
+}
+
+function memoryQuery(args: Readonly<Record<string, unknown>>): string {
   if (!text(args.query, TITLE_LIMIT) || !args.query.trim()) throw new Error('Use a nonempty search of up to 200 characters');
   return args.query;
 }
 
-export function memoryNote(args: Readonly<Record<string, unknown>>): { title: string; body: string } {
+function memoryNote(args: Readonly<Record<string, unknown>>): { title: string; text: string } {
   if (!text(args.title, TITLE_LIMIT) || !args.title.trim() || !text(args.body, BODY_LIMIT))
     throw new Error('Use a note title of up to 200 characters and a body of up to 4096');
-  return { title: args.title, body: args.body };
+  return { title: args.title, text: args.body };
 }
 
-export function memoryTitles(value: unknown): string {
-  if (!record(value) || !Array.isArray(value.results)) throw new Error('Brain search returned no results list');
-  return value.results.slice(0, MEMORY_SEARCH_LIMIT).flatMap(r => record(r) && typeof r.title === 'string' ? [r.title.slice(0, TITLE_LIMIT)] : [])
+function memoryTitles(value: unknown): string {
+  if (!record(value) || !Array.isArray(value.found)) throw new Error('Brain search returned no list');
+  return value.found.slice(0, SEARCH_LIMIT).flatMap(r => record(r) && typeof r.title === 'string' ? [r.title.slice(0, TITLE_LIMIT)] : [])
     .join('\n') || 'No matches.';
 }
 
-export interface BrainHttpTarget {
-  recipient: string;
-  credential: string;
-  token: string;
-  tags: string[];
-  timeout: number;
-  fixedLoopback: boolean;
+/* Who the key is, as the person is shown it and as it is compared before the request. The service leaves `sees`
+   out when it is empty. Never display raw whoami JSON. */
+function brainIdentity(value: unknown): string {
+  const words = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 64 && v.every(tag => text(tag, 200));
+  if (!record(value) || !record(value.key) || !text(value.key.name, 200) || !value.key.name
+      || !record(value.hiding) || !words(Object.keys(value.hiding)) || !words(value.does_not_see))
+    throw new Error('Brain did not identify this key and what it sees');
+  const { name, sees = [] } = value.key;
+  if (!words(sees)) throw new Error('Brain did not identify this key and what it sees');
+  return JSON.stringify({ name, sees: [...sees].sort(), hiding: Object.keys(value.hiding).sort(), does_not_see: [...value.does_not_see].sort() });
 }
 
-function brainIdentity(value: unknown) {
-  if (!record(value) || !text(value.actor, 200) || !value.actor || !text(value.trust, 80) || !value.trust
-      || !text(value.token, 200) || !value.token || !(value.actor_name === null || text(value.actor_name, 200))
-      || !Array.isArray(value.clearance) || value.clearance.length > 64 || !value.clearance.every(tag => text(tag, 200)))
-    throw new Error('Brain did not identify its actor and clearance');
-  // `token` here is Brain's public label, not a credential. Never display or return raw whoami JSON.
-  return { actor: value.actor, name: value.actor_name, trust: value.trust, label: value.token, clearance: [...value.clearance].sort() };
-}
-
-// The open adapter makes one bounded hop and never follows a redirect.
-export function installBrainHttpMemory(config: (op: BrainMemoryOperation) => BrainHttpTarget,
-    open: ModelsPlatform['open']): BrainMemoryAdapter['plan'] {
+export interface BrainMemoryTarget { recipient: string; credential: string; tags: string[] }
+/* TARGET is the configuration now, compared before anything is sent. ASK makes one request there, a POST when it
+   has a body, without following a redirect, and gives the JSON of a 2xx answer. */
+export function brainMemoryPlan<T extends BrainMemoryTarget>(target: () => T,
+    ask: (target: T, path: string, body: Record<string, unknown> | undefined, signal: BrainMemorySignal) => Promise<unknown>): BrainMemoryAdapter['plan'] {
   return async (op, args, signal) => {
-    const target = config(op), tags = JSON.stringify(target.tags);
-    const unchanged = () => {
-      const current = config(op);
-      if (current.recipient !== target.recipient || current.fixedLoopback !== target.fixedLoopback
-          || current.credential !== target.credential || current.token !== target.token
-          || current.timeout !== target.timeout || JSON.stringify(current.tags) !== tags)
-        throw new Error('The approved Brain recipient or configuration changed');
-    };
-    const note = op === 'add' ? { kind: 'note', tags: target.tags, ...memoryNote(args) } : null;
-    const route = note ? '/v1/nodes' : '/v1/search';
-    const search = note ? '' : `?q=${encodeURIComponent(memoryQuery(args))}&limit=${MEMORY_SEARCH_LIMIT}`;
-    const auth = { authorization: `Bearer ${target.token}` };
-    const write = { ...auth, 'content-type': 'application/json', 'x-brain-session': 'edwin' };
-    async function request(path: string, signal: BrainMemorySignal, maxBytes: number, body?: string): Promise<unknown> {
-      const response = await open({ url: target.recipient + path, method: body === undefined ? 'GET' : 'POST',
-        headers: body === undefined ? auth : write, body: body ?? '', deadline: Date.now() + target.timeout,
-        maxBytes, fixedLoopback: target.fixedLoopback, signal });
-      try {
-        if (response.status < 200 || response.status >= 300) throw new Error('Brain did not complete the request');
-        let json = '', chunk: string | null;
-        while ((chunk = await response.next()) !== null) json += chunk;
-        return JSON.parse(json);
-      } finally { response.cancel(); }
-    }
-    const who = async (signal: BrainMemorySignal) => JSON.stringify(brainIdentity(await request('/v1/whoami', signal, 16 * 1024)));
+    const to = target(), approved = JSON.stringify(to);
+    const unchanged = () => { if (JSON.stringify(target()) !== approved) throw new Error('The approved Brain recipient or configuration changed'); };
+    const tags = [...new Set(['note', ...to.tags])];
+    const note = op === 'add' ? { id: crypto.randomUUID(), body: { ...memoryNote(args), tags } } : undefined;
+    const route = note ? '/v1/save' : '/v1/find';
+    const path = note ? route : `${route}?words=${encodeURIComponent(memoryQuery(args))}&limit=${SEARCH_LIMIT}`;
+    const who = async (signal: BrainMemorySignal) => brainIdentity(await ask(to, '/v1/whoami', undefined, signal));
     const identity = await who(signal);
     unchanged();
     return {
-      preview: `Separate Brain recipient: ${target.recipient}${route}\nBrain identity: ${identity}\n`
-        + (note ? `Create a held memory note (tags: ${tags}).\n` : 'Search memory (up to five titles).\n'),
+      preview: `Separate Brain recipient: ${to.recipient}${route}\nBrain identity: ${identity}\n`
+        + (note ? `Save a note (tags: ${JSON.stringify(tags)}).\n` : 'Search memory (up to five titles).\n'),
       async check(signal) {
         unchanged();
         const now = await who(signal);
@@ -97,10 +93,10 @@ export function installBrainHttpMemory(config: (op: BrainMemoryOperation) => Bra
       },
       async run(signal) {
         unchanged();
-        const reply = await request(route + search, signal, 128 * 1024, note ? JSON.stringify(note) : undefined);
+        const reply = await ask(to, path, note, signal);
         if (!note) return memoryTitles(reply);
-        if (!record(reply)) throw new Error('Brain did not return a created note');
-        return MEMORY_CREATED;
+        if (!record(reply) || reply.id !== note.id) throw new Error('Brain did not confirm the note');
+        return 'Memory note created.';
       },
     };
   };

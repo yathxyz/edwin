@@ -108,11 +108,11 @@ def main():
                 log.write(json.dumps({"path": path, "body": body, "query": query}) + "\n")
             if path == "/v1/whoami":
                 actor = (home / "brain-actor").read_text(encoding="ascii").strip()
-                answer = {"actor": actor, "actor_name": "Brain fixture actor", "trust": "agent",
-                          "token": "fixture label", "clearance": ["fixture-private"], "hiding": {"fixture-private": "Fixture actor only"},
-                          "extra": "unsent-whoami-field"}
-            elif path == "/v1/search":
-                if query.get("q") == ["wait-fixture"]:
+                answer = {"key": {"name": actor, "sees": ["fixture-private"], "extra": "unsent-key-field"},
+                          "hiding": {"fixture-log": {"seals": True}, "fixture-private": {"seals": False}},
+                          "does_not_see": ["fixture-log"], "extra": "unsent-whoami-field"}
+            elif path == "/v1/find":
+                if query.get("words") == ["wait-fixture"]:
                     self.connection.settimeout(10)
                     self.close_connection = True
                     try:
@@ -123,16 +123,16 @@ def main():
                     except TimeoutError:
                         pass
                     return
-                if query.get("q") == ["redirect-fixture"]:
+                if query.get("words") == ["redirect-fixture"]:
                     self.send_response(307)
-                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/v1/search?q=unapproved")
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/v1/find?words=unapproved")
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
                 titles = ["Brain fixture title", "x" * 201, "Third", "Fourth", "Fifth", "unsent-sixth-title"]
-                answer = {"results": [{"id": "unsent-id", "title": title, "snippet": "unsent-snippet"} for title in titles]}
+                answer = {"found": [{"id": "unsent-id", "title": title, "body": {"text": "unsent-text"}} for title in titles]}
             else:
-                answer = {"id": "unsent-created-id", **body}
+                answer = {"id": body["id"], "change": 1, "new_tags": ["unsent-new-tag"]}
             result = json.dumps(answer).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -142,13 +142,13 @@ def main():
 
         def do_GET(self):
             url = urlsplit(self.path)
-            if url.path in ("/v1/whoami", "/v1/search"):
+            if url.path in ("/v1/whoami", "/v1/find"):
                 return self.brain(url.path, query=parse_qs(url.query))
             self.send_error(404)
 
         def do_POST(self):
             nonlocal count
-            if self.path == "/v1/nodes":
+            if self.path == "/v1/save":
                 return self.brain(self.path, body=json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             if self.path not in ("/v1/chat/completions", "/infill"):
                 self.send_error(404)
@@ -197,7 +197,8 @@ def main():
             "models": {
                 "openai": {"baseUrl": origin, "credential": "fake-model-key"},
                 "tiers": {"default": "fixture-chat"},
-            }
+            },
+            "brain": {"url": origin, "credential": "brain-key", "noteTags": ["fixture-private"]},
         }), encoding="utf-8")
         with (config / "init.scm").open("x", encoding="utf-8") as init:
             init.write(
@@ -217,7 +218,7 @@ def main():
             tool_file.write("before-fixture\n")
         trace.touch(exist_ok=False)
         brain_trace.touch(exist_ok=False)
-        (home / "brain-token").write_text(brain_credential + "\n", encoding="ascii")
+        (credentials / "brain-key").write_text(brain_credential + "\n", encoding="ascii")
         (home / "brain-actor").write_text("fixture-actor-original\n", encoding="ascii")
         print(origin, flush=True)
         server.serve_forever()
