@@ -170,8 +170,8 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('ESC', '/', ...'nowhere', 'RET'); assert.match(s.buffer('Session').text, /nothing matches/); assert.ok(pages <= 2, 'and what is not there needs no reading');
     const old = await open(t, mode, day(false)); await old.press('/', ...'Done 3', 'RET'); for (let i = 0; i < 9; i++) await old.settle();
     assert.match(old.text(), /Done 3$/m, 'a Workbench that cannot look for it: all is read here'); assert.match(old.text().replace(/\s+/g, ' '), /under 18 prompts; of long texts only the beginning was searched/);
-    await old.press('ESC', '/', ...'is:run', 'RET'); for (let i = 0; i < 9; i++) await old.settle(); assert.match(old.text(), /of \d+ entries/); assert.doesNotMatch(old.text(), /beginning/, 'a filter alone reads no texts');
-    await old.press('ESC', '/', ...'nowhere', 'RET'); for (let i = 0; i < 9; i++) await old.settle(); assert.match(old.text(), /nothing matches in what is here; of long\s+texts that is the beginning/);
+    await old.press('ESC', '/', ...'is:run', 'RET'); for (let i = 0; i < 9; i++) await old.settle(); assert.match(old.text(), /of \d+ entries/); assert.doesNotMatch(old.text(), /beginning/, 'no such words where only a filter is asked for');
+    await old.press('ESC', '/', ...'pinecone', 'RET'); for (let i = 0; i < 9; i++) await old.settle(); assert.match(old.text(), /nothing matches in what is here; of\s+long\s+texts that is the beginning/);
   });
 
   test(`${mode}: a word far in a long message is shown under it, a helper's row is not taken for one of the session, and a prompt that could not be read is asked for again`, async t => {

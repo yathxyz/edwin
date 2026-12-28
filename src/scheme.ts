@@ -1917,9 +1917,9 @@ function compValuesStore(formals: Formals, scope: Scope | null) {
   };
 }
 /* The arguments of a tail call, as a rest parameter and not as a literal. V8 counts for each array literal how much of what
-   it made outlives a collection, and past 85 % makes all of it in the old generation, where a loop pays for each turn.
-   All Scheme code shares the one literal of compCall, and what ran while Edwin started brought it to that limit in most
-   processes. V8 keeps no such count for a rest parameter. */
+   it made outlives a collection. From 85 % of a large enough number on it may make the next ones in the old generation,
+   where a loop pays for each turn. All Scheme code shares the one literal of compCall, and what ran while Edwin started
+   brought it to that limit in most processes. V8 keeps no such count for a rest parameter. */
 const argsOf = (...args: SchemeValue[]): SchemeValue[] => args;
 function compCall(form: Pair, scope: Scope | null, tail: boolean): SchNode {
   const fc = comp(form.car, scope, false);
