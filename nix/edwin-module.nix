@@ -64,7 +64,7 @@ in
           models.anthropic.credential = "anthropic-api-key";
           brain = {
             url = "https://brain.example";
-            readCredential = "brain-read-token";
+            credential = "brain-key";
           };
         };
         description = ''
