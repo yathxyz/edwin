@@ -62,7 +62,7 @@ function retireMessage(b: EdBuffer, name: string, ver: number, mode = 'vc-messag
   const { dirtyGeneration, readOnly } = b;
   Ed.retireOwnedBuffer(b, () => b.name === name && b.file === null && b.mode === mode &&
     b.ver === ver && b.dirtyGeneration === dirtyGeneration && b.readOnly === readOnly &&
-    !b.shared && !b.brainNote && !b.brainBody && !b.saveLocalBuffer && !b.vcMessage);
+    !b.shared && !b.brainNote && !b.saveLocalBuffer && !b.vcMessage);
 }
 function abortMessage(b: EdBuffer) {
   const name = messageOwners.get(b);

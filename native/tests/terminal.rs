@@ -31,8 +31,6 @@ mod standalone_history;
 mod standalone_image;
 #[path = "standalone_merge/mod.rs"]
 mod standalone_merge;
-#[path = "standalone_projector/mod.rs"]
-mod standalone_projector;
 #[path = "standalone_scheme_http/mod.rs"]
 mod standalone_scheme_http;
 #[path = "standalone_usage/mod.rs"]
@@ -3650,7 +3648,7 @@ fn standalone_pi_note_can_be_saved_without_a_daemon() {
     assert_eq!(t.exit(), 0);
 }
 
-/// A local CLI with a space in its name. Keep the argv and stdin as seen by the process, not as displayed by
+/// A second-brain program with a space in its name. Keep the argv and stdin as seen by the process, not as displayed by
 /// Edwin. The fixture makes no network requests.
 fn brain_fixture(name: &str, init: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -3680,63 +3678,36 @@ wait_with_helper() {
 }
 case "$1" in
   "fixed words") [ "$2" = "--fixed" ]; shift 2 ;;
-  signed-out|signed-out-auth) printf '%s\n' 'brain: not signed in; run `brain login`' >&2; exit 1 ;;
-  refused) printf '%s\n' 'brain: fixture scope denied' >&2; exit 1 ;;
+  failing) printf '%s\n' 'the key file cannot be read' >&2; exit 1 ;;
+  refused) printf '%s\n' '{"code":401,"answer":{"error":"this key is not known"}}'; exit 0 ;;
   untranslated) printf '%s\n' 'This is not JSON'; exit 0 ;;
   truncated)
-    [ "$2" = --json ] && [ "$3" = whoami ] || exit 2
-    json='{"actor_name":"Fixture User","trust":"owner"}'
+    json='{"code":200,"answer":{}}'
     padding=$((4194304 - ${#json}))
     printf '%s' "$json"
     printf "%${padding}s" ''
     printf '%s' 'extra bytes'
     exit 0 ;;
   invalid-utf8|invalid-utf8-repeat)
-    [ "$2" = --json ] && [ "$3" = whoami ] || exit 2
     if [ "$1" = invalid-utf8 ]; then name=Bad; else name=Again; fi
-    printf '{"actor_name":"%s \377","trust":"owner"}\n' "$name"
+    printf '{"code":200,"answer":{"key":{"name":"%s \377"},"hiding":{},"does_not_see":[]}}\n' "$name"
     exit 0 ;;
-  slow-task)
-    [ "$2" = --json ] && [ "$3" = task ] && [ "$4" = add ] || exit 2
-    wait_with_helper
-    exit 0 ;;
-  slow-login)
-    [ "$2" = login ] || exit 2
-    wait_with_helper
-    exit 0 ;;
-  failed-login)
-    [ "$2" = login ] || exit 2
-    printf '%s\n' 'https://example.invalid/private-brain-sign-in'
-    exit 1 ;;
+  slow) wait_with_helper; exit 0 ;;
 esac
-if [ "$1" = --json ]; then shift; fi
-case "$1" in
-  whoami)
-    printf '%s\n' '{"actor_name":"Fixture User","trust":"owner"}' ;;
-  recent)
-    printf '%s\n' '{"results":[]}' ;;
-  search)
-    case "$*" in
-      *' -- old') wait_with_helper ;;
-      *' -- older') printf '%s\n' '{"results":[{"id":"fixture","kind":"note","title":"older fixture result"}]}' ;;
-      *) exit 2 ;;
-    esac ;;
-  task)
-    [ "$2" = add ]
+[ "$1" = request ] || exit 2
+case "$2 $3" in
+  'GET /v1/whoami')
+    printf '%s\n' '{"code":200,"answer":{"key":{"name":"Fixture User"},"hiding":{},"does_not_see":[]}}' ;;
+  'GET /v1/find?'*title=older*)
+    printf '%s\n' '{"code":200,"answer":{"found":[{"id":"fixture","title":"older fixture result","place":"document","change":1,"base":1}]}}' ;;
+  'GET /v1/find?'*title=old*) wait_with_helper ;;
+  'GET /v1/find?'*)
+    printf '%s\n' '{"code":200,"answer":{"found":[]}}' ;;
+  'POST /v1/save')
     cat > body
-    printf '%s\n' '{"id":"fixture-task","revision":1,"number":42,"title":"-title with spaces","tags":[]}' ;;
-  login)
-    printf '%s\n' 'https://example.invalid/brain-sign-in'
-    polls=0
-    while [ ! -f finish-login ]; do
-      [ "$polls" -lt 15 ]
-      polls=$((polls + 1))
-      sleep 1
-    done
-    : > login-finished
-    printf '%s\n' 'Signed in to brain.' >&2 ;;
+    printf '%s\n' '{"code":200,"answer":{"id":"fixture-task","change":1}}' ;;
   *)
-    printf 'Unexpected command: %s\n' "$*" >&2; exit 2 ;;
+    printf 'Unexpected request: %s\n' "$*" >&2; exit 2 ;;
 esac
 "#,
     )
@@ -3746,7 +3717,7 @@ esac
 }
 
 #[test]
-fn brain_cli_passes_literal_argv_and_utf8_stdin() {
+fn brain_program_gets_literal_argv_and_utf8_stdin() {
     let d = brain_fixture(
         "brain-argv",
         r#"(set! brain-program "./fixture brain")
@@ -3764,58 +3735,46 @@ fn brain_cli_passes_literal_argv_and_utf8_stdin() {
     t.ready().keys_until("\x18B", b"Fixture User");
     t.keys("\x18W");
     t.wait_for(0, b"Wrote whoami.out");
-    assert_eq!(
-        read(d.join("whoami.out")).trim_end(),
-        "{\n  \"actor_name\": \"Fixture User\",\n  \"trust\": \"owner\"\n}"
-    );
-    assert_eq!(read(d.join("argv")), "--json\nwhoami\n");
+    let whoami = read(d.join("whoami.out"));
+    assert!(whoami.contains("\"name\": \"Fixture User\"") && whoami.contains("Asked through the second-brain program."), "{whoami}");
+    assert_eq!(read(d.join("argv")), "request\nGET\n/v1/whoami\n");
     let from = t.out.len();
     t.keys("\x18T");
-    t.wait_for(from, b"task:42 added");
-    assert_eq!(
-        read(d.join("argv")),
-        "fixed words\n--fixed\n--json\ntask\nadd\n--body-file=-\n--\n-title with spaces\n"
-    );
-    assert_eq!(
-        std::fs::read(d.join("body")).unwrap().as_slice(),
-        "\n  café 🦉\nline two\r\n\n".as_bytes()
-    );
+    t.wait_for(from, b" added");
+    assert_eq!(read(d.join("argv")), "fixed words\n--fixed\nrequest\nPOST\n/v1/save\n");
+    let body = read(d.join("body"));
+    assert!(body.contains(r#""title":"-title with spaces""#) && body.contains(r#""text":"\n  café 🦉\nline two\r\n\n""#), "{body}");
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }
 
 #[test]
-fn brain_cli_reports_actionable_failures() {
+fn brain_program_failures_say_what_went_wrong() {
     let d = brain_fixture(
         "brain-errors",
         r#"(define-command (test-brain-error mode)
   (interactive "sMode: ")
   (set! brain-program (if (string=? mode "missing")
                          "./missing brain" (list "./fixture brain" mode)))
-  (if (member mode '("missing" "signed-out" "refused"))
+  (if (member mode '("missing" "refused"))
       (brain-task-add "fixture task")
       (brain-whoami)))
+(set-command-cooperative! 'test-brain-error)
 (define-key global-map "C-x B" 'test-brain-error)
 "#,
     );
     let mut t = Pty::spawn(&d, &["-nw"], &[]);
     t.ready().resize(132, 24);
     for (mode, expected) in [
-        ("missing", "brain-program"),
-        ("signed-out", "not signed in"),
-        ("signed-out-auth", "Not signed in. Run M-x brain-login."),
-        ("refused", "fixture scope denied"),
-        ("untranslated", "invalid JSON"),
-        ("truncated", "stdout was truncated"),
+        ("missing", "set brain-program"),
+        ("failing", "the key file cannot be read"),
+        ("refused", "this key is not known"),
+        ("untranslated", "an answer that cannot be read"),
+        ("truncated", "answer is too long"),
     ] {
         let from = t.out.len();
         t.keys("\x18B").keys(&format!("{mode}\r"));
         t.wait_for(from, expected.as_bytes());
-        if mode == "signed-out" {
-            t.wait_for(from, b"M-x brain-login");
-        } else if mode == "signed-out-auth" {
-            assert!(!contains(&t.out[from..], b"brain: not signed in"));
-        }
     }
     let from = t.out.len();
     t.keys("\x18B").keys("invalid-utf8\r");
@@ -3829,63 +3788,6 @@ fn brain_cli_reports_actionable_failures() {
         read(d.join("messages.out")).matches("Subprocess output contained malformed UTF-8").count(),
         1
     );
-}
-
-#[test]
-fn brain_cli_login_displays_url_before_the_process_exits() {
-    let d = brain_fixture(
-        "brain-login",
-        "(define-key global-map \"C-x B\" 'brain-login)\n",
-    );
-    std::os::unix::fs::symlink("fixture brain", d.join("brain")).unwrap();
-    let path = std::env::join_paths(
-        std::iter::once(d.clone())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
-    )
-    .unwrap();
-    let mut t = Pty::spawn(&d, &["-nw"], &[("PATH", path.to_str().unwrap())]);
-    t.ready().keys("\x18B");
-    t.wait_for(0, b"https://example.invalid/brain-sign-in");
-    assert!(!d.join("login-finished").exists());
-    std::fs::write(d.join("finish-login"), "").unwrap();
-    t.wait_for(0, b"Signed in to brain.");
-    assert!(d.join("login-finished").exists());
-    t.keys("\x18\x03");
-    assert_eq!(t.exit(), 0);
-}
-
-#[test]
-fn brain_cli_failed_login_keeps_url_out_of_messages_and_echo() {
-    let d = brain_fixture(
-        "brain-login-failed",
-        r#"(set! brain-program '("./fixture brain" "failed-login"))
-(define-command (test-write-login-buffers)
-  (with-current-buffer "*brain login*" (write-region #f #f "login.out"))
-  (with-current-buffer "*Messages*" (write-region #f #f "messages.out")))
-(define-key global-map "C-x B" 'brain-login)
-(define-key global-map "C-x W" 'test-write-login-buffers)
-"#,
-    );
-    let url = "https://example.invalid/private-brain-sign-in";
-    let mut t = Pty::spawn(&d, &["-nw"], &[]);
-    t.ready();
-    // One text row hides the URL in the login buffer; the echo row is still visible.
-    let from = t.out.len();
-    t.resize(132, 3);
-    t.wait_for(from, b"\x1b[?2026l");
-    let from = t.out.len();
-    t.keys("\x18B");
-    t.wait_for(from, b"Brain login failed");
-    assert!(!contains(&t.out[from..], url.as_bytes()), "URL echoed");
-    let from = t.out.len();
-    t.keys("\x18W");
-    t.wait_for(from, b"messages.out");
-    assert!(read(d.join("login.out")).contains(url));
-    let messages = read(d.join("messages.out"));
-    assert!(messages.contains("Brain login failed"));
-    assert!(!messages.contains(url), "URL logged in *Messages*");
-    t.keys("\x18\x03");
-    assert_eq!(t.exit(), 0);
 }
 
 // The fixture records /proc stat before it waits, so polling does not depend on the reader
@@ -3974,10 +3876,10 @@ impl Drop for BrainFixtureGroup {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn brain_cli_timeout_reaps_the_program_and_kills_its_helper() {
+fn brain_timeout_reaps_the_program_and_kills_its_helper() {
     let d = brain_fixture(
         "brain-timeout-group",
-        r#"(set! brain-program '("./fixture brain" "slow-task"))
+        r#"(set! brain-program '("./fixture brain" "slow"))
 (set! brain-timeout 2)
 (define-command (test-add-task) (brain-task-add "fixture task"))
 (define-key global-map "C-x B" 'test-add-task)
@@ -3989,8 +3891,8 @@ fn brain_cli_timeout_reaps_the_program_and_kills_its_helper() {
     let from = t.out.len();
     t.keys("\x18B");
     let [direct, helper] = group.started(&mut t);
-    t.wait_for(from, b"timed out");
-    assert_eq!(direct.state(), None, "Brain CLI not reaped at timeout");
+    t.wait_for(from, b"did not answer in time");
+    assert_eq!(direct.state(), None, "the program was not reaped at timeout");
     t.wait_for(from, b"fixture was waiting");
     helper.assert_stopped();
     t.keys("\x18\x03");
@@ -3999,18 +3901,18 @@ fn brain_cli_timeout_reaps_the_program_and_kills_its_helper() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn brain_cli_editor_exit_kills_login_and_its_helper() {
+fn editor_exit_kills_the_brain_program_and_its_helper() {
     let d = brain_fixture(
         "brain-exit-group",
-        r#"(set! brain-program '("./fixture brain" "slow-login"))
-(define-key global-map "C-x B" 'brain-login)
+        r#"(set! brain-program '("./fixture brain" "slow"))
+(define-key global-map "C-x B" 'brain-whoami)
 "#,
     );
     let group = BrainFixtureGroup(d.clone());
     let mut t = Pty::spawn(&d, &["-nw"], &[]);
     t.ready().keys("\x18B");
     let [direct, helper] = group.started(&mut t);
-    // Terminal signals can exit while the login command is still awaiting its result.
+    // Terminal signals can exit while the command is still awaiting its result.
     t.signal(libc::SIGTERM);
     assert_eq!(t.exit(), 143);
     direct.assert_stopped();
@@ -4019,7 +3921,7 @@ fn brain_cli_editor_exit_kills_login_and_its_helper() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn brain_cli_new_search_retires_the_superseded_search() {
+fn a_new_brain_search_retires_the_superseded_search() {
     let d = brain_fixture(
         "brain-superseded-search",
         r#"(set! brain-program "./fixture brain")
@@ -4029,7 +3931,7 @@ fn brain_cli_new_search_retires_the_superseded_search() {
     let group = BrainFixtureGroup(d.clone());
     let mut t = Pty::spawn(&d, &["-nw"], &[]);
     t.ready().keys("\x18B");
-    t.wait_for(0, b"Node:");
+    t.wait_for(0, b"Document:");
     t.keys("old");
     let [direct, helper] = group.started(&mut t);
     let from = t.out.len();

@@ -4,6 +4,11 @@ Design for [row 13](../scheme-moves.md). Move editor policy, not the notes index
 Brain credentials, process access or the shared-buffer owner. This is Markdown
 and Brain, not an Org major mode. The interfaces below are proposals.
 
+**Since 2026-12-28** Edwin speaks to `second-brain`, which has documents and tags instead of nodes, held notes,
+projected notes and tasks with revisions of their own. What was built is under
+[Documents of Brain](../steps.md#documents-of-brain-done); where this text differs, that one is right. The boundary
+between Scheme and the host is as drawn here.
+
 ## Starting point
 
 - [`notes.ts`](../../src/notes.ts) owns the date prompt/history, calendar shorthand,
@@ -24,9 +29,8 @@ and Brain, not an Org major mode. The interfaces below are proposals.
   [`brain.scm`](../../scm/brain.scm) already constructs literal CLI arguments.
 - [`brain-status.ts`](../../src/brain-status.ts) is a native dashboard. It retains
   a failed section's rows, overlays writes, and reconciles each result. Agenda
-  refresh separately compares text, task IDs and task revisions. The daemon task
-  feed reports that tasks changed, not which revision is safe to edit
-  ([`server/brain.mts`](../../server/brain.mts), `TaskFeed` and `BrainClient.follow`).
+  refresh separately compares text, task IDs and task revisions.
+  edwind holds the key and passes the frame's requests on ([`server/brain.mts`](../../server/brain.mts)).
 
 ## Boundary
 
@@ -153,8 +157,7 @@ a credential; Scheme, frame options and prompts cannot override this choice.
 Frame attachment is already host-owned: [`src/sync.ts`](../../src/sync.ts)
 `start`, `onClose`, `close` manage transport; `started` is not `online`.
 `brain-attach`/`brain-detach` acquire/release a *feature lease*, not new transport
-commands or a Brain login. The [projector](../../server/projector.mts) remains
-edwind's file-to-Brain publisher; this proposal adds no operation to attach a
+commands or a Brain login. This proposal adds no operation to attach a
 file to a node or convert a projected note to a held note.
 
 Move command definitions, prompts, templates, node/link labels, backlinks

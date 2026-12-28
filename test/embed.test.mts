@@ -522,7 +522,7 @@ test('modal mounts edit lines, pairs and Markdown lists', { timeout: 30000 }, as
   assert.equal(await text(), ' x', 'C-M-k');
 
   // Links to notes stay inside the mount, and loading leaves the page's names alone.
-  for (const link of ['[a](brain:20260101-000000)', '[[Some note]]']) {
+  for (const link of ['[a](id:20260101-000000)', '[a](brain:20260101-000000)', '[[Some note]]']) {
     await mount('evil', 'markdown', link);
     await press('l', 'l', 'Enter');
     await until(() => evaluate(`/Brain links do not open|No page opener/.test(document.querySelector('#root').textContent)`), `the answer to ${link}`);

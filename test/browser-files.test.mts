@@ -441,30 +441,6 @@ for (const fallback of [false, true]) test(`daemon-free static files (${fallback
   await echo(/Recovered unsaved edits for \*new\*/);
   assert.deepEqual(await evaluate('[Ed.E.current.file, Ed.E.current.text, Ed.E.current.modified]'), [null, 'unnamed draft', true]);
 });
-for (const fallback of [false, true]) test(`note capture only creates absent Browser files (${fallback ? 'IndexedDB' : 'OPFS'})`,
-  { timeout: 15000, skip: !web }, async t => {
-    const { evaluate, reload } = await editor(t, fallback);
-    await evaluate(`L.evalText('(set! note-capture-templates (list (list "n" "Note" "capture.md" "%?" (list))))')`);
-    const file = '/browser/capture.md';
-    const read = () => evaluate(`EdHost.asyncFiles.read("${file}").then(s => s === null ? null : new TextDecoder().decode(s.bytes))`);
-    await evaluate(`EdHost.asyncFiles.write("${file}", new Uint8Array())`);
-    const capture = () => evaluate(`Notes.createNote("Synthetic").then(n => [n.buffer.file, n.buffer.text, n.buffer.modified], e => Ed.errorText(e))`);
-    assert.match(await capture(), /already exists/);
-    assert.equal(await read(), '');
-    await evaluate(`EdHost.asyncFiles.remove("${file}")`);
-    const [path, text, dirty] = await capture();
-    assert.equal(path, file);
-    assert.equal(dirty, false);
-    assert.match(text, /^---\nid: .+\ntitle: "Synthetic"\n/);
-    assert.equal(await read(), text);
-    assert.notEqual(await evaluate('Ed.E.current.file'), file, 'capture itself does not select the buffer');
-    const id = /^---\nid: ([^\n]+)/.exec(text)![1];
-    await reload();
-    await evaluate(`L.call('brain-node-find', ['markdown-id:${id}'])`);
-    assert.deepEqual(await evaluate('[Ed.E.current.file, Ed.E.current.text]'), [file, text],
-      'an indexed visit reads the same browser store that accepted the capture');
-  });
-
 for (const fallback of [false, true]) test(`private checked saves keep recovery off (${fallback ? 'IndexedDB' : 'OPFS'})`,
   { timeout: 15000, skip: !web }, async t => {
     const { evaluate, echo, ex, key, mx, prompt, tap, text, until } = await editor(t, fallback, undefined, true);
@@ -491,9 +467,6 @@ for (const fallback of [false, true]) test(`private checked saves keep recovery 
     assert.equal(await read(), null);
 
     await evaluate('EdHost.allowPrivateBrowserWrites = true');
-    await evaluate(`L.evalText('(set! note-capture-templates (list (list "n" "Note" "not-a-save.md" "%?" (list))))')`);
-    assert.match(await evaluate(`Notes.createNote("Synthetic private note").then(() => "", e => Ed.errorText(e))`), /private/i);
-    assert.equal(await read('/browser/not-a-save.md'), null, 'the explicit-save opt-in does not authorize capture');
     await checkJournal();
     assert.match(await schemeError('write-file', '["/browser/background.txt"]'), /Private buffers cannot write browser files/);
     assert.match(await schemeError('write-region', '[false, false, "/browser/unchecked.txt"]'), /confirm a private browser save/);
@@ -543,22 +516,24 @@ test('browser crash recovery excludes Brain journal drafts and editable conflict
   const { evaluate } = await editor(t);
   const records = await evaluate(`(async () => {
     const day = '2031-12-10', id = '9142d95c-20a8-452b-bc5a-d7292a70ed36';
-    const entry = { id, kind: 'note', title: 'Private recovery fixture', body: 'Private baseline', tags: ['journal', 'prv'],
-      props: { journal: { date: day, tz: 'UTC' } }, revision: 1 };
+    const entry = { id, title: 'Private recovery fixture', place: 'document', tags: ['journal', 'prv'], change: 1, base: 1,
+      body: { title: 'Private recovery fixture', tags: ['journal', 'prv'], text: 'Private baseline', journal: { date: day, tz: 'UTC' } } };
     Ed.sync.started = true;
-    Ed.sync.call = async ({ cmd }) => {
-      if (cmd === 'brain-journal-list') return { value: { entries: [{ id, date: day }], next_cursor: null } };
-      if (cmd === 'brain-journal-whoami') return { value: { hiding: { prv: 'fixture' } } };
-      if (cmd === 'brain-journal-node') return { value: entry };
-      if (cmd === 'brain-note-set' || cmd === 'brain-journal-set') return {
-        error: { condition: 'brain-note-conflict', report: 'Changed', currentBody: 'Private comparison contents' } };
-      throw new Error('Unexpected journal fixture command');
+    // Each answer is a copy, as one that came over a connection is.
+    Ed.sync.call = async request => structuredClone(answer(request));
+    const answer = ({ cmd, args: [{ method, path }] }) => {
+      if (cmd !== 'brain-request') throw new Error('Unexpected journal fixture command');
+      if (path.startsWith('/v1/find?')) return { value: { code: 200, answer: { found: [entry] } } };
+      if (path === '/v1/whoami') return { value: { code: 200, answer: { key: { name: 'fixture', sees: ['prv'] }, hiding: { prv: {} }, does_not_see: [] } } };
+      if (path === '/v1/show/' + id) return { value: { code: 200, answer: { ...entry, links: [], linked_by: [], thread: [] } } };
+      if (method === 'POST') return { value: { code: 409, answer: { error: 'Changed', more: { change: entry.change, body: entry.body } } } };
+      throw new Error('Unexpected journal fixture request ' + path);
     };
     await L.call('dailies-goto-date', [day]);
     const source = Ed.E.current;
-    Ed.insertText(source, 'Private unsaved draft'); ++entry.revision; entry.body = 'Private comparison contents';
+    Ed.insertText(source, 'Private unsaved draft'); entry.base = ++entry.change; entry.body.text = 'Private comparison contents';
     try { await L.call('save-buffer', []); } catch { /* expected revision conflict */ }
-    const comparison = Ed.windowList().find(w => w.buffer !== source && w.buffer.text === entry.body)?.buffer;
+    const comparison = Ed.windowList().find(w => w.buffer !== source && w.buffer.text === entry.body.text)?.buffer;
     if (!comparison) throw new Error('No journal conflict comparison to edit');
     comparison.readOnly = false; Ed.insertText(comparison, 'Private merge text');
     const other = Ed.getBufferCreate('Ordinary recovery control'); Ed.insertText(other, 'Public recovery control');

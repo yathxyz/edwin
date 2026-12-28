@@ -16,7 +16,7 @@
 type SyncBy = {
   kind: 'frame' | 'cli' | 'web' | 'disk' | 'server' | 'agent'; cid?: string | null; device?: string | null; session?: string; thread?: string; agent?: string; tab?: unknown;
 };
-type SyncCondition = { condition: string; report: string; restarts?: unknown[]; backtrace?: string[]; currentBody?: string; unknownOutcome?: true; unsent?: true; thread?: number; reviewConflict?: true };
+type SyncCondition = { condition: string; report: string; restarts?: unknown[]; backtrace?: string[]; unknownOutcome?: true; unsent?: true; thread?: number; reviewConflict?: true };
 type SyncAnchor = { id: string; pos: number; label?: string };
 type SyncMeta = { file: string | null; mode: string; modified: boolean; readOnly: string | boolean; saved: number; diskChanged: string | null; eol: 'lf' | 'crlf'; fileFormat?: EdFileFormat | null; fileIdentity?: string | null; anchors: SyncAnchor[]; textFaces?: [number, number, string][]; locals: Record<string, unknown>; ver: number; incarnation?: string };
 type SyncWelcomeMsg = { t: 'welcome'; proto: number; writer?: string; resume?: string; sourceOwner?: string; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> & { agentHub?: { steer: boolean } } };
@@ -50,10 +50,8 @@ type SyncInlineMsg = { t: 'ai.inline'; phase: 'open'; ticket: string; buf: strin
   | { t: 'ai.inline'; phase: 'clear'; ticket: string };
 type SyncAiProcMsg = { t: 'ai.proc'; id: string; phase: 'launch' | 'close' | 'eof' | 'read' }
   | { t: 'ai.proc'; id: string; phase: 'write'; text: string };
-/* A task changed in brain (edwind's brain-tasks-follow; brain.ts asks for it and listens). */
-type SyncTasksMsg = { t: 'tasks' };
 type SyncServerMsg = SyncWelcomeMsg | SyncBootstrapInitMsg | SyncBootstrapReadyMsg | SyncPingMsg | SyncErrorMsg | SyncResultMsg | SyncOpenedMsg | SyncSnapMsg | SyncChunkMsg | SyncMetaMsg | SyncMovedMsg
-  | SyncKilledMsg | SyncAckMsg | SyncEditsMsg | SyncSelMsg | SyncEchoMsg | SyncDisplayMsg | SyncImageMsg | SyncVarMsg | SyncAskMsg | SyncTasksMsg
+  | SyncKilledMsg | SyncAckMsg | SyncEditsMsg | SyncSelMsg | SyncEchoMsg | SyncDisplayMsg | SyncImageMsg | SyncVarMsg | SyncAskMsg
   | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSourceMsg | SyncInlineMsg | SyncAiProcMsg
   | { t: 'editor-jobs'; rows: EdJobWire[]; retired?: EdJobWire[] };
 /* a message to edwind */
@@ -408,7 +406,6 @@ function dispatch(msg: SyncServerMsg) {
     case 'var': try { L.set(String(msg.name), fromJSON(msg.value)); } catch (e) { Ed.message(`var ${msg.name}: ${Ed.errorText(e)}`); } return;
     case 'image': return onImage(msg);
     case 'display': return onDisplay(msg);
-    case 'tasks': sync.emit('tasks'); return;
     case 'editor-jobs':
       if (sync.welcome?.caps.editorJobs && Array.isArray(msg.rows))
         Ed.jobs.syncPeer(msg.rows, jobPeer, Array.isArray(msg.retired) ? msg.retired : undefined);

@@ -90,9 +90,9 @@ export interface TaskRec {
 }
 export interface ParseResult { file: FileRec; headings: HeadingRec[]; blocks: BlockRec[]; links: LinkRec[]; tasks: TaskRec[] }
 
-/* The Markdown scheme wraps the reference passed to Brain (including a node's own UUID). */
-const BRAIN_LINK = /^brain:\S+$/i;
-export const MARKDOWN_REF = /^brain:markdown-id:([A-Za-z0-9_-]+)$/i;
+/* A link to a document of Brain; one written before there were id: links has the scheme brain:. */
+const BRAIN_LINK = /^(?:id|brain):\S+$/i;
+export const MARKDOWN_REF = /^(?:id|brain):markdown-id:([A-Za-z0-9_-]+)$/i;
 function linkKind(target: string, G: Grammar): LinkKind {
   if (BRAIN_LINK.test(target)) return 'brain';
   if (G.url.test(target)) return 'url';

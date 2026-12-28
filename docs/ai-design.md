@@ -347,7 +347,7 @@ never dispatched to Edwin's tools, files or terminal.
 ### g. An assistant with opt-in Brain memory
 
 edwind never launches local processes (R4.45). Its Step 4 example uses the
-existing Brain service adapter, not `ai-program`. Both fixed operations show
+connection to Brain that edwind has, not `ai-program`. Both fixed operations show
 the Brain recipient and exact inputs through `ai-review-tool`. A timer has no
 live initiating frame and cannot authorize service access.
 
@@ -360,7 +360,7 @@ live initiating frame and cannot authorize service access.
 ```
 
 This advertises search only. See [the worked example](ai-tools.md) for explicitly
-adding held-note creation. Neither operation is part of the default preset.
+adding the tool that saves notes. Neither operation is part of the default preset.
 
 ## 5. Safety
 

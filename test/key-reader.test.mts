@@ -841,7 +841,7 @@ test('a question that still waits when another frame is selected is not asked th
   const asks = model(), other = model();
   t.after(() => { asks.destroy(); other.destroy(); });
   for (const form of ['(y-or-n-p "Proceed?")', '(key-reader-pick)', '(read-file-name "File: ")',
-    `(%brain-read-node "Node: " "" '#() '#() (lambda (text publish flash) #f) (lambda (row) "") (lambda () #f))`]) {
+    `(%brain-read-node "Document: " "" '#() '#() (lambda (text publish flash) #f) (lambda (row) "") (lambda () #f))`]) {
     Ed.selectFrame(asks);
     await feed('M-x');
     assert.ok(E.mini);

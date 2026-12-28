@@ -1119,7 +1119,7 @@ user unit loaded no credentials. This is the one way every area extends the desk
   `EDWIND_CONFIG_EXTRA` together are refused: the fragment would otherwise be silently ignored. With no settings
   the unit has no `EDWIND_CONFIG_EXTRA` and renders as before.
 - **Credentials.** `programs.edwin.daemon.credentials` (name to file) become the unit's `LoadCredential=NAME:FILE`
-  lines; settings name them (`models.anthropic.credential`, `models.credentials.NAME`, `brain.readCredential`),
+  lines; settings name them (`models.anthropic.credential`, `models.credentials.NAME`, `brain.credential`),
   and edwind reads `$CREDENTIALS_DIRECTORY/NAME` at use. The file is a string, never a Nix path (a path would be
   copied into the world-readable store); the module refuses one in the store, a relative one, one with a colon
   (it would end LoadCredential's path) and a name outside `^[a-z0-9-]{1,32}$`. A user manager runs
@@ -1158,7 +1158,7 @@ user unit loaded no credentials. This is the one way every area extends the desk
 - **Choices.** `server/main.mts` FIELDS is unchanged: models, brain and hubSocket are already fields, and mail
   was declined (decision 5), so the fragment needs no new one. The merge is shallow apart from `refusePaths`: deep
   merging is the module system's, before the fragment is written. The credentials option has no origin: brain's
-  tokens must not be under `models.credentials` (loadConfig refuses that), so origins stay in settings.
+  key must not be under `models.credentials` (loadConfig refuses that), so origins stay in settings.
 - **Not in it:** what a desktop declares (fleet packages); `proc-daemon-hub-option` and `proc-unit-path` add
   their options on top. No user manager is booted by the check: the unit is evaluated, and the daemon script runs
   as the unit runs it.
@@ -1172,7 +1172,7 @@ user unit loaded no credentials. This is the one way every area extends the desk
   daemon's refusals plus the fragment's, edwind lists the backend as usable and reports the tiers; `load`,
   `include`, `require` (by file and through load-path), `find-file` of the file and of a notes symlink to it,
   `open` and `visit-id` by the protocol, `credential`, `gptel-backend-info`, `model-backends` and `status` give
-  no key bytes (brain's token is no handle Scheme can name); `load`, `include`, `require`, `find-file`, `open`
+  no key bytes (brain's key is no handle Scheme can name); `load`, `include`, `require`, `find-file`, `open`
   and `visit-id` of the source file (laid out as sops-nix lays out `/run/secrets`, refused as the module refuses
   it), by its symlink and its real path, give none either, and still none once the symlink is re-pointed to a
   new generation (against the daemon before the fix, `load` of the re-pointed file answers `Unbound variable:
@@ -8689,312 +8689,98 @@ model in terminal and window frames.
   `edwin-typecheck`. display.ts does not load in edwind's server, so `edit-lockdown` and `edit-security` were not
   needed.
 
-## Notes into brain: the projector (done)
+## The second brain through edwind (done)
 
-Asked 2026-11-10: the roam part of Edwin (nodes, links, backlinks) moves to brain, which already holds tasks,
-memories and references. This step is the feed: edwind tells brain what each note file holds. Edwin's own
-commands ask brain since the next step, "Nodes from brain".
+Asked 2026-12-28: the owner's old `brain` service is replaced by `second-brain` (its contract is that
+repository's API.md). A frame builds the requests and reads the answers; edwind holds the key and passes on the
+few requests a frame needs. This step replaces the projector (edwind no longer tells brain what the note files
+hold, and there is no `projector.json`), the commands for cards and reviews, and the commands for nodes, the
+agenda, tasks, held notes and the journal, with the feed that pushed `tasks` to a frame.
 
-- **One record per note file (`server/projector.mts`).** `POST <brain>/v1/projection` with `{path, tags, notes}`.
-  A note is an entry with an ID in Markdown front matter (`id:`) or a heading (`{#id}`):
-  `{id, title, aliases, tags, parent, links}`. `parent` is the nearest id above it; `links` are the
-  `brain:` link targets under it. No text is sent. A file without ids or one that was deleted
-  sends an empty record; Brain drops what the path listed before (a note goes when no path lists its id), and
-  a rename keeps a note's identity because its id moves with it.
-- **Gone means gone from disk.** A file is reported gone only when it is in neither the index nor the directory,
-  and never while the index is empty. A file the index leaves out (over 4 MiB, unreadable) keeps what brain was
-  told of it, and a notes directory that failed to mount deletes nothing. The cost: emptying the directory on
-  purpose leaves the last notes in brain, and a file the index left out that is then deleted is reported at the
-  next pass, not at once.
-- **Only saved text.** A file open in a buffer with unsaved changes waits for its save (autosave is two seconds).
-- **A ledger, `stateDir/projector.json`.** Path to the hash of the record brain last took. A restart sends only
-  what changed while edwind was down; deleting the file resends every file that exists, which brain takes as no
-  change and which also repairs brain after anything else wrote to the notes there. It does not remove the notes
-  of a file that went while the ledger was lost.
-- **Failures.** One request at a time. A failed one (no answer, 401, 403, 5xx) is retried after one second, then
-  doubling up to five minutes, and the file it failed on goes after the others, so one file brain cannot take
-  does not hold them up. A record brain refuses (400, 409, 413 with brain's own JSON error: a title that looks
-  like a secret) is logged with its path and waits until the file changes; the same status from anything else
-  (an error page) is a failure and is retried.
-- **Tags** (brain 0.9, 2026-11-11: brain has no scopes). `brain.tags` is a list of tags brain puts on every
-  note projected, beside the note's own Markdown tags; none by default. A record is open to every client of brain
-  unless one of its tags hides it, so the notes are kept to the tokens cleared for a tag by naming that tag
-  here (`["roam"]`). The list is the same for every file: no line in a file changes it.
-- **Config.** `edit.json` `brain: {url, credential, tags}`; in NixOS `services.edwind.brain.{url, tokenFile,
-  tags}`. A tag that is not one brain takes (a space, one of `" ( ) , :`, a first `+ - .`, over 64
-  characters) is refused at start. The token is a LoadCredential file read for each request. It is not among the credentials Scheme can
-  name, and the config refuses a name that is. Plain http is sent only to loopback or to an address of this
-  host: the request is bound to leave from the address it goes to, which the kernel allows only for an address
-  the host holds, so `http://10.100.0.2:7676` works on the host that holds that address and nowhere else. (The
-  first version listed the interfaces instead, which the unit's RestrictAddressFamilies forbids.)
-- **The index tells its listeners.** `Notes.onChange` is called after every change of the index. The projector
-  compares the whole index with the ledger then (hashes are cached per parse), so it needs no per-file event and
-  cannot miss one.
+- **`brain-request {method, path, body?}` (`server/brain.mts`)** answers `{code, answer}`: brain's HTTP status,
+  whatever it is, and the JSON that came with it. `GET` is taken on `/v1/find`, `/v1/changes`, `/v1/whoami` and
+  `/v1/show/REF`, `POST` on `/v1/save`. Everything else is the condition `brain-refused`, and nothing is sent. A path
+  is taken only as URL itself would write it, so `..`, an encoded `..`, another host and a fragment are refused;
+  `REF` is one segment, encoded with `encodeURIComponent`.
+- **`brain-note-tags`** answers the configured `noteTags`, the tags a new note starts with.
+- **No answer** is the condition `brain-unavailable`: no brain configured, a key that cannot be read, no connection,
+  an answer over 4 MiB or one that is not JSON, and no answer in 15 s. It has `unknownOutcome: true` when a save
+  was sent whole: it may have been made. Save again with the same `id`.
+- **Following changes** is a request too: `/v1/changes?since=N&wait=50` waits at brain, for at most 60 s, and
+  edwind gives it 10 s more. It holds up no other call of its client, and it ends when the client disconnects.
+- **One key.** `edit.json` has `brain: {url, credential, noteTags}` and no other field; in NixOS
+  `services.edwind.brain.{url, keyFile, noteTags}`, with the credential `brain-key`. It is a LoadCredential file read
+  for each request, not among the credentials Scheme can name, and edwind takes it out of any answer. Every
+  process that can open edwind's socket acts at brain with what this key may see and do, so give edwind a key of
+  its own. Plain http goes only to this host: loopback, or an address the request can be bound to leave from.
+- **The log** has the kind of request, the status and the time; never the key, a query, a title or a text.
+- **Memory tools of the AI** (`server/ai-brain-memory.mts`) use the same key and are the same in standalone Edwin,
+  which reads `brain` from its own `edit.json`. The approval shows the recipient, the key's name, what it sees and
+  which tags hide; the identity is asked for again before the request is made.
 
-Not in it: files without an id (they are not in brain; give the Markdown file a front matter `id:`), file and URL links,
-Syncthing's conflict copies (skipped: they carry the ids of the file they copy), and a status line for what is
-owed (the log has `projector` lines: sent, refused, errors).
+Checked by `test/brain-server.test.mts` and `test/ai-tools.test.mts`, against made-up services, and by the
+`edwind-module` and `edwin-daemon-models` checks for the settings.
 
-## Nodes from brain (done)
+## Documents of Brain (done)
 
-Asked 2026-11-10: the commands that found, linked and listed notes read an index the frame built from its own
-file store, which is empty in the served browser. They ask brain now, through edwind, and what they find is
-every node brain holds, not only notes.
+Asked 2026-12-28 with the move to `second-brain`; it replaces what was built on 2026-11-10 for the old service: nodes, tasks,
+held notes, the journal and the local command line. Brain has no kinds. Everything is a document of free fields with tags, a
+task is one tagged `issue`, a journal entry one tagged `journal`.
 
-- **edwind reads for the frame (`server/brain.mts`).** `brain-titles {q, kind?, limit?}` is brain's
-  `GET /v1/titles` and `brain-node REF` its `GET /v1/nodes/REF` (a node id, or `scheme:value` such as
-  `markdown-id:<id>`). The token is `brain.readCredential` (`services.edwind.brain.readTokenFile`), one brain takes
-  on its reading routes only and not the projector's; no frame holds it. Without it, or with brain out of
-  reach, the answer is the condition `brain-unavailable`; what brain itself refuses is `brain-refused` in
-  brain's words. The log has the route and the status, never the query.
-- **`brain-node-find` (`SPC n r f`, `src/brain.ts`).** The minibuffer's candidates are brain's names for the
-  input: the 50 best, asked for again 120 ms after the typing rests (with nothing typed, the nodes changed
-  last). An answer replaces the candidates when it is for the input still shown; a later one for older input is
-  dropped. brain's answer for the input shown is listed as brain gave it (the minibuffer's own filter, which
-  reads capitals and regexp characters its own way, only narrows an older answer meanwhile), and a highlight
-  moved off the first candidate stays on its candidate. `RET` typed ahead of the answer takes nothing from the
-  names of an earlier input: brain is asked for what was typed, and the node is the one titled exactly so,
-  else brain's first. A candidate is the alias that matched, else the title, annotated with the kind and then the file of
-  a note (and `→ Title` after an alias) or the tags of anything else (`:a:b:`). Two nodes with one name take their kind,
-  and the end of their id when the kind is shared too.
-- **Opening a node.** A projected note is its file (`props.sources[0]`), visited through edwind and waited for,
-  with point at its identified heading when it has one. A note with no `props.sources` is held in brain;
-  its body opens as editable Markdown (see "Notes held in brain"). Anything else is a record: `*brain: Title*`
-  in `brain-mode`, read only and in Motion state, written as Markdown (title, kind · `:tags:` · trust, the plain
-  props, the body, the links under a heading per relation), so `RET` (`brain-follow`) opens a link and `q` leaves.
-- **`brain-node-insert` (`SPC n r i`, `C-c n i`).** `[Title](brain:UUID)` links to a Brain node;
-  `[Title](brain:markdown-id:NOTE-ID)` links to a newly captured Markdown note. A Visual selection is what is
-  looked for and stays as the description. The description is on one line with `(` `)` for `[` `]`, which
-  would end the link or start another: titles are anyone's who writes to brain.
-- **A name brain has no node for makes a note.** Find and insert make it from `note-capture-templates` under
-  `note-directory` (the notes root by default), with a new front matter `id:`. Where the notes are edwind's the file is
-  made through edwind (opened with create, filled, saved), so it is on disk and the projector sends it; the
-  file store of a served browser is memory edwind never sees. `dailies-goto-today` and `dailies-goto-date`
-  (`SPC n r d t`, `SPC n r d d`; `dailies-directory`, `dailies-capture-templates`) make a daily the same way.
-- **`brain-backlinks` (`SPC n r b`, `C-c n l`).** A window on the right with what `brain-node` says
-  of the note at point (a held note's Brain ID, else the nearest containing heading's `{#id}` or the file's
-  front matter `id:`): its title, a Backlinks heading with a line per `linked from` link, then a
-  heading per other relation. It follows point into another note 200 ms after point rests. A note brain does
-  not know, and a brain that does not answer, are said in that window and not signalled, or every cursor move
-  through such a note would be an error.
-- **Links.** `[Title](brain:UUID)` opens that node. `[Title](brain:markdown-id:NOTE-ID)` first looks for the
-  identified note through `Notes` in `src/notes.ts`: open Markdown buffers on the appropriate host, then the
-  notes index if attached or the local store otherwise. If the lookup misses, Brain is asked for `markdown-id:NOTE-ID`.
-  An attached frame falls back to its local store if Brain cannot resolve the ID and reports the fallback.
-  For heading links that don't need an ID in Brain, use `[Title](file.md#slug)`.
-- **A note whose file is gone** (added 2026-11-11). brain has a note until the projector has read that its
-  file is gone. Opening one asked edwind for the file, which made it again as an empty buffer. Edwin now asks
-  edwind first whether the file is there (`fs-stat`) and says that it is not, naming the note and the file.
-- **Where there is no brain**, Markdown ID links to files the frame holds and the dailies still work. New notes
-  go to the notes root and dailies to `daily/`; existing files stay where they are.
+- **One client (`src/brain.ts`).** It builds a request as method, path and body, and reads `{code, answer}`. On a desktop the
+  request goes to `second-brain request METHOD PATH`, the body on stdin (`scm/brain.scm` builds the arguments); in a browser, in
+  a frame attached over ssh and with `brain-program` `#f` it goes to edwind's `brain-request`. A default program that is
+  missing in a frame attached to a local edwind goes there too; a refusal, a timeout or a named program that is missing never changes
+  the way, and so never the key. `test/fake-brain.mts` stands in for the service in the tests; with `BRAIN_TEST_PROGRAM` the same
+  tests run against a real one.
+- **The picker (`SPC n r f`, `SPC n r i`).** The 50 best: titles by the beginnings of their words, then documents with the
+  words in their text, asked for 120 ms after typing rests. An answer for older input is dropped. A document that has the words
+  only in its text is taken when the highlight is moved onto it; RET alone takes a title, and a title nobody has starts a new
+  document. Two documents with one title are told apart by their tags, then by the end of their ID.
+- **A document is a Markdown draft.** Its fields stand between two lines of `---`, a line each, and its text below. A field that is
+  no plain word, number or list of words is written as JSON, so that what is not touched is never changed. A save sends the
+  fields that differ from what was read, with the number of the version read (`base`). What others changed in other
+  fields is taken over and said; tags changed on both sides are joined. A field changed on both sides is a conflict: nothing is
+  saved, the other window shows Brain's version, and the next save puts this one over it. A new text is not sent at once into a
+  document whose tags somebody else changed: it may be open to others now.
+- **A lost answer.** A new document has its ID before it is sent. After a save without an answer the next one first reads what
+  Brain has, so nothing is made or changed twice.
+- **Not to be edited:** a file, an address, a document that was taken away. They open in `brain-mode`, read only; a file
+  without text says why.
+- **Links** are `[words](id:ID)`. A link of the old service, `[words](brain:REF)`, still opens, and
+  `[words](brain:markdown-id:NOTE-ID)` looks for the note file with that ID first. In a document a wiki link `[[Title]]` opens
+  the document with that title.
+- **Backlinks (`SPC n r b`).** Backlinks, links and the thread of the document at point, in a window that follows point.
+- **New documents** start from `note-capture-templates`, `(KEY DESCRIPTION TEXT TAGS)`, and have the tags of the template,
+  of `brain-note-tags` and of the machine (`SECOND_BRAIN_NOTE_TAGS`, or `noteTags` of edwind).
+- **The journal (`SPC n r d t`).** An entry shows its text alone. It is made by the first save that is not blank, with the tag
+  `journal` and `journal-hiding-tag`, and only when that tag hides for this key. An entry that is open to others is read-only, and
+  one that lost its hiding tag is not written to. Its text stays out of kill history, clipboard and queries.
 
-Not in it: a Markdown `[[wiki link]]` still goes to `wiki-follow-function` (the page's opener), not to brain;
-a random node; or completing a link's title while typing it. A note made from a template is in brain once
-the projector has sent its file, a moment after the save, so it is not a candidate before that.
+Not in it: note files are no longer sent to Brain; new notes are documents and no files.
 
-## Tasks from brain (done)
+## Tasks of Brain (done)
 
-Asked 2026-11-10: the tasks are brain's, so that the phone, the agents and Edwin work on one list. The
-agenda and new tasks use the Brain service (`brain/docs/API.md` §5), through edwind.
+- **The agenda (`SPC m a`).** `a` is the week from today: what is overdue, what is due or scheduled on each day, then the next
+  actions without a date. `t` is every open task by state, up to 2,000. While the agenda is shown, Edwin asks every 5 s whether
+  something changed and reads it again then; point stays on its task. When it cannot be read it stays as it is, and takes no
+  change until it was read.
+- **Keys**, each on the task at point: `RET` changes it in a draft, `o` opens its document with all its fields, `t` state, `x`
+  done, `s` scheduled, `d` due, `p` priority, `e` title, `:` tags, `a` a new task, `r` reads again, `q` leaves. Each has a command that
+  takes the value and, optionally, the task (`brain-task-state`, `-done`, `-schedule`, `-due`, `-priority`, `-title`, `-tag`); `#f` is no
+  date or no priority.
+- **A change goes on top of what the line showed.** The same field changed by somebody else stops it. Done and cancelled also write
+  `resolved`, the time; opening the task again takes it away. A change without an answer is not sent again: the
+  agenda is read and shows whether Brain has it.
+- **The draft (`SPC o`, `RET`).** `*Task*`, in Markdown: `title`, `state` and the other fields that have a value, a line each, then the
+  text. `C-c C-c` saves, `C-c C-k` drops it after a question; `C-c C-t`, `C-c ,`, `C-c C-s`, `C-c C-d` and `C-c C-q` write a
+  field's line. A line that is no field, a field twice or a value that is none is said with its line. A new task has the tag `issue` and those of
+  `brain-task-tags`, a Visual selection as its text, and a link to the document at point.
+- **`brain-task-add TITLE [BODY]`** adds a task from Scheme.
+- **The dashboard (`brain-status`)** changes tasks the same way, for a region too, and can undo a change as long as nobody
+  changed the same field since.
 
-- **edwind asks for the frame (`server/brain.mts`).** Two commands read, with the read token
-  (`brain.readCredential`): `brain-agenda {from, days?}` is brain's `GET /v1/agenda` (`from` a day, `days` 1 to
-  366, 7 by default) and `brain-tasks {state?, q?, tag?, limit?, offset?}` its `GET /v1/tasks`. Two write, with
-  a token of their own, `brain.taskCredential` (`services.edwind.brain.taskTokenFile`, the credential
-  `brain-task-token`), which brain takes on its task routes only: `brain-task-add FIELDS` is `POST /v1/tasks`
-  and `brain-task-set REF FIELDS` is `PATCH /v1/tasks/REF` (`REF` a node id or `task:N`). Only a task's fields
-  are passed on (`title`, `body`, `state`, `priority`, `due`, `scheduled`, `recur`, `tags`,
-  `waiting_on`, and on a change `add_tags`, `remove_tags` and `base_revision`); brain checks their values, and a task is not
-  deleted through edwind. A write says
-  `X-Brain-Session: edwind` and is sent once. With no task token the two say `brain-unavailable` in a sentence
-  and send nothing. The log has `brain-read` or `brain-write` with the route's name, the status and the time,
-  never a title, a query or a token.
-- **Who can write.** Every process that can open edwind's socket can call these, as it can read every note
-  file: with a task token it adds, changes and closes tasks as that token's actor, under the
-  tags the token is cleared for. The token is not the projector's (edwind refuses that configuration) and no
-  frame holds it.
-- **`brain-agenda` (`SPC m a`, `src/brain.ts`)** asks for one key. `a` is the week: the 7 days from today
-  (the frame's local day), a section `Overdue` when something is, a header for each day with what is due or
-  scheduled on it (`Due:`, `Scheduled:`, and the time when the value has one), then `Next`, the next actions
-  with no date. `t` is every open task, under `Next`, `To do`, `Waiting`, `Hold`, `Someday`, in brain's order
-  inside each, asked for 200 at a time up to 2,000 (the first line says when more follow). The buffer is
-  `*Agenda*` in `brain-agenda-mode`: read only, in Motion state, in a window of its own below, or in a window
-  that is there (the popup it is asked for from, else another). `q` closes a window that was made for the
-  agenda and gives any other back what it showed. A task's line has `task:N`, the label, the state,
-  `[#P]`, the title on one line, `:tags:` when it has any, and in the list its dates; a task whose trust is not the
-  owner's (an agent made it) says `by` and who, after the tags. It is a task like any other: edwind sets no
-  trust. The faces come from what the line was built from, not from reading the text
-  back, so a title cannot colour itself as something else.
-- **Keys there**, each on the task at point: `RET` changes it in a buffer (below) and `o` opens its record,
-  read only, with its links and who wrote it; `t` sets the state (then `t n w h s d c`);
-  `x` is done; `s` schedules and `d` sets when it is due (nothing typed is
-  today, a typed time is kept; `C-u s` and `C-u d` clear the date, so `C-u` is the prefix argument in this
-  buffer and not a scroll); `p` sets the priority (`a b c`, space for none); `e` edits the title; `:` changes its
-  tags (it reads `Tags (+a -b): `: `+a` or `a` adds the tag `a`, `-b` removes `b`, and the echo area says the
-  tags the task has then; brain refuses a tag that hides and that the token is not cleared for); `a` writes a new task (below); `r` and `g r` ask again; `q` leaves. Each has a command that takes
-  the value as an argument (`brain-task-state`, `-done`, `-schedule`, `-due`, `-priority`, `-title`, `-tag`), and after it, optionally, the id of a task the agenda shows: a key that reads in the minibuffer
-  names the task it was pressed on, so the change is made to that one wherever point is when the answer comes.
-  For a date or a priority `#f` is none; a value that is neither that nor text is an error and nothing is
-  sent.
-- **A change is made against the revision the line shows** (`base_revision`): brain keeps what changed in the
-  task since and writes only the field that was changed here; where both changed that field brain takes this
-  one and the echo area says what it replaced (`clashes`). The view is then asked for again, with point on the
-  same task in every window that shows it. What brain refuses is a user error in brain's words, and nothing
-  changes. A repeating task that is done moves to its next date, as brain does it, and the echo area says so.
-  When the change was made and the view could not be asked for again, the echo area says both, and the agenda
-  takes no further change until `r` has asked again: its lines are of revisions brain has moved on from, and
-  closing a repeating task from one would move it on a second time.
-- **`brain-task-capture` (`SPC o`, `a` in the agenda)** writes a task in a buffer of its own (asked
-  2026-11-16: the minibuffer took a title and nothing else). The buffer is `*Task*` in `markdown-mode`, in a
-  window below, in Insert state on the title:
-
-      ---
-      title: 
-      state: todo
-      ---
-
-  The front matter has a field a line, named as brain names them, and the text under it is the task's body.
-  It starts with the two a task always has; `priority`, `scheduled`, `due` and `tags` have a line when they
-  have a value (asked 2026-11-16: the empty
-  lines of fields that are not needed were in the way). A key that sets one writes its line, in the order
-  above, and clearing one takes the line away.
-  `tags` starts with those of `brain-task-tags`, when there are any, a string of tags with spaces between (`""` by default: no
-  tags, a task every client of brain can read). A Visual selection is the body, and when the note at point has
-  an ID the body ends with a Brain link labeled only with that ID: a tag may hide the note's title from those
-  who can read the task. The minor mode `brain-capture-mode` is on there (`brain-capture-mode-map`, ahead of
-  markdown-mode's keys): `C-c C-c` adds the task (`brain-capture-finalize`) and `C-c C-k` drops it
-  (`brain-capture-kill`); either kills the buffer and puts the windows back as they were. `C-c C-t` sets the
-  state, `C-c ,` the priority, `C-c C-s` and `C-c C-d` when it is scheduled and due, `C-c C-q` the tags, with
-  the agenda's prompts, and each writes its line (`brain-capture-state`, `-priority`, `-schedule`, `-due`,
-  `-tags`, which take the value as an argument; `#f` is no date or no priority, and its line goes).
-- **What is typed there is read as the keys write it.** A state in any case, a priority `a` to `c`, tags with
-  spaces or commas between or as a list (`[a, b]`), and a date as brain takes one (`2026-11-20`,
-  `2026-11-20T17:00`) or as Edwin's note date reader accepts (`fri 17:00`, `+2d`), sent as the day it names. `recur`
-  and `waiting_on` are taken when a line names them. A field left empty is not sent, so brain's default
-  stands. Nothing is dropped without a word: a line that is no field of a task, a field twice, a value brain
-  could not take (`Line 3: Later is not a state (…)`), no title, or no front matter is a user error, and so is
-  what brain refuses, in brain's words; the buffer stays as it is. The echo area says `task:N added`, the
-  task's tags and its dates, and an agenda that a window shows is asked for again. One task is written at a
-  time: `SPC o` while one is goes back to its buffer. `C-u` is Evil's in this buffer, so a date is cleared by
-  deleting or emptying its line.
-- **`brain-task-edit` (`RET` in the agenda)** changes the task at point in the same buffer (asked 2026-11-16:
-  a task's text could not be changed from Edwin at all). `*Task*` starts as the task is, in Normal state on
-  the title: its title, its state and the other fields it has, a line each, and
-  its text below, from the row the agenda shows (brain sends a task's whole text with it). The keys and the
-  reading of what is typed are those above. `C-c C-c` sends what differs from what the buffer started with
-  and nothing else, against the revision the agenda showed (`base_revision`), so what changed in the task
-  meanwhile is kept, and what this change replaced is said, as for the agenda's keys. A field whose line is emptied or deleted is
-  cleared, and so is the text; a task keeps a title and a state (`No title`, `No state`). Tags go as those
-  added and those removed, so a tag the task was given meanwhile stays. Nothing changed asks brain nothing
-  (`task:N: nothing changed`), and `C-c C-k` leaves the task as it was. It is the one buffer: `RET` or `SPC o`
-  while a task is written or changed goes back to it. An agenda that does not show the last change opens no
-  task until `r` has asked again.
-- **`brain-task-add TITLE [BODY]`** adds a task in one call, for Scheme, with the tags of `brain-task-tags`;
-  as a command it reads `Task: ` in the minibuffer and takes the body from the selection and the note at
-  point, as it did on `SPC o` before the buffer.
-- **The agenda follows brain** (added 2026-11-11). A task changed anywhere (the CLI, a phone, an agent,
-  another frame) is in an agenda that a window shows, without `r`. The frame calls `brain-tasks-follow ON`
-  with true while `*Agenda*` is in a window and with false when it no longer is (looked at after each
-  command), and again on every new connection. edwind follows brain's feed of changes for the clients that
-  asked (`TaskFeed`, `server/brain.mts`), with the read token: one follower for all of them, started by the
-  first and ended when the last one stops or disconnects, which drops the request brain holds. It takes its
-  place with `GET /v1/changes?after=now` and then asks `after=CURSOR&kind=task&limit=200&wait=50`, a request
-  brain answers when a task changed or after 50 s; edwind gives it 65 s. Requests start at least 1 s apart.
-  When brain does not answer, the wait doubles from 1 s to 60 s; the cursor is kept through an outage or a
-  5xx, so what changed meanwhile is in the first answer after it, and a refusal or an answer that is not
-  brain's makes edwind take a new place. A watcher is sent `{t: 'tasks'}` when the answer has a change, and
-  once after every outage: that a task changed, with no id, title or body, and not what brain said of it. The
-  log has `brain-read` with `changes`, the status and the time; a failure is logged once until brain answers
-  again. The command's value is whether edwind has its place in the feed; with no read token it is
-  `brain-unavailable` and nothing is followed. The frame asks edwind to follow before it asks for the agenda,
-  so no change falls between the two. On `tasks` it asks for the agenda again once 300 ms have passed without
-  another, as `r` does: point stays on its task in every window, and the selected window and the minibuffer are
-  not touched. An answer to an earlier question than the one the buffer shows is dropped. When the agenda
-  cannot be asked for, the view is left as it is, the echo area says so once, and the agenda takes no change
-  until it has been asked for again (by `r`, or by the next change). A change made here comes back through
-  the feed too, so the agenda is asked for a second time after it. A frame that is not attached, and one whose
-  edwind has no read token, follow nothing: `r` asks again.
-
-Not in it: an agenda in no window does not follow brain: it is as brain was when it was last shown or asked
-for. No task under a tag the task token is not cleared for.
-Editing a task's body, repeat or `waiting_on`, deleting one, and showing closed tasks. A write
-is not retried and carries no `client_id`, so a task added while the answer was lost may be added twice by
-adding it again.
-
-## Notes held in brain (done)
-
-- **edwind writes for the frame (`server/brain.mts`).** `brain-note-add FIELDS` sends `POST /v1/nodes` with
-  `kind: "note"`, `title`, `body` and `tags`. When not supplied, tags come from `services.edwind.brain.noteTags`
-  (`[]` by default; this leaves the note open to all brain clients). `brain-note-set ID FIELDS` first reads
-  `GET /v1/nodes/ID` to check that the record is a note without `props.sources`, then sends `PATCH /v1/nodes/ID`
-  with any supplied `title`, `body` and `tags`, and a required integer `expect_revision`. No other fields are
-  passed through. A refusal carries brain's words; on a revision conflict edwind reads back the current
-  body if it is still a held note.
-- **Who can write.** These commands use `brain.notesCredential` (`services.edwind.brain.notesTokenFile`,
-  the `brain-notes-token` credential), a token for held notes, not the reader, projector or task token.
-  Any process that can open edwind's socket can call them as that token's actor, under its clearance.
-  Without it they answer `brain-unavailable` and send nothing. Each write says `X-Brain-Session: edwind`
-  and is sent once, without logging the token, title or text. The node finder still uses the reader token.
-- **Editing (`src/brain.ts`).** `M-x brain-new-note` reads a title and opens an empty Markdown buffer;
-  its first `C-x C-s` or `:w` creates the note. Other saves send just the body and the revision last read
-  or saved. A refused save keeps the changes. On a stale revision the current body opens read-only in
-  another window; no automatic merge or overwrite. To reconcile manually, copy your edits aside, close
-  the stale draft and reopen the note before applying them. The buffer visits no file: save-as, tangle
-  and relative file links refuse, and grep treats it as it does other fileless buffers.
-
-## Cards and reviews from brain (done)
-
-Asked 2026-12-16: a review client reads brain's flashcards, decks and reviews and adds reviews through edwind
-(`brain/docs/API.md` §14), in place of the note cards and the review log in the notes directory. The
-`notes-cards` and `notes-reviews*` commands are gone (docs/changes.md, Unreleased).
-
-- **The commands (`server/brain.mts`).** Each answers brain's JSON as brain gave it, except `brain-cards`:
-  - `brain-decks` (no argument) is `GET /v1/decks`: `{decks: [{id, kind, title, tags, cards}]}`, `cards` the
-    number of its cards.
-  - `brain-cards` (no argument) reads every page of `GET /v1/cards` (200 a page, each `next_cursor` passed back
-    as `after` until it is `null`) and answers `{cards: [{id, title, props, tags, decks}], truncated}`.
-    `truncated` is `true` when edwind stopped before the last page: after 250 pages, or before brain's answers
-    passed 12 MiB, so that the reply fits in one protocol line. A page that is not one, or a cursor brain gave
-    before, is an error and no cards.
-  - `brain-reviews {after?, limit?}` is one page of `GET /v1/reviews`: `after` brain's cursor from an earlier
-    answer (a string of digits or a whole number, `0` by default, the first), `limit` 1 to 200 (100 by
-    default). It answers `{reviews: [{cursor, id, card, grade, reviewed_at, duration_ms, mode, created_by,
-    created_by_title, received_at}], cursor}`; ask again with `cursor` as `after` for what came since.
-  - `brain-reviews-add {reviews}` is `POST /v1/reviews` with the 1 to 500 reviews as given
-    (`{id, card, grade, reviewed_at, duration_ms?, mode?}`; brain checks them). It answers `{reviews}`, each as
-    stored, in the order sent; a review this writer stored already, sent again as it was, comes back with
-    `existing: true`, so a resend after a lost answer is safe.
-- **Refusals.** A refusal is `brain-refused` with brain's words (`brain: review 2: grade is an integer from -2
-  to 4`), and on these commands also `status`, brain's HTTP status (400, 403, 404, 409, 413), and `review`, the
-  1-based number of the review brain names, when it names one. brain stores all the reviews or none, so a
-  client drops that review and sends the rest again. Brain out of reach, or an answer that is not brain's, is
-  `brain-unavailable`; one that may have been stored after it was sent carries `unknownOutcome`.
-- **Tokens.** `brain.reviewsCredential` (`services.edwind.brain.reviewsTokenFile`, the credential
-  `brain-reviews-token`) is a token brain takes on these four routes only. The three reads use it when it is
-  configured and the read token (`brain.readCredential`) otherwise; adding reviews needs it. Without the token a
-  command needs, or with no brain configured, the answer is `brain-unavailable` in a sentence and nothing is
-  sent. Every process that can open edwind's socket can call these as the token's actor. The log has the
-  route's name, the status and the time, never a token, a card or a review.
-
-## Brain through the local command line
-
-The daemon requests above are the legacy transport. On a standalone or locally attached
-desktop, `scm/brain.scm` builds literal argv for `brain --json`; `src/brain.ts` uses its
-output in the existing finder, record, backlinks, agenda and capture buffers. Note and
-task bodies go on stdin. The CLI owns authentication and the service URL. The desktop's
-native process worker captures both streams off the editor thread and reaps the command
-on timeout. The daemon's process guard and the note projector are unchanged.
-
-An SSH client and a browser cannot start a desktop command with daemon-supplied Scheme;
-they keep using the existing static credentials. A missing default CLI on a locally
-attached desktop, or explicitly setting `brain-program` to `#f`, also uses those credentials.
-Auth failures and timed-out writes never fall back or retry.
-
-The CLI has full-text search and recent records, not the title/alias completion endpoint;
-it has no task offset and no resumable JSON cursor for empty change feeds. The legacy
-finder, paged list and pushed agenda still provide those behaviors. On the CLI transport,
-`r` refreshes the agenda. `brain-login` streams the CLI's browser sign-in output; redirects
-and credentials stay with the CLI. See the README for settings and installation.
+Lost with the old service: tasks that repeat (`recur`).
 
 ## Dired: directories as buffers (done)
 

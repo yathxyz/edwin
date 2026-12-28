@@ -187,7 +187,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
       const keys = names.map(intern), schema = S.listOf(keys.map(k => S.cons(k, intern('string'))));
       const run = () => { throw error('Brain I/O needs an approved effect'); };
       return tools.make(`brain-${operation}`, operation === 'search' ? 'Search up to five titles from the configured Brain.'
-        : 'Create a held memory note in the configured Brain.', schema, intern(operation === 'search' ? 'execute' : 'write'), run, {
+        : 'Save a memory note in the configured Brain.', schema, intern(operation === 'search' ? 'execute' : 'write'), run, {
         *bound(args, cancel) {
           const state = toolJob(jobState('Brain AI tool').session, cancel);
           if (!state.frame || state.frame.closed) throw error('Brain tools need a live approving frame');
@@ -201,7 +201,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
             },
           };
         },
-      }, 'edwin-brain-v1');
+      }, 'edwin-brain-v2');
     };
     const brainSearch = memoryTool('search', ['query']), brainAdd = memoryTool('add', ['title', 'body']);
     D('ai-brain-tools', '', 'Return the two opt-in Brain tools; each search or write needs live approval.', () =>

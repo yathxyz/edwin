@@ -92,7 +92,7 @@ async function mutate(db: IDBDatabase, fn: (store: IDBObjectStore) => void) {
 }
 function eligible(b: EdBuffer) {
   return !b.excerpt && !b.shared && !b.minibuf && !b.directory && !b.readOnly && !b.fileFormat?.binary && !b.name.startsWith(' ') &&
-    !b.compile && !b.brainBody && !b.brainNote && !Notes.journalSource(b) && !b.vcMessage && !b.gitTodo &&
+    !b.compile && !b.brainNote && !Notes.journalSource(b) && !b.vcMessage && !b.gitTodo &&
     !(b.file && Ed.hooks.remoteFiles?.isPath(b.file));
 }
 function snapshot(b: EdBuffer, owner: string): Journal {

@@ -6,7 +6,7 @@ import { startEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
 
 type BrainRow = { id: string; kind: string; title: string; annotation: string };
-type Brain = { search(query?: string): Promise<readonly BrainRow[]>; preview(id: string): Promise<string>; prepareOpen(id: string): Promise<(() => Edwin) | false>; today(): Promise<[]> };
+type Brain = { search(query?: string): Promise<readonly BrainRow[]>; preview(id: string): Promise<string>; prepareOpen(id: string): Promise<(() => Edwin) | false> };
 const globals = globalThis as typeof globalThis & { EdBrainPicker?: Brain };
 const { Ed, E, L, host, keys, type, eval: scheme } = await startEdwin({ workers: false });
 const { Rope } = globalThis as typeof globalThis & { Rope: new (text: string) => { toString(): string } };
@@ -28,7 +28,7 @@ function show(name: string, text: string, point = 0) {
 async function input(query: string) { await keys('C-u'); await type(query); }
 async function withBrain(overrides: Partial<Brain>, use: () => Promise<void>) {
   const before = globals.EdBrainPicker;
-  globals.EdBrainPicker = { search: async () => [], preview: async () => '', prepareOpen: async () => false, today: async () => [], ...overrides };
+  globals.EdBrainPicker = { search: async () => [], preview: async () => '', prepareOpen: async () => false, ...overrides };
   try { await use(); } finally { globals.EdBrainPicker = before; }
 }
 

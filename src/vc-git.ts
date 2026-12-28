@@ -5073,7 +5073,7 @@ function editTodo(r: VcRepo, ed: RebaseEditor, file: string): Promise<boolean> {
   const text = files.readDisk ? disk?.text ?? null : files.read(file);
   if (text === null || disk?.binary || disk?.encoding.startsWith('utf-16')) signal('file-error', `Could not read ${shown(file)} as a Git todo`);
   const b = freshViewBuffer(`*git-rebase-todo: ${repoName(r)}*`), { name, mode } = b;
-  const owned = () => b.name === name && !b.file && !b.shared && !b.brainNote && !b.brainBody && !b.saveLocalBuffer;
+  const owned = () => b.name === name && !b.file && !b.shared && !b.brainNote && !b.saveLocalBuffer;
   b.text = text!; b.pt = 0; b.modified = false; Ed.clearUndo(b);
   const initialVersion = b.ver, initialDirty = b.dirtyGeneration;
   const untouched = () => b.ver === initialVersion && b.dirtyGeneration === initialDirty;

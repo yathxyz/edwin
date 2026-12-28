@@ -1,6 +1,7 @@
 // The native frame owns its AI jobs. It calls the shared owner directly, not through sync or a socket.
 import { installAi } from '../../server/ai.mts';
-import { installBrainHttpMemory } from '../../server/ai-brain-memory.mts';
+import { brainConfig, brainMemoryPlan } from '../../server/ai-brain-memory.mts';
+import type { BrainConfig } from '../../server/ai-brain-memory.mts';
 import { installAiExternal } from '../../server/ai-external.mts';
 import { byteLength } from '../../server/ai-owner.mts';
 import type { AiBuffer, AiClient, AiFrame, AiModels, AiOwner, AiThread, AiThreadOptions } from '../../server/ai-owner.mts';
@@ -14,7 +15,6 @@ import { Aborted, jsonToScheme } from '../../server/scheme-values.mts';
 import type { WireMessage } from '../../server/proto.mts';
 import type { SchemeGen } from '../../server/threads.mts';
 import { merge3 } from '../../src/disk-merge.mts';
-import { TAG } from '../../src/note-projector.mts';
 import { installStandaloneAnchors } from './anchors-runtime.mts';
 import { installStandaloneAgentHub } from './agent-hub-runtime.mts';
 import { standaloneExternal } from './ai-external-runtime.mts';
@@ -25,7 +25,6 @@ import { installStandaloneNotes } from './notes-runtime.mts';
 import { standaloneUsageStorage } from './model-usage-storage.mts';
 import { installStandalonePi, standalonePiStorage } from './pi-runtime.mts';
 import { installStandaloneProcesses } from './process-runtime.mts';
-import { brainProjectionCredential, installStandaloneProjector } from './projector-runtime.mts';
 
 type NativeUrl = { url: string; protocol: string; hostname: string; port: string; origin: string; pathname: string; search: string };
 type HttpEvent = { status?: number; headers?: Record<string, string>; chunk?: Uint8Array; done?: boolean; error?: boolean };
@@ -165,22 +164,6 @@ function install() {
     const file = H.env(name);
     return file && (absolute(file) ? file : H.join(H.CWD, file));
   };
-  const brainConnection = (prefix: readonly unknown[]) => {
-    const count = prefix.length, program = prefix[0], script = prefix[count - 1];
-    if (typeof program !== 'string' || !(count === 1 && /(?:^|\/)brain$/i.test(program)
-      || count >= 2 && /(?:^|\/)python(?:3(?:\.\d+)?)?$/i.test(program)
-        && typeof script === 'string' && /(?:^|\/)brain_cli\.py$/i.test(script)
-        && prefix.slice(1, count - 1).every((flag, i, flags) =>
-          flag === '-I' || flag === '-B' || flag === '-u' || flag === '-Xutf8'
-          || flag === '-X' && flags[i + 1] === 'utf8' || flag === 'utf8' && flags[i - 1] === '-X'))) return null;
-    const raw = H.env('BRAIN_URL'), file = envPath('BRAIN_TOKEN_FILE');
-    const url = raw && !raw.includes('?') ? N.aiHttpUrl(raw) : null;
-    if (!url || !file || H.isAgentCredential(file) || url.protocol !== 'https:' && !isLoopbackHost(url.hostname)) return null;
-    let token: string | undefined;
-    try { token = readText(file, 64 * 1024)?.trim(); } catch { /* Report only the error category. */ }
-    if (!token || !/^[!-~]+$/.test(token)) throw fail('Brain token file is not readable or is invalid');
-    return { recipient: url.origin + url.pathname.replace(/\/+$/, ''), credential: file, token, fixedLoopback: isLoopbackHost(url.hostname) };
-  };
   let config: { agentHub?: unknown; host?: string; models?: unknown; brain?: unknown; configDir?: string; stateDir?: string; refusePaths?: string[] } = {};
   let configError = '';
   try {
@@ -207,34 +190,50 @@ function install() {
         return { response, cancel: () => signal.abort(new Aborted()) };
       } };
     });
-  const brainTokens = [envPath('BRAIN_TOKEN_FILE'), envPath('BRAIN_OWNER_TOKEN_FILE')].filter((p): p is string => !!p);
+  const brainKeys = [envPath('SECOND_BRAIN_KEY_FILE'), envPath('SECOND_BRAIN_OWNER_KEY_FILE')].filter((p): p is string => !!p);
   const resolvedRoots = (paths: (string | null | undefined)[]) => paths
     .filter((p): p is string => !!p).flatMap(p => [H.resolve(p), H.truename(p)]);
-  const privateRoots = resolvedRoots([credentialDir, ...brainTokens, '~/.ssh', '~/.config/systemd',
+  const privateRoots = resolvedRoots([credentialDir, ...brainKeys, '~/.ssh', '~/.config/systemd',
     '~/.local/share/systemd', ...(config.refusePaths ?? [])]);
   const protectedRoots = [...privateRoots, ...resolvedRoots([H.STATE_DIR, config.stateDir])];
   const underProtected = (file: string, roots: string[]) => roots.some(root => file === root || relative(file, root) !== null);
   const protectedFile = (file: string) => underProtected(file, protectedRoots) || H.isAgentCredential(file);
-  const protectedStateFile = (file: string) => protectedFile(file) || brainTokens.some(token => N.sameFile(file, token));
+  const protectedStateFile = (file: string) => protectedFile(file) || brainKeys.some(key => N.sameFile(file, key));
   installStandaloneHistory(protectedStateFile);
   installStandaloneAnchors(protectedStateFile);
   installStandaloneBoard(notes, protectedStateFile);
+  // Plain http only to loopback; the recipient has no trailing slash.
+  let brain: (BrainConfig & { recipient: string; loopback: boolean }) | null = null, brainError = 'No Brain is configured (brain is not set in edit.json)';
+  if (config.brain !== undefined) {
+    try {
+      const settings = brainConfig(config.brain, config.models), url = N.aiHttpUrl(settings.url);
+      const loopback = !!url && isLoopbackHost(url.hostname);
+      if (!url || url.protocol !== 'https:' && !loopback) throw new Error('brain.url must be HTTPS, or plain http to loopback');
+      brain = { ...settings, recipient: url.origin + url.pathname.replace(/\/+$/, ''), loopback };
+    } catch (e) { brainError = (e as Error).message; log.warn('brain', { config: brainError }); }
+  }
   const brainMemory: AiOwner['brainMemory'] = {
     cancellation() {
       const signal = new AbortRound();
       return { signal, abort: () => signal.abort(new Aborted()) };
     },
-    plan: installBrainHttpMemory(op => {
-      const setting = L.get('brain-program');
-      const prefix = setting === false ? ['brain'] : typeof setting === 'string' ? [setting] : L.arr(setting);
-      const connection = brainConnection(prefix);
-      if (!connection) throw fail('Reviewed Brain memory needs standard Brain CLI configuration with HTTPS or loopback HTTP');
-      const tags = op === 'add' ? L.arr(L.get('brain-note-tags')) : [];
-      if (tags.some(tag => typeof tag !== 'string')) throw fail('Set brain-note-tags to a list of tag strings');
-      const seconds = L.get('brain-timeout');
-      if (typeof seconds !== 'number' || !(seconds > 0 && seconds <= 3600)) throw fail('Set brain-timeout to a positive number of seconds');
-      return { ...connection, tags: tags as string[], timeout: Math.max(1, Math.round(seconds * 1000)) };
-    }, open),
+    plan: brainMemoryPlan(() => {
+      if (!brain) throw fail(brainError);
+      const { recipient, loopback, credential, noteTags: tags } = brain, key = readCredential(credential);
+      if (!key || !/^[!-~]+$/.test(key)) throw fail('The Brain key is not readable or is invalid');
+      return { recipient, loopback, credential, tags, key };
+    }, async ({ recipient, loopback, key }, path, body, signal) => {
+      const response = await open({ url: recipient + path, method: body ? 'POST' : 'GET',
+        headers: { authorization: `Bearer ${key}`, 'x-session': 'edwin', ...(body ? { 'content-type': 'application/json' } : {}) },
+        body: body ? JSON.stringify(body) : '', deadline: Date.now() + 15_000,
+        maxBytes: (path === '/v1/whoami' ? 16 : 128) * 1024, fixedLoopback: loopback, signal });
+      try {
+        if (response.status < 200 || response.status >= 300) throw new Error('Brain did not complete the request');
+        let json = '', chunk: string | null;
+        while ((chunk = await response.next()) !== null) json += chunk;
+        return JSON.parse(json);
+      } finally { response.cancel(); }
+    }),
   };
   const configDir = config.configDir && H.env('EDWIND_CONFIG') ? H.resolve(config.configDir) : H.CONFIG_DIR;
   if (configDir !== H.CONFIG_DIR) {
@@ -247,9 +246,9 @@ function install() {
     try { return readText(file, 64 * 1024)?.trim() || null; }
     catch { return null; }
   };
-  installStandaloneProjector(notes, config.brain, config.models, config.stateDir, readCredential);
-  const projectionCredential = brainProjectionCredential(config.brain);
-  const readModelCredential = (name: string) => name === projectionCredential ? null : readCredential(name);
+  // Models and Scheme never read Brain's key, even where refused settings name it.
+  const brainCredential = (config.brain as { credential?: unknown } | null | undefined)?.credential;
+  const readModelCredential = (name: string) => name === brainCredential ? null : readCredential(name);
   const models = new ProviderModels({
     byteLength, readCredential: readModelCredential, open,
     parseUrl: parseNativeHttpUrl,
@@ -423,8 +422,8 @@ function install() {
       protected: protectedFile,
       checkNamed(file) {
         // Credential files can be hard-linked out of their directory. Match by identity too.
-        for (const token of brainTokens) if (N.sameFile(file, token)) throw fail('Protected AI source');
-        if (credentialDir) for (const name of models.credentials.keys())
+        for (const key of brainKeys) if (N.sameFile(file, key)) throw fail('Protected AI source');
+        if (credentialDir) for (const name of [...models.credentials.keys(), ...(typeof brainCredential === 'string' ? [brainCredential] : [])])
           if (N.sameFile(file, H.join(credentialDir, name))) throw fail('Protected AI source');
       },
     },
@@ -464,10 +463,10 @@ function install() {
     // The shared importer reports only public validation errors, never reader details.
     catch (e) { throw fail(e instanceof Error ? e.message : 'Cannot import that saved pi log'); }
   };
-  const usageTokenPaths = new Set(brainTokens.map(token => H.resolve(token)));
+  const usageKeyPaths = new Set(brainKeys.map(key => H.resolve(key)));
   const accounting = new ModelAccounting(S, standaloneUsageStorage(stateRoot, file => {
     // A configured token must not become the usage ledger even if it does not exist yet.
-    if (usageTokenPaths.has(file)) throw fail('Protected AI source');
+    if (usageKeyPaths.has(file)) throw fail('Protected AI source');
     owner.files.checkNamed(file);
   }), log);
   const normalized = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;

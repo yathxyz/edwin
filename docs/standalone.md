@@ -199,24 +199,17 @@ proof that its backend works locally. Browser/embed capability policies are sepa
 
 ## Brain
 
-The visible agenda refreshes about every five seconds when using the local client. The
-open-tasks view shows up to 2,000 tasks. Your lists, notes, journal, task writes and sign-in all
-use `brain-program`, and so the identity of that client (Brain 0.26.1 or later). A program that
-an AI tool starts has `BRAIN_AGENT=1` in its environment: a Brain client in it acts as an agent,
-with `BRAIN_TOKEN_FILE`, never with your sign-in. A failed refresh keeps the old display and prevents edits
-from it until the view is fresh again.
+Documents, tasks and the journal all go through `brain-program` (`second-brain` by default), which has the address in
+`SECOND_BRAIN_URL` and your key in the file `SECOND_BRAIN_OWNER_KEY_FILE` names. A program that an AI tool starts has
+`BRAIN_AGENT=1` in its environment: `second-brain` in it uses the key in `SECOND_BRAIN_KEY_FILE`, never yours. While the
+agenda is shown, Edwin asks about every five seconds whether something changed. The list of open tasks shows up to 2,000. An
+agenda that could not be read again keeps its lines; a change made from one goes on top of what the line showed, so one
+that somebody else made meanwhile is never overwritten unseen.
 
-The opt-in [`ai-brain-tools`](ai-tools.md#enable-brain-explicitly) use the same Brain
-URL and token-file configuration directly, without following redirects. Each query or note is reviewed separately; reads
-return at most five titles and keep their Brain-memory provenance.
-
-To publish saved Markdown metadata and links, set `brain.projector` to `"standalone"` in
-`edit.json`, with `brain.url` (HTTPS or loopback HTTP), `brain.credential` (a file name
-under `CREDENTIALS_DIRECTORY`), and optional `brain.tags`. One editor per state directory
-publishes while running; all publishers for that corpus and destination should use the
-same configuration. The separate `standalone-projector.json` ledger lives in the
-configured state directory or `$XDG_STATE_HOME/edwin`. Unsaved edits are not published,
-and an empty or unavailable notes directory does not trigger deletions.
+The opt-in [`ai-brain-tools`](ai-tools.md#enable-brain-explicitly) don't use that client. They ask the service
+directly, without following redirects, with a key of their own from `brain` in `edit.json`: `brain.url` (HTTPS, or
+HTTP on loopback), `brain.credential` (a file name under `CREDENTIALS_DIRECTORY`) and optional `brain.noteTags`.
+Each query or note is reviewed separately; reads return at most five titles and keep their Brain-memory provenance.
 
 ## Remaining gaps
 
@@ -236,4 +229,4 @@ with no remote frames to update.
 
 ## Actual server controls and protocols
 
-Starting/restarting edwind, attaching/detaching/reconnecting frames (including remote `edwinclient --remote`), enumerating clients, daemon health, server buffer export, and external `server-edit` requests with a waiter concern an actual server. Frame bootstrap, replication, job forwarding, Brain notifications, the browser `sample`/tool callback protocol, and agent/process relay messages are transport mechanisms. A local editor needs the underlying editing or AI behavior, not those messages.
+Starting/restarting edwind, attaching/detaching/reconnecting frames (including remote `edwinclient --remote`), enumerating clients, daemon health, server buffer export, and external `server-edit` requests with a waiter concern an actual server. Frame bootstrap, replication, job forwarding, the browser `sample`/tool callback protocol, and agent/process relay messages are transport mechanisms. A local editor needs the underlying editing or AI behavior, not those messages.

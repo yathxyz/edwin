@@ -1,7 +1,7 @@
 // The real palette and Brain picker with a native host's seams, but no external Brain process or file reads.
 import assert from 'node:assert/strict';
 import { posix } from 'node:path';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
@@ -12,10 +12,10 @@ type ReadCoding = { coding: Coding; revision: string };
 type ReadForVisit = (name: string, register: (cancel: () => void) => void, coding?: Coding, known?: ReadCoding) => Promise<Snapshot | null>;
 const format = { encoding: 'utf-16le', bom: true, eol: 'crlf', binary: false } as const;
 
-const file = 'local-preview.txt', source = 'projected-preview.md';
-const note = { id: '10000000-0000-4000-8000-000000000001', kind: 'note', title: 'Projected note', tags: [], path: source };
+const file = 'local-preview.txt';
+const note = { id: '10000000-0000-4000-8000-000000000001', title: 'Brain document', place: 'document', tags: [], change: 1, base: 1 };
 const oldFile = Promise.withResolvers<string>(), oldNote = Promise.withResolvers<string>();
-const pending = new Map([[file, [oldFile.promise]], [source, [oldNote.promise, Promise.resolve('current Brain excerpt')]]]);
+const pending = new Map([[file, [oldFile.promise]]]), texts = [oldNote.promise, Promise.resolve('current Brain text')];
 const requested: string[] = [], wholeReads: string[] = [];
 const resolve = (path: string) => posix.resolve('/work', path);
 const label = (path: string) => posix.relative('/work', resolve(path));
@@ -38,12 +38,11 @@ const host = Object.assign(createHost({ workers: false }), {
     exists: (path: string) => pending.has(label(path)),
   },
   async runProgram(program: string, argv: string[]) {
-    assert.equal(program, 'fixture-brain');
-    const cmd = argv[1];
-    const json = (value: unknown) => ({ status: 'exited', code: 0, stdout: JSON.stringify(value), stderr: '' });
-    if (cmd === 'recent') return json({ results: argv.includes('--kind=note') ? [note] : [] });
-    assert.deepEqual(argv, ['--json', 'show', '--', note.id]);
-    return json({ ...note, identifiers: [{ scheme: 'markdown-id', value: note.id }], props: { sources: [source] }, body: 'fallback note body', revision: 1 });
+    assert.equal(program, 'fixture-brain'); assert.deepEqual(argv.slice(0, 2), ['request', 'GET']);
+    const said = (answer: unknown) => ({ status: 'exited', code: 0, stdout: JSON.stringify({ code: 200, answer }), stderr: '' });
+    if (argv[2].startsWith('/v1/find?')) return said({ found: [note] });
+    assert.equal(argv[2], '/v1/show/' + note.id);
+    return said({ ...note, body: { title: note.title, text: await texts.shift() }, links: [], linked_by: [] });
   },
 });
 const Ed = loadEdwin(host), E = Ed.E, { L } = globalThis as typeof globalThis & { L: Edwin };
@@ -55,7 +54,7 @@ const feed = async (keys: string[]) => { for (const key of keys) Ed.feedKey(key)
 const keys = (input: string) => feed(Ed.kbd(input).split(' '));
 const preview = () => (E.frame || E.implicit).preview ?? null;
 
-test('local palette and Brain note previews use excerpts and discard stale results before allocation', async () => {
+test('local previews use excerpts, and stale results of files and Brain are discarded before allocation', async () => {
   const readsBefore = wholeReads.length;
   const Buffer = Ed.Buffer as new (name: string) => Edwin;
   const allocated: string[] = [];
@@ -73,24 +72,24 @@ test('local palette and Brain note previews use excerpts and discard stale resul
     await keys('C-u');
     await feed(['n', ':']);
     await setImmediate();
-    assert.deepEqual(requested, [file, source]);
+    assert.equal(texts.length, 1);
     oldFile.resolve('stale local file');
     await setImmediate();
     assert.equal(preview(), null);
     assert.deepEqual(allocated, []);
 
     await keys('C-g');
-    oldNote.resolve('stale Brain note');
-    await setImmediate();
+    oldNote.resolve('stale Brain text');
+    await setTimeout(20);
     assert.equal(preview(), null);
     assert.deepEqual(allocated, []);
 
     await keys('SPC SPC');
     await feed(['n', ':']);
-    await setImmediate();
-    assert.deepEqual(requested, [file, source, source]);
+    await setTimeout(20);
+    assert.deepEqual(requested, [file]); assert.equal(texts.length, 0);
     assert.deepEqual(allocated, [`*${note.title}*`]);
-    assert.equal(preview()?.buffer.text, 'current Brain excerpt');
+    assert.match(preview()?.buffer.text, /current Brain text/);
     assert.deepEqual(wholeReads.slice(readsBefore), []);
   } finally {
     Ed.Buffer = Buffer;

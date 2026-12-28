@@ -931,20 +931,13 @@ lib.mapAttrs (name: check:
     "path-picker.test.mts"
   ];
 
-  # The note projector (server/projector.mts): the record of each note file as brain is sent it, saved text only,
-  # retries, refusals, the ledger across a restart, and where the token may go.
-  edit-projector = suite "projector" [ "projector.test.mts" ];
-
-  # Nodes, held notes and tasks from brain (server/brain.mts, src/brain.ts): a served Edwin against a real edwind
-  # and a stand-in for brain. The read token is sent and never logged, nor is what was asked; finding, linking
-  # and opening a node; the backlinks window; id: and title links; a new note and a daily made on disk through
-  # edwind. Held notes are edited with a notes token and a revision check; tests cover creation and stale saves.
-  # Tasks use the read and task tokens; the agenda's views and keys; task capture, edit, clashes and refusals.
-  edit-brain = suite "brain" [ "brain.test.mts" "brain-reviews.test.mts" "brain-nodes-cli.test.mts" "brain-status.test.mts" "journal-write-replies.test.mts" ];
-  # The node picker's stale-reply cases and held-note saves on edwind and the CLI, in the other evaluator.
+  # The second brain (server/brain.mts, src/brain.ts): an Edwin on the program and one on a real edwind (brain-attached), against a stand-in for it.
+  # brain-server is the relay alone: the few requests it passes on, its key, and what is said when no answer came.
+  edit-brain = suite "brain" [ "brain-server.test.mts" "brain-attached.test.mts" "brain-documents.test.mts" "brain-tasks.test.mts" "brain-journal.test.mts" "brain-status.test.mts" ];
+  # The commands and what they draw, in the other evaluator.
   edit-brain-gen = pkgs.runCommand "edit-brain-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
-    node --test ${edwin}/edwin/test/brain.test.mts ${edwin}/edwin/test/brain-nodes-cli.test.mts ${edwin}/edwin/test/brain-status.test.mts
+    node --test ${edwin}/edwin/test/brain-documents.test.mts ${edwin}/edwin/test/brain-tasks.test.mts ${edwin}/edwin/test/brain-journal.test.mts ${edwin}/edwin/test/brain-status.test.mts
     touch $out
   '';
 
@@ -1101,7 +1094,7 @@ lib.mapAttrs (name: check:
         ];
         programs.edwin.daemon.credentials = {
           anthropic-api-key = "/run/secrets/anthropic";
-          brain-read-token = "/run/secrets/brain-read";
+          brain-key = "/run/secrets/brain";
         };
       };
       unit = sys.config.systemd.user.services.edwind;
@@ -1143,7 +1136,7 @@ lib.mapAttrs (name: check:
       merged = settings // {
         refusePaths = settings.refusePaths ++ [
           "/run/secrets/anthropic"
-          "/run/secrets/brain-read"
+          "/run/secrets/brain"
         ];
       };
       settings = {
@@ -1159,8 +1152,8 @@ lib.mapAttrs (name: check:
         };
         brain = {
           url = "http://127.0.0.1:9";
-          readCredential = "brain-read-token";
-          tags = [ "roam" ];
+          credential = "brain-key";
+          noteTags = [ "prv" ];
         };
         refusePaths = [ "~/private" ];
       };
@@ -1199,13 +1192,13 @@ lib.mapAttrs (name: check:
       want = show {
         creds = [
           "anthropic-api-key:/run/secrets/anthropic"
-          "brain-read-token:/run/secrets/brain-read"
+          "brain-key:/run/secrets/brain"
         ];
         inherit settings;
         fragmentInStore = true;
         credLines = [
           "LoadCredential=anthropic-api-key:/run/secrets/anthropic"
-          "LoadCredential=brain-read-token:/run/secrets/brain-read"
+          "LoadCredential=brain-key:/run/secrets/brain"
         ];
         plain = {
           extra = false;
@@ -1270,8 +1263,8 @@ lib.mapAttrs (name: check:
           models.anthropic.apiKeyFile = "/run/secrets/anthropic";
           brain = {
             url = "http://127.0.0.1:7676";
-            readTokenFile = "/run/secrets/brain-read";
-            taskTokenFile = "/run/secrets/brain-task";
+            keyFile = "/run/secrets/brain";
+            noteTags = [ "prv" ];
           };
           credentials.search = {
             file = "/run/secrets/search";
@@ -1304,21 +1297,18 @@ lib.mapAttrs (name: check:
         steer = true;
         allowCleartext = true;
       };
-      notesSys = sys.extendModules {
-        modules = [
+      # An address without a key, and a credential for Scheme under the key's name.
+      brainRefusals = map
+        (settings: map (a: a.message) (lib.filter (a: !a.assertion) (sys.extendModules { modules = [ { services.edwind = settings; } ]; }).config.assertions))
+        [
+          { brain.keyFile = lib.mkForce null; }
           {
-            services.edwind.brain = {
-              notesTokenFile = "/run/secrets/brain-notes";
-              noteTags = [ "prv" ];
+            credentials.brain-key = {
+              file = "/run/secrets/other";
+              origin = "https://other.example";
             };
           }
         ];
-      };
-      notesJson = notesSys.config.environment.etc."edwind/edit.json".source;
-      reviewsSys = sys.extendModules {
-        modules = [ { services.edwind.brain.reviewsTokenFile = "/run/secrets/brain-reviews"; } ];
-      };
-      reviewsJson = reviewsSys.config.environment.etc."edwind/edit.json".source;
       hasToplevel = system: (builtins.tryEval system.config.system.build.toplevel.drvPath).success;
       wrongRefusal =
         expected: settings:
@@ -1342,8 +1332,7 @@ lib.mapAttrs (name: check:
         preventRestart = unit.serviceConfig.RestartPreventExitStatus or null;
         hubCreds = hubService.LoadCredential;
         hubPreventRestart = hubService.RestartPreventExitStatus;
-        notesCreds = notesSys.config.systemd.services.edwind.serviceConfig.LoadCredential;
-        reviewsCreds = reviewsSys.config.systemd.services.edwind.serviceConfig.LoadCredential;
+        inherit brainRefusals;
         readOnly = unit.serviceConfig.ReadOnlyPaths;
         frontCreds = frontUnit.serviceConfig.LoadCredential;
         frontAllow = frontUnit.serviceConfig.IPAddressAllow;
@@ -1377,31 +1366,19 @@ lib.mapAttrs (name: check:
         user = "alice";
         creds = [
           "anthropic-api-key:/run/secrets/anthropic"
-          "brain-read-token:/run/secrets/brain-read"
-          "brain-task-token:/run/secrets/brain-task"
+          "brain-key:/run/secrets/brain"
           "search:/run/secrets/search"
         ];
         preventRestart = null;
         hubCreds = [
           "anthropic-api-key:/run/secrets/anthropic"
-          "brain-read-token:/run/secrets/brain-read"
-          "brain-task-token:/run/secrets/brain-task"
+          "brain-key:/run/secrets/brain"
           "agent-hub-token:/run/secrets/agent-hub"
           "search:/run/secrets/search"
         ];
-        notesCreds = [
-          "anthropic-api-key:/run/secrets/anthropic"
-          "brain-read-token:/run/secrets/brain-read"
-          "brain-task-token:/run/secrets/brain-task"
-          "brain-notes-token:/run/secrets/brain-notes"
-          "search:/run/secrets/search"
-        ];
-        reviewsCreds = [
-          "anthropic-api-key:/run/secrets/anthropic"
-          "brain-read-token:/run/secrets/brain-read"
-          "brain-task-token:/run/secrets/brain-task"
-          "brain-reviews-token:/run/secrets/brain-reviews"
-          "search:/run/secrets/search"
+        brainRefusals = [
+          [ "services.edwind.brain: url and keyFile are set together." ]
+          [ "services.edwind.credentials: brain-key is brain's when services.edwind.brain.url is set." ]
         ];
         hubPreventRestart = 73;
         readOnly = [
@@ -1422,7 +1399,7 @@ lib.mapAttrs (name: check:
     pkgs.runCommand "edwind-module" { } ''
       export HOME=$TMPDIR
       # Digest of this fixture's edit.json before the agentHub option.
-      echo "3a7e67eb4fe98287ffe6ba186535471917fdb7364b8707b21d9ff40c102b54da  ${editJson}" | sha256sum -c -
+      echo "c9a87b7541c52b1cee90b94e9a059feec21bd80b01c378b6d30189d44dcf0485  ${editJson}" | sha256sum -c -
       ${edwind}/bin/edwind --config ${editJson} --write-roots > roots
       grep -qx /home/alice/notes roots
       grep -qx /run/edwind roots
@@ -1432,14 +1409,6 @@ lib.mapAttrs (name: check:
         steer: true, allowCleartext: true
       }})' ${hubJson} > /dev/null
       ${edwind}/bin/edwind --config ${hubJson} --write-roots > /dev/null
-      ${pkgs.jq}/bin/jq -e --slurpfile base ${editJson} '. == ($base[0] * {brain: {
-        notesCredential: "brain-notes-token", noteTags: ["prv"]
-      }})' ${notesJson} > /dev/null
-      ${edwind}/bin/edwind --config ${notesJson} --write-roots > /dev/null
-      ${pkgs.jq}/bin/jq -e --slurpfile base ${editJson} '. == ($base[0] * {brain: {
-        reviewsCredential: "brain-reviews-token"
-      }})' ${reviewsJson} > /dev/null
-      ${edwind}/bin/edwind --config ${reviewsJson} --write-roots > /dev/null
       # edwin-front accepts the front.json the module writes, with the credential where systemd would put it.
       printf '%048d' 0 > secret
       sed "s|/run/credentials/edwin-front.service/proxy-secret|$PWD/secret|" ${frontJson} > front.json

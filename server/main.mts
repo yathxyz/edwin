@@ -39,11 +39,11 @@ import * as editorJobsModule from './editor-jobs.mts';
 import * as anchorsModule from './anchors.mts';
 import * as babelModule from './babel.mts';
 import * as fsModule from './fs.mts';
-import * as projectorModule from './projector.mts';
 import * as brainModule from './brain.mts';
 import * as agentSessionsModule from './agent-sessions.mts';
 import { isPromptDraft } from './agent-prompts.mts';
-import { TAG } from '../src/note-projector.mts';
+import { brainConfig } from './ai-brain-memory.mts';
+import type { BrainConfig } from './ai-brain-memory.mts';
 import { lockdown, lockdownState } from './lockdown.mts';
 import type { CallCtx, CallResult, Condition, SchemeEvaluation, WireMessage } from './proto.mts';
 import type { HistEntry, Moved, SBuf } from './buffers.mts';
@@ -85,11 +85,8 @@ export interface Config {
   writablePaths: string[];
   refusePaths: string[];
   models: ModelsConfig;
-  /* brain: `credential` is what the note projector writes with (server/projector.mts), `readCredential` what the
-     brain-* commands read with, and `taskCredential` and `notesCredential` what they write with, and
-     `reviewsCredential` what the card and review commands read and write with (server/brain.mts); without one,
-     that part is off. `projector` selects which host may publish. */
-  brain?: { url: string; credential?: string; readCredential?: string; taskCredential?: string; notesCredential?: string; reviewsCredential?: string; tags: string[]; noteTags: string[]; projector?: 'daemon' | 'standalone' };
+  /* The second brain (server/brain.mts): where it is, the credential with edwind's key, and tags for new notes. */
+  brain?: BrainConfig;
   agentHub?: agentSessionsModule.AgentHubConfig;
   configFile?: string;
 }
@@ -105,7 +102,7 @@ export interface ServerModule { install(server: Server): Promise<void>; shutdown
 const require = createRequire(import.meta.url);
 /* The E2 modules, installed in this order after the buffers are loaded; each exports install(server) and
    may export shutdown(server) and name. */
-const MODULES: ServerModule[] = [imageModule, notesModule, threadsModule, debugModule, editorJobsModule, modelsModule, agentModule, hubModule, processModule, anchorsModule, babelModule, fsModule, projectorModule, brainModule];
+const MODULES: ServerModule[] = [imageModule, notesModule, threadsModule, debugModule, editorJobsModule, modelsModule, agentModule, hubModule, processModule, anchorsModule, babelModule, fsModule, brainModule];
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EDWIN = path.join(HERE, '..');
 export const BUILD = process.env.EDWIND_BUILD || 'dev';
@@ -163,33 +160,12 @@ export function loadConfig(file: string): Config {
     if (m.baseUrl !== undefined) { if (typeof m.baseUrl !== 'string') throw new Error(`${file}: models.${name}.baseUrl must be a string`); checkUrl(`models.${name}.baseUrl`, m.baseUrl); }
     if (m.credential !== undefined && (typeof m.credential !== 'string' || !/^[a-z0-9-]{1,32}$/.test(m.credential))) throw new Error(`${file}: models.${name}.credential must be a credential name`);
   }
-  /* brain: {url, credential, readCredential, taskCredential, notesCredential, reviewsCredential, tags, noteTags}.
-     URL is http or https; where plain http may go is checked when a request is made. The credentials are
-     edwind's alone: Scheme can name the ones under models.credentials, so none may be one of those.
-     The projector belongs to edwind unless explicitly assigned to standalone Edwin. */
+  /* Where plain http to brain may go is checked when a request is made. */
   if (cfg.brain !== undefined) {
-    const b = cfg.brain;
-    if (!b || typeof b !== 'object' || Array.isArray(b)) throw new Error(`${file}: brain must be an object`);
-    const credentials = ['credential', 'readCredential', 'taskCredential', 'notesCredential', 'reviewsCredential'] as const;
-    for (const k of Object.keys(b)) if (!['url', ...credentials, 'tags', 'noteTags', 'projector'].includes(k)) throw new Error(`${file}: brain: unknown field ${JSON.stringify(k)}`);
-    let u; try { u = new URL(b.url); } catch (e) { throw new Error(`${file}: brain.url is not a URL`); }
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error(`${file}: brain.url must be http or https`);
-    const models = out.models as Record<string, any>; // any: checked above
-    for (const k of credentials) {
-      const c = b[k];
-      if (c === undefined) continue;
-      if (typeof c !== 'string' || !/^[a-z0-9-]{1,32}$/.test(c)) throw new Error(`${file}: brain.${k} must be a credential name`);
-      if (Object.keys(models.credentials || {}).includes(c) || Object.values(models).some(m => m && m.credential === c)) throw new Error(`${file}: brain.${k} ${JSON.stringify(c)} is also a models credential`);
-    }
-    if (credentials.every(k => b[k] === undefined)) throw new Error(`${file}: brain needs a credential (to project notes), a readCredential (to read), a taskCredential (to write tasks), a notesCredential (to write held notes) or a reviewsCredential (to read cards and write reviews)`);
-    for (const k of credentials.slice(1)) if (b.credential !== undefined && b.credential === b[k]) throw new Error(`${file}: brain.${k} must not be the projector's: brain takes a projector's token on no other route`);
-    if (b.projector !== undefined && b.projector !== 'daemon' && b.projector !== 'standalone') throw new Error(`${file}: brain.projector must be "daemon" or "standalone"`);
-    if (b.projector === 'standalone' && !b.credential) throw new Error(`${file}: brain.projector needs brain.credential`);
-    const { url, credential, readCredential, taskCredential, notesCredential, reviewsCredential, tags = [], noteTags = [], projector } = b;
-    for (const [name, values] of Object.entries({ tags, noteTags })) {
-      if (!Array.isArray(values) || !values.every(t => typeof t === 'string' && TAG.test(t))) throw new Error(`${file}: brain.${name} must be a list of brain tags such as ["roam"]`);
-    }
-    out.brain = { url, credential, readCredential, taskCredential, notesCredential, reviewsCredential, tags, noteTags, projector };
+    try {
+      out.brain = brainConfig(cfg.brain, out.models);
+      if (!URL.canParse(out.brain.url)) throw new Error('brain.url is not a URL');
+    } catch (e) { throw new Error(`${file}: ${e.message}`); }
   }
   if (cfg.agentHub !== undefined) {
     out.agentHub = agentSessionsModule.validateAgentHub(cfg.agentHub);

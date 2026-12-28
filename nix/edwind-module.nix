@@ -60,20 +60,11 @@ let
     ++ lib.optional (
       cfg.models.openai.apiKeyFile != null
     ) "openai-api-key:${cfg.models.openai.apiKeyFile}"
-    ++ lib.optional (cfg.brain.tokenFile != null) "${brainCredential}:${cfg.brain.tokenFile}"
-    ++ lib.optional (cfg.brain.readTokenFile != null) "${brainReadCredential}:${cfg.brain.readTokenFile}"
-    ++ lib.optional (cfg.brain.taskTokenFile != null) "${brainTaskCredential}:${cfg.brain.taskTokenFile}"
-    ++ lib.optional (cfg.brain.notesTokenFile != null) "${brainNotesCredential}:${cfg.brain.notesTokenFile}"
-    ++ lib.optional (cfg.brain.reviewsTokenFile != null) "${brainReviewsCredential}:${cfg.brain.reviewsTokenFile}"
+    ++ lib.optional (cfg.brain.keyFile != null) "${brainCredential}:${toString cfg.brain.keyFile}"
     ++ lib.optional (cfg.agentHub != null) "${agentHubCredential}:${toString cfg.agentHub.tokenFile}"
     ++ lib.mapAttrsToList (name: c: "${name}:${c.file}") cfg.credentials;
-  # brain's tokens: the projector's and those the brain-* commands read and write with.
-  # These are not among the credentials Scheme can name.
-  brainCredential = "brain-token";
-  brainReadCredential = "brain-read-token";
-  brainTaskCredential = "brain-task-token";
-  brainNotesCredential = "brain-notes-token";
-  brainReviewsCredential = "brain-reviews-token";
+  # edwind's key to brain is not among the credentials Scheme can name.
+  brainCredential = "brain-key";
   agentHubCredential = "agent-hub-token";
 
   editJson = json.generate "edwind.json" (
@@ -96,18 +87,10 @@ let
       };
     }
     // lib.optionalAttrs (cfg.brain.url != null) {
-      brain =
-        {
-          inherit (cfg.brain) url tags;
-        }
-        // lib.optionalAttrs (cfg.brain.tokenFile != null) { credential = brainCredential; }
-        // lib.optionalAttrs (cfg.brain.readTokenFile != null) { readCredential = brainReadCredential; }
-        // lib.optionalAttrs (cfg.brain.taskTokenFile != null) { taskCredential = brainTaskCredential; }
-        // lib.optionalAttrs (cfg.brain.notesTokenFile != null) {
-          notesCredential = brainNotesCredential;
-          inherit (cfg.brain) noteTags;
-        }
-        // lib.optionalAttrs (cfg.brain.reviewsTokenFile != null) { reviewsCredential = brainReviewsCredential; };
+      brain = {
+        inherit (cfg.brain) url noteTags;
+        credential = brainCredential;
+      };
     }
     // lib.optionalAttrs (cfg.hubSocket != null) { inherit (cfg) hubSocket; }
     // lib.optionalAttrs (cfg.agentHub != null) {
@@ -312,73 +295,23 @@ in
         default = null;
         example = "http://10.100.0.2:7676";
         description = ''
-          Where brain listens. Plain http is sent only to an address of this host. With `tokenFile`, edwind
-          is the note projector; with `readTokenFile`, Edwin finds and opens brain's nodes and shows its
-          agenda through it; with `taskTokenFile`, Edwin adds and changes brain's tasks through it;
-          with `notesTokenFile`, Edwin adds and changes notes held in brain; with `reviewsTokenFile`, a review
-          client reads brain's flashcards and reviews and adds reviews.
+          Where the second brain listens. Plain http is sent only to an address of this host. Edwin's frames find,
+          open and save documents there through edwind, with the key in `keyFile`.
         '';
       };
-      tokenFile = mkOption {
+      keyFile = mkOption {
         type = types.nullOr types.path;
         default = null;
         description = ''
-          Root-readable file holding the projector's brain token. When set, edwind tells brain what each
-          Markdown note file holds (its ids, titles and links, never its text) as the file changes. One edwind
-          projects a notes directory.
-        '';
-      };
-      readTokenFile = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = ''
-          Root-readable file holding a read-only brain token (brain's `readOnly`). When set, the brain-titles,
-          brain-node, brain-agenda and brain-tasks commands answer, so a frame can find a node by name, open
-          it and show the agenda, and edwind follows brain's feed of changes with it while a frame shows the
-          agenda (brain-tasks-follow). What the token is cleared for is what every process that can open
-          edwind's socket can read.
-        '';
-      };
-      taskTokenFile = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = ''
-          Root-readable file holding a brain token for tasks (brain's `tasks`: taken on the task routes only).
-          When set, the brain-task-add and brain-task-set commands answer, so a frame can add a task and
-          change one. Every process that can open edwind's socket can then add, change, close and confirm tasks
-          as the token's actor, with its trust, under the tags it is cleared for; it cannot delete one.
-        '';
-      };
-      notesTokenFile = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = ''
-          Root-readable file holding a brain token for held notes. When set, the brain-note-add and
-          brain-note-set commands answer. Every process that can open edwind's socket can then add and
-          change held notes as the token's actor, with its trust, under the tags it is cleared for.
-        '';
-      };
-      reviewsTokenFile = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = ''
-          Root-readable file holding a brain token for card reviews (brain's `reviews`: taken on GET /v1/decks,
-          GET /v1/cards, GET /v1/reviews and POST /v1/reviews only). When set, the brain-reviews-add command
-          answers, and brain-decks, brain-cards and brain-reviews read with this token instead of the read token
-          (without either, they do not answer). Every process that can open edwind's socket can then read the
-          cards and reviews the token is cleared for and add reviews as the token's actor.
+          Root-readable file holding edwind's key to brain. Every process that can open edwind's socket can read
+          what this key sees and save documents as it.
         '';
       };
       noteTags = mkOption {
         type = types.listOf types.str;
         default = [ ];
-        description = "Default brain tags for newly created held notes. With none, every client of brain can read the notes.";
-      };
-      tags = mkOption {
-        type = types.listOf types.str;
-        default = [ ];
-        example = [ "roam" ];
-        description = "The brain tags of every note projected, beside each note's own Markdown tags: a tag brain hides keeps the notes to the tokens cleared for it. With none, every client of brain can read the notes' titles and links.";
+        example = [ "prv" ];
+        description = "The tags of a new note, beside its own. With none that hides, every key of brain can read it.";
       };
     };
 
@@ -468,26 +401,12 @@ in
           message = "services.edwind.models.*.baseUrl and credentials.*.origin must be https, or http to loopback.";
         }
         {
-          assertion =
-            cfg.brain.url == null
-            || !(
-              cfg.credentials ? ${brainCredential}
-              || cfg.credentials ? ${brainReadCredential}
-              || cfg.credentials ? ${brainTaskCredential}
-              || cfg.credentials ? ${brainNotesCredential}
-              || cfg.credentials ? ${brainReviewsCredential}
-            );
-          message = "services.edwind.credentials: ${brainCredential}, ${brainReadCredential}, ${brainTaskCredential}, ${brainNotesCredential} and ${brainReviewsCredential} are brain's when services.edwind.brain.url is set.";
+          assertion = cfg.brain.url == null || !(cfg.credentials ? ${brainCredential});
+          message = "services.edwind.credentials: ${brainCredential} is brain's when services.edwind.brain.url is set.";
         }
         {
-          assertion =
-            cfg.brain.url == null
-            || cfg.brain.tokenFile != null
-            || cfg.brain.readTokenFile != null
-            || cfg.brain.taskTokenFile != null
-            || cfg.brain.notesTokenFile != null
-            || cfg.brain.reviewsTokenFile != null;
-          message = "services.edwind.brain.url needs brain.tokenFile (to project notes), brain.readTokenFile (to read), brain.taskTokenFile (to write tasks), brain.notesTokenFile (to write held notes) or brain.reviewsTokenFile (to read cards and write reviews).";
+          assertion = (cfg.brain.url == null) == (cfg.brain.keyFile == null);
+          message = "services.edwind.brain: url and keyFile are set together.";
         }
         {
           assertion = lib.all isName (lib.attrNames cfg.credentials);
