@@ -1,4 +1,4 @@
-// The second brain's settings and the reviewed memory tools, for edwind and standalone Edwin. The tools share
+// second-brain's settings and the reviewed memory tools, for edwind and standalone Edwin. The tools share
 // input bounds and return only titles (never documents).
 import type { ModelSignal } from './ai-models.mts';
 

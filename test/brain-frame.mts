@@ -43,7 +43,7 @@ export async function start(...docs: Fields[]): Promise<string[]> {
   if (task) Ed.retireOwnedBuffer(task, () => true);
   Ed.deleteOtherWindows();
   Ed.setWindowBuffer(Ed.getBufferCreate('*scratch*'));
-  for (const b of [...E.buffers]) if (b.brainNote || /^\*(brain|Journal|Agenda|Task|second-brain status)/.test(b.name)) { b.modified = false; b.brainNote = undefined; Ed.forgetBuffer?.(b); try { L.call('kill-buffer', [b]); } catch { /* a draft that a failed case left */ } }
+  for (const b of [...E.buffers]) if (b.brainNote || /^\*(second-brain|Journal|Agenda|Task)/.test(b.name)) { b.modified = false; b.brainNote = undefined; Ed.forgetBuffer?.(b); try { L.call('kill-buffer', [b]); } catch { /* a draft that a failed case left */ } }
   await brain.reset();
   const ids: string[] = [];
   for (const d of docs) ids.push(await brain.add(d));

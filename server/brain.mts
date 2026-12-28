@@ -1,4 +1,4 @@
-// The second brain as edwind talks to it. A frame builds the requests and reads the answers (src/brain.ts); edwind
+// second-brain as edwind talks to it. A frame builds the requests and reads the answers (src/brain.ts); edwind
 // holds the key, so no frame ever does, and passes on the few requests a frame needs.
 //   brain-request {method, path, body?} -> {code, answer}: the HTTP status, whatever it is, and the JSON that came
 //                                          with it. GET /v1/find, /v1/changes, /v1/whoami and /v1/show/REF, and
@@ -23,7 +23,7 @@ const TIMEOUT_MS = 15 * 1000;
 /* The service holds a request for changes at most this long. */
 const MAX_WAIT_S = 60;
 const ANSWER_BYTES = 4 * 1024 * 1024;
-const LATE = 'brain did not answer in time';
+const LATE = 'second-brain did not answer in time';
 
 export interface BrainAnswer { code: number; answer: unknown }
 export class BrainError extends Error {
@@ -76,18 +76,18 @@ function send(base: URL, key: string, r: Route, signal: AbortSignal): Promise<Br
     res.on('data', (d: Buffer) => {
       size += d.length;
       if (size <= ANSWER_BYTES) chunks.push(d);
-      else { fail('brain\'s answer is longer than 4 MiB'); req.destroy(); }
+      else { fail('second-brain\'s answer is longer than 4 MiB'); req.destroy(); }
     });
     res.on('end', () => {
       const code = res.statusCode!;
       try { resolve({ code, answer: JSON.parse(Buffer.concat(chunks).toString(), (_, v) => (typeof v === 'string' ? v.replaceAll(key, '[redacted]') : v)) }); }
-      catch { fail(`brain answered HTTP ${code} without JSON`); }
+      catch { fail(`second-brain answered HTTP ${code} without JSON`); }
     });
-    res.on('error', e => fail(late.aborted ? LATE : `brain's answer broke off: ${e.message}`));
+    res.on('error', e => fail(late.aborted ? LATE : `second-brain's answer broke off: ${e.message}`));
   });
   req.on('finish', () => { sent = true; });
   req.on('error', (e: NodeJS.ErrnoException) => fail(late.aborted ? LATE : local && e.code === 'EADDRNOTAVAIL'
-    ? `plain http only to this host, and ${host} is not an address of it` : `brain cannot be reached: ${e.message}`));
+    ? `plain http only to this host, and ${host} is not an address of it` : `second-brain cannot be reached: ${e.message}`));
   req.end(r.body);
   return promise;
 }

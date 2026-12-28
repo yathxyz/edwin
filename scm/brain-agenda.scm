@@ -167,7 +167,7 @@
 (define (brain-agenda-read-view)
   (if (equal? (brain-task--key "Agenda: [a] agenda  [t] all open tasks " '("a" "t")) "t") 'list 'week))
 (define-command (second-brain-agenda #!optional key)
-  "Show brain's tasks: with KEY \"a\" the agenda of the week from today (what is overdue, each day, the next actions), with \"t\" every open task by state (SPC m a)."
+  "Show second-brain's tasks: with KEY \"a\" the agenda of the week from today (what is overdue, each day, the next actions), with \"t\" every open task by state (SPC m a)."
   (interactive)
   (%brain-agenda-show (and key (if (string-prefix? "t" key) 'list 'week))))
 (define-command (second-brain-agenda-redo)

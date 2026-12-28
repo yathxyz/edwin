@@ -432,7 +432,7 @@ export includes only messages actually entered at an interactive chat prompt.
    Ship a plain chat on the new path before moving tool-enabled presets.
 4. Ship the sole dispatcher, approval, and the Scheme loop; move local tools and
    compatible presets across together. Then add child sessions, versioned
-   procedures and the `brain` example. Keep old-format transcripts readable.
+   procedures and the second-brain example. Keep old-format transcripts readable.
    `ai-agent` uses the shared preset catalog and scoped tools;
    legacy provider-owned loops keep their existing commands and transcripts.
 5. Ship the completion source and ghost destination, manual first. Add partial

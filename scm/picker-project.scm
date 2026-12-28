@@ -172,7 +172,7 @@
     (publish (vector (vector 3 (list->vector (reverse notes)) #t)
                      (vector 4 (list->vector (reverse tasks)) #t)))))
 
-(define picker--brain-history-suffix (regexp " \\[second-brain [^\\]]+\\]$"))
+(define picker--brain-history-suffix (regexp " \\[(?:second-brain|Brain) [^\\]]+\\]$")   ; a saved history may still say Brain)
 
 (define (picker--brain-group? group) (or (= group 3) (= group 4)))
 

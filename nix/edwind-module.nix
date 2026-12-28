@@ -295,7 +295,7 @@ in
         default = null;
         example = "http://10.100.0.2:7676";
         description = ''
-          Where the second brain listens. Plain http is sent only to an address of this host. Edwin's frames find,
+          Where second-brain listens. Plain http is sent only to an address of this host. Edwin's frames find,
           open and save documents there through edwind, with the key in `keyFile`.
         '';
       };
@@ -303,7 +303,7 @@ in
         type = types.nullOr types.path;
         default = null;
         description = ''
-          Root-readable file holding edwind's key to brain. Every process that can open edwind's socket can read
+          Root-readable file holding edwind's key to second-brain. Every process that can open edwind's socket can read
           what this key sees and save documents as it.
         '';
       };
@@ -402,7 +402,7 @@ in
         }
         {
           assertion = cfg.brain.url == null || !(cfg.credentials ? ${brainCredential});
-          message = "services.edwind.credentials: ${brainCredential} is brain's when services.edwind.brain.url is set.";
+          message = "services.edwind.credentials: ${brainCredential} is second-brain's when services.edwind.brain.url is set.";
         }
         {
           assertion = (cfg.brain.url == null) == (cfg.brain.keyFile == null);

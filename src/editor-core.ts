@@ -3070,7 +3070,7 @@ L.hooking.defaultValue = defaultValue;
 /* Run F with (edit-origin) answering ORIGIN: remote, server, disk or agent (E1 applies edits with it). */
 function withOrigin<T>(origin: string, f: () => T): T { const save = E.editOrigin; E.editOrigin = origin; try { return f(); } finally { E.editOrigin = save; } }
 /* Run F, the work of an AI tool: each program started meanwhile gets BRAIN_AGENT=1 in its environment, with
-   which brain acts as an agent and never with the owner's sign-in. */
+   which second-brain acts as an agent and never with the owner's sign-in. */
 let agentAtWork = false;
 function asAgent<T>(f: () => T): T { const save = agentAtWork; agentAtWork = true; try { return f(); } finally { agentAtWork = save; } }
 /* The same for a generator, step by step: what runs while it waits is not the tool's. */

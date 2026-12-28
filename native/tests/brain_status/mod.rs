@@ -347,7 +347,7 @@ fn actions_confirm_requests_and_rollback_without_blocking_terminal_input() {
     t.keys("-new task\x1b[27u");
     action(&mut t, "\x03\x03", b" added");
     assert_eq!(calls(&dir, r#""title":"-new task""#), 1);
-    action(&mut t, "nNew note\r", b"brain note: New note");
+    action(&mut t, "nNew note\r", b"*second-brain note: New note");
     action(&mut t, "\x18\x13", b"Saved in second-brain: New note");
     let log = read(dir.join("calls"));
     let made = log.lines().find(|l| l.contains(r#""title":"New note""#)).unwrap();
@@ -563,7 +563,7 @@ fn overlapping_body_opens_and_both_note_paths_reuse_the_live_draft() {
     action(&mut t, "\x18I", b"Wrote info.out");
     let info = read(dir.join("info.out"));
     assert!(info.starts_with("dirty\n"), "{info}");
-    assert_eq!(info.lines().filter(|l| l.contains("brain note: Alpha next task")).count(), 1);
+    assert_eq!(info.lines().filter(|l| l.contains("*second-brain note: Alpha next task")).count(), 1);
 
     t.keys("\x18R");
     go(&mut t, "Recent note");

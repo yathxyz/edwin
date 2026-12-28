@@ -1,4 +1,4 @@
-/* Documents of the second brain. Everything is asked with `ask`: on the desktop through the second-brain program,
+/* Documents of second-brain. Everything is asked with `ask`: on the desktop through the second-brain program,
    in an attached frame through edwind. A document opens as a Markdown draft with its fields in front matter and is
    saved by `put`, which sends only the fields that changed, on top of what was read. Files and addresses open as
    read-only records. The agenda is computed here from the open documents tagged issue. */
@@ -1163,7 +1163,7 @@ interface Capture {
 }
 const captureOwners = new WeakMap<EdBuffer, Capture>();
 let captureBuffer: WeakRef<EdBuffer> | undefined;
-Ed.defineMinorMode({ name: 'second-brain-capture-mode', lighter: ' Capture', pretty: 'Task capture', doc: 'The keys of a buffer a task is written in (second-brain-task-capture, second-brain-task-edit): C-c C-c adds the task to brain, or saves what was changed of one it has, and C-c C-k drops it; C-c C-t sets its state, C-c , its priority, C-c C-s and C-c C-d when it is scheduled and due, C-c C-q its tags. The state is brain-capture-enabled.' });
+Ed.defineMinorMode({ name: 'second-brain-capture-mode', lighter: ' Capture', pretty: 'Task capture', doc: 'The keys of a buffer a task is written in (second-brain-task-capture, second-brain-task-edit): C-c C-c adds the task to second-brain, or saves what was changed of one it has, and C-c C-k drops it; C-c C-t sets its state, C-c , its priority, C-c C-s and C-c C-d when it is scheduled and due, C-c C-q its tags. The state is second-brain-capture-enabled.' });
 function capturing(required: true): EdBuffer;
 function capturing(required: false): EdBuffer | undefined;
 function capturing(required = true): EdBuffer | undefined {
