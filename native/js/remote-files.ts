@@ -623,7 +623,7 @@ function grepEdit(name: string, a: Address, c: Connection, epoch: number, guard:
             visit.b.rope !== visit.rope || visit.b.mode !== visit.mode || visit.b.ver !== visit.ver + applied ||
             states.get(visit.b) !== visit.state || visit.state!.receipt !== visit.baseline || visit.state!.saving ||
             visit.b.disk !== visit.disk || visit.b.fileFormat !== visit.format || visit.b.fileCodingVersion !== undefined || visit.b.saving ||
-            visit.b.shared || visit.b.browserRevision !== undefined || visit.b.brainNote || visit.b.brainBody || visit.b.saveLocalBuffer ||
+            visit.b.shared || visit.b.browserRevision !== undefined || visit.b.brainNote || visit.b.saveLocalBuffer ||
             visit.b.directory || visit.b.minibuf || visit.b.readOnly || visit.b.restriction || visit.b.excerpt || visit.b.excerptList ||
             Ed.listLanguageDisplay(visit.b)))
           stale('SSH buffer visit changed or is read-only');
@@ -647,7 +647,7 @@ function grepEdit(name: string, a: Address, c: Connection, epoch: number, guard:
             b.rope === visit.rope && b.ver === visit.ver && b.dirtyGeneration === visit.dirty &&
             b.disk === visit.disk && b.fileFormat === visit.format && b.readOnly === visit.readOnly && b.fileCodingVersion === undefined &&
             states.get(b) === visit.state && visit.state!.receipt === visit.baseline && !visit.state!.saving &&
-            !b.modified && !b.saving && !b.shared && b.browserRevision === undefined && !b.brainNote && !b.brainBody &&
+            !b.modified && !b.saving && !b.shared && b.browserRevision === undefined && !b.brainNote &&
             !b.saveLocalBuffer && !b.directory && !b.minibuf && !b.excerpt && !b.excerptList && !b.restriction && !Ed.listLanguageDisplay(b) &&
             b !== E.current && !Ed.allWindows().some(w => w.buffer === b || w.prev.includes(b))));
           opened = source(receipt, identity, visit.rope, visit.format!, visit);

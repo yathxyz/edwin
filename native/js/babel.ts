@@ -15,7 +15,7 @@ function localPath(name: string, base?: string) {
 }
 function localBuffer() {
   const b = E.current;
-  if (b.shared || b.brainNote || b.brainBody) signal('user-error', 'Babel in standalone Edwin needs a local buffer');
+  if (b.shared || b.brainNote) signal('user-error', 'Babel in standalone Edwin needs a local buffer');
   if (b.file) localPath(b.file);
   return b;
 }

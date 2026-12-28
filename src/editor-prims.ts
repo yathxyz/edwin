@@ -1050,11 +1050,11 @@ Ed.freshBuffer = name => {
   return new Ed.Buffer(candidate);
 };
 /* A held note's draft, or a task's text, is discarded like any changed buffer, once the user has confirmed it or typed the discard. */
-const heldDraft = (b: EdBuffer) => !!b.brainBody || !!b.brainNote && !b.brainNote.journal;
+const heldDraft = (b: EdBuffer) => !!b.brainNote && !b.brainNote.journal;
 function checkClose(b: EdBuffer, reviewed = false) {
   if (Ed.hooks.debuggerLayoutActive) signal('user-error', 'Debugger layout cannot close a buffer');
-  if (b.saving) signal('user-error', `${b.name}: ${b.brainBody || b.brainNote ? 'Brain ' : ''}save in progress; not killing buffer`);
-  if ((b.brainBody || b.brainNote) && Ed.lifecycleDirty(b) && !(reviewed && heldDraft(b)))
+  if (b.saving) signal('user-error', `${b.name}: ${b.brainNote ? 'Brain ' : ''}save in progress; not killing buffer`);
+  if (b.brainNote && Ed.lifecycleDirty(b) && !(reviewed && heldDraft(b)))
     signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
 }
 const closing = new WeakSet<EdBuffer>();
@@ -1126,7 +1126,7 @@ function temporaryReview(args: SchemeValue[]) {
   b.rope.reset(text); b.mode = 'special-mode'; b.evilState = 'motion'; b.readOnly = true;
   const label = b.name, ver = b.ver, dirty = b.dirtyGeneration;
   const owns = () => b.name === label && b.file === null && b.ver === ver && b.dirtyGeneration === dirty &&
-    b.readOnly && b.mode === 'special-mode' && !b.brainNote && !b.brainBody && !b.saveLocalBuffer && !b.shared;
+    b.readOnly && b.mode === 'special-mode' && !b.brainNote && !b.saveLocalBuffer && !b.shared;
   if (Ed.hooks.publishTemporaryBuffer) Ed.hooks.publishTemporaryBuffer(b);
   else { Ed.registerBuffer(b); if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []); }
   if (!Ed.bufferLive(b) || !owns()) return signal('user-error', 'The temporary buffer changed before it could be displayed');
@@ -1163,15 +1163,14 @@ Ed.closeServerBuffer = b => {
 // Scheme can change the displayed modified flag, not the owning store's savepoint.
 Ed.lifecycleDirty = b => {
   if (b.modified || b.fileCodingVersion !== undefined) return true;
-  if (b.brainNote || b.brainBody)
-    return (b.brainNote?.id === null && !b.brainNote.journal) || !Ed.atSavedRevision(b);
+  if (b.brainNote) return (!b.brainNote.base && !b.brainNote.journal) || !Ed.atSavedRevision(b);
   if (!b.file) return false;
   return Ed.hooks.fileBufferDirty?.(b) ?? (b.shared
     ? b.meta?.modified !== false || !!b.inflight || !!b.queue?.length || b.sync?.replicaVer !== b.ver
     : !Ed.atSavedRevision(b));
 };
 function closeDirty(b: EdBuffer) {
-  if (b.file || b.shared || b.brainNote || b.brainBody) return Ed.lifecycleDirty(b);
+  if (b.file || b.shared || b.brainNote) return Ed.lifecycleDirty(b);
   // An ordinary unnamed draft has no backing receipt. Clearing its display
   // flag is not an accepted savepoint, and changing mode does not adopt it.
   return !b.excerpt && !b.excerptList && b.rope.length > 0 &&
@@ -1253,7 +1252,7 @@ function prepareClose(b: EdBuffer, ctx: CloseContext, asks: boolean): EdLifecycl
   };
   const life = { ...ctx, check };
   // Closing a replica only unsubscribes; it does not retire edwind's journal.
-  if (!file || b.shared || b.directory || b.excerpt || b.excerptList || b.brainNote || b.brainBody || b.saveLocalBuffer)
+  if (!file || b.shared || b.directory || b.excerpt || b.excerptList || b.brainNote || b.saveLocalBuffer)
     return { question: life.mode === 'regular' && (asks || dirty) ? closeQuestion(b, dirty) : undefined,
       commit: () => {
         const result = closeBuffer(b, check, undefined, true);
@@ -1316,7 +1315,7 @@ Ed.lifecycleOps.rename = (b, options, ctx) => {
       typeof options[1] !== 'string' || !options[1] || options[1].includes('\0'))
     return signal('wrong-type-argument', 'rename expects a new buffer label or #(file DESTINATION)');
   const src = b.file, files = host.files, revision = b.disk?.revision;
-  if (!src || b.excerpt || b.excerptList || b.brainBody || b.brainNote || b.directory || b.saveLocalBuffer)
+  if (!src || b.excerpt || b.excerptList || b.brainNote || b.directory || b.saveLocalBuffer)
     return signal('user-error', 'Rename the visited file from its owning file buffer');
   if (b.shared || Ed.hooks.remoteFiles?.isPath(src) || host.asyncFiles || !files?.renameChecked || !files.renameDestination || !files.diskStateAsync)
     return signal('file-error', `${src}: this backend cannot rename a visited file with checked identities and no replacement`);
@@ -2342,7 +2341,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
       checked.created!(b, () => Ed.retireOwnedBuffer(b, () => privateLocalVisits.has(b) &&
         b.file === file && b.name === name && b.mode === mode && b.rope === rope &&
         b.ver === ver && b.dirtyGeneration === dirtyGeneration && b.readOnly === readOnly && b.disk === disk &&
-        b.fileFormat === fileFormat && !b.modified && !b.saving && !b.shared && !b.brainNote && !b.brainBody &&
+        b.fileFormat === fileFormat && !b.modified && !b.saving && !b.shared && !b.brainNote &&
         !b.saveLocalBuffer && !b.excerpt && !b.excerptList && !b.restriction &&
         b !== E.current && !Ed.allWindows().some(w => w.buffer === b || w.prev.includes(b))));
     });
@@ -2620,7 +2619,7 @@ function prepareRevert(b: EdBuffer, name: string, coding: EdFileCoding | undefin
 }
 Ed.lifecycleOps.revert = (b, option, ctx) => {
   if (b.excerpt || b.excerptList || Ed.listLanguageDisplay(b)) return signal('user-error', 'Visit the source to revert its file');
-  if (b.brainNote || b.brainBody || b.directory || b.saveLocalBuffer)
+  if (b.brainNote || b.directory || b.saveLocalBuffer)
     return signal('user-error', 'This buffer is not an ordinary file visit');
   const name = b.file;
   if (!name) return signal('user-error', 'E32: No file name');
@@ -3178,7 +3177,7 @@ Ed.prepareLocalGrepSource = async (input, ctx) => {
           b.disk !== disk || b.fileFormat !== format || b.mode !== mode || fresh && b.name !== name ||
           !applied && b.dirtyGeneration !== dirtyGeneration ||
           b.fileCodingVersion !== undefined || b.shared || b.browserRevision !== undefined ||
-          b.brainNote || b.brainBody || b.saveLocalBuffer || b.directory || b.minibuf ||
+          b.brainNote || b.saveLocalBuffer || b.directory || b.minibuf ||
           b.readOnly || b.restriction || b.saving || b.excerpt || b.excerptList ||
           Ed.listLanguageDisplay(b) || b.disk?.conflict)
         return refuse(fresh ? 'grep source changed during or after the checked visit' : 'grep source changed since the search');
@@ -3242,7 +3241,7 @@ function listSaveAuthority(target: ListSaveTarget) {
   if (!file) return signal('user-error', `${label} has no visited file; visit its source to choose a save target`);
   if (b.file !== file || !Ed.bufferLive(b) || b.disk !== disk)
     return signal('user-error', `${label}: source or accepted disk revision changed; save again`);
-  if (!(files?.writeCheckedAsync || files?.writeChecked) || !(files.diskStateAsync || files.diskState) || !files.sameFile || host.asyncFiles || b.shared || b.brainNote || b.brainBody || b.saveLocalBuffer ||
+  if (!(files?.writeCheckedAsync || files?.writeChecked) || !(files.diskStateAsync || files.diskState) || !files.sameFile || host.asyncFiles || b.shared || b.brainNote || b.saveLocalBuffer ||
       fileOf(file) !== file || !disk?.revision || !looksAt(file))
     return signal('user-error', `${label}: cannot verify its save authority from a list; visit its source`);
   if (b.readOnly || b.fileFormat?.binary) return signal('user-error', `${label}: source is read-only`);
@@ -3496,7 +3495,7 @@ D('%save-needs-path?', '', 'Does the current buffer need an explicit path to be 
   const b = cur();
   Ed.checkSaveContext();
   if (Ed.listLanguageDisplay(b)) return refusePrivateListSave();
-  return !b.excerptList && !b.excerpt && !b.file && !b.shared && !b.brainNote && !b.brainBody && !b.saveLocalBuffer;
+  return !b.excerptList && !b.excerpt && !b.file && !b.shared && !b.brainNote && !b.saveLocalBuffer;
 });
 
 Ed.saveLocalFile = (b, ensureFinalNewline = true) => {
@@ -3541,7 +3540,7 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
     return signal('user-error', 'Invalid save options');
   if (ctx.command && (single !== (ctx.command === 'save-source-at-point') || saveAs !== (ctx.command === 'write-file') ||
       opt && opt[1] !== ctx.selectedPath ||
-      ctx.command === 'save-buffer' && opt && (from.file || from.brainBody || from.brainNote || from.saveLocalBuffer || from.shared)))
+      ctx.command === 'save-buffer' && opt && (from.file || from.brainNote || from.saveLocalBuffer || from.shared)))
     return signal('user-error', 'Save request does not match the issuing command');
   if ((from.excerptList || from.excerpt) && opt) return refuseExcerptWrite();
   if (from.excerptList) return prepareList(from, single, ctx);
@@ -3552,7 +3551,7 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
     if (!from.excerpt.source || !Ed.bufferLive(b) || !Ed.excerptBounds(from)) return signal('user-error', 'This excerpt is unavailable; visit its source to save');
     if (b.shared) return prepareSharedExcerpt(from, b, ctx);
   }
-  const { file, shared, disk, fileFormat, fileCodingVersion, browserRevision, brainNote, brainBody, saveLocalBuffer, readOnly } = b;
+  const { file, shared, disk, fileFormat, fileCodingVersion, browserRevision, brainNote, saveLocalBuffer, readOnly } = b;
   const files = host.files, browser = host.asyncFiles, remote = Ed.hooks.remoteFiles, saveShared = Ed.hooks.saveShared;
   const given = opt ? str(opt[1]) : file;
   const sourceToken = Ed.excerptSourceToken(b), sourceDirty = b.dirtyGeneration;
@@ -3561,7 +3560,7 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
   const binding = () => {
     if (!Ed.bufferLive(b) || b.file !== file || b.shared !== shared || b.disk !== disk || b.fileFormat !== fileFormat ||
         b.fileCodingVersion !== fileCodingVersion || b.browserRevision !== browserRevision || b.brainNote !== brainNote ||
-        b.brainBody !== brainBody || b.saveLocalBuffer !== saveLocalBuffer || b.readOnly !== readOnly ||
+        b.saveLocalBuffer !== saveLocalBuffer || b.readOnly !== readOnly ||
         files !== host.files || browser !== host.asyncFiles || remote !== Ed.hooks.remoteFiles || saveShared !== Ed.hooks.saveShared)
       return signal('user-error', 'Source changed during save hook');
     ctx.checkBinding();
@@ -3574,11 +3573,9 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
   let write: SaveWrite | Promise<SaveWrite>;
   let addNewline = false, noChanges = false;
   let destination: string | null = null;
-  if (brainBody || brainNote) {
-    if (opt) return signal('user-error', brainBody ? 'A Brain body cannot be saved as a file' : 'A brain note cannot be saved as a file');
-    const again = brainNote && Brain.createAgainQuestion(b);
-    write = again ? again.then(question => ({ question, write: () => Brain.saveNote(b, true) }))
-      : { write: () => brainBody ? brainBody.save() : Brain.saveNote(b) };
+  if (brainNote) {
+    if (opt) return signal('user-error', 'A Brain document cannot be saved as a file');
+    write = { write: () => Brain.saveNote(b) };
   } else if (saveLocalBuffer && !opt) write = { write: () => { saveLocalBuffer(); return false; } };
   else if (shared && !saveAs) {
     if (!saveShared || !file) return signal('user-error', 'No save route for this shared buffer');
@@ -3848,7 +3845,7 @@ const exitCode = (a: SchemeValue) => (a === undefined || a === false || a === NI
 const modifiedBuffers = () => E.buffers.filter(b => !b.excerpt && !b.excerptList && closeDirty(b));
 const modifiedFiles = () => modifiedBuffers().filter(b => b.file);
 function guardBrainDraftsOnExit() {
-  const b = E.buffers.find(b => (b.brainBody || b.brainNote) && (b.saving || Ed.lifecycleDirty(b) && !heldDraft(b)));
+  const b = E.buffers.find(b => b.brainNote && (b.saving || Ed.lifecycleDirty(b) && !heldDraft(b)));
   if (b) signal('user-error', `${b.name}: ${b.saving ? 'Brain save in progress' : 'unsaved Brain draft'}; not exiting`);
 }
 D('can-kill-emacs?', '', 'True when this host runs Edwin as a program that kill-emacs can end (the desktop shell); #f in a page.', () => bool(Ed.hooks.killEmacs));

@@ -1306,7 +1306,8 @@ D('%markdown-encode-link', 'TARGET [FILE]', 'TARGET as an inline link holds it, 
 /* A link can hold a % that encodes nothing, beside others that do. */
 const decodeLink = (s: string) => s.replace(/%[0-7][\da-f]|%[c-f][\da-f](?:%[89ab][\da-f]){1,3}/gi, c => { try { return decodeURIComponent(c); } catch { return c; } });
 async function openLink(target: string) {
-  if (/^brain:/i.test(target)) { await Brain.open(decodeLink(target.slice(6))); return; }
+  const ref = /^(?:id|brain):(.+)$/i.exec(target)?.[1];
+  if (ref) { await Brain.open(decodeLink(ref)); return; }
   if (/^(?:https?|mailto|ftp):/i.test(target)) { Ed.message(Ed.openUrl(target) || 'Opened ' + target); return; }
   const hash = target.indexOf('#'), b = cur();
   const anchor = hash < 0 ? null : decodeLink(target.slice(hash + 1));

@@ -1053,11 +1053,9 @@ interface EdBuffer extends SchemeForeign {
   /* pool.ts: the word index and running jobs */
   _wix?: { src: string; ver: number; ix: EdWordIndex; busy: boolean; next: number } | null;
   _jobs?: Map<number | symbol, number>;
-  /* brain.ts: what a brain buffer shows, and the agenda's lines and their classes */
-  brain?: unknown;
-  brainNote?: { id: string | null; title: string; revision: number; body: string; journal?: BrainJournalDraft; unconfirmed?: string };
+  /* brain.ts: the document a draft saves to, and the agenda's lines and their classes */
+  brainNote?: BrainNoteDraft;
   brainJournalComparison?: BrainJournalDraft;
-  brainBody?: { id: string; save: () => Promise<false> };
   agenda?: unknown;
   _balx?: unknown;
   /* brain.ts: the task being written in the buffer (brain-task-capture) */
@@ -1659,8 +1657,8 @@ interface EdHooks {
   /* The owner of a locally retained file journal (native standalone only). */
   retainedHistory?: (b: EdBuffer) => EdHistoryOwner | null;
   bufferKilled?: (b: EdBuffer) => void;
-  /* brain.ts: a save of a Brain draft may have changed Brain, to the record TOOK when Brain answered; brain-status.ts shows it and reads its dashboard again. */
-  brainChanged?: (took?: Record<string, unknown>) => void;
+  /* brain.ts: Edwin may have changed Brain; brain-status.ts reads its dashboard again. */
+  brainChanged?: () => void;
   /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
   checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
   interruptEvaluation?: () => void;
@@ -2489,7 +2487,7 @@ interface EdSyncApi {
   shutdown(): void;
   call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown; frame?: EdFrame | null; cancel?: EdPromptCancel }): Promise<EdServerReply>;
   waitForQueuedEdits(b: EdBuffer): boolean | Promise<boolean | 'timeout'>;
-  /* FN is called on EV: 'state' with the new state, 'welcome' on receipt, 'tasks' when a task changed in brain. The result removes it. */
+  /* FN is called on EV: 'state' with the new state, 'welcome' on receipt. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;
   save(b: EdBuffer | string): Promise<EdServerReply>;
   openInNewDirectory(name: string): Promise<EdBuffer>;
@@ -3283,13 +3281,12 @@ interface YasApi {
 interface EdModuleExports {
   [name: string]: unknown;
 }
-/* brain.ts, as Markdown follows links with it: open a node of brain by its reference, and the reference of the
-   note with a title or alias (null with none, and where there is no edwind to ask). */
+/* brain.ts, as Markdown follows links with it: open a document by its reference, and the reference of the one
+   with a title or name (null with none, and where there is no Brain to ask). */
 interface BrainApi {
   open(ref: string, active?: () => boolean): Promise<EdBuffer | false>;
   noteTitled(title: string): Promise<string | null>;
-  saveNote(b: EdBuffer, again?: boolean): Promise<false>;
-  createAgainQuestion(b: EdBuffer): Promise<string> | null;
+  saveNote(b: EdBuffer): Promise<false>;
   status: BrainStatusApi;
 }
 /* vc.ts: the commit message buffer. Vc.message opens one; the promise gives the cleaned message, or null when

@@ -22,13 +22,13 @@ function surface(guard?: () => void) {
   };
 }
 function identity(b: EdBuffer) {
-  const { id, file, name, shared, sync, readOnly, excerpt, excerptList, brainBody, brainNote, saveLocalBuffer } = b;
+  const { id, file, name, shared, sync, readOnly, excerpt, excerptList, brainNote, saveLocalBuffer } = b;
   const incarnation = sync?.incarnation, route = b.meta?.fileIdentity, host = Ed.host, files = host.files, cwd = files?.cwd,
     asyncFiles = host.asyncFiles, storage = host.storage, privateSession = host.private, remote = Ed.hooks.remoteFiles;
   return () => {
     if (!Ed.bufferLive(b) || b.id !== id || b.file !== file || b.name !== name || b.readOnly !== readOnly || b.shared !== shared ||
         b.sync !== sync || b.sync?.incarnation !== incarnation || b.meta?.fileIdentity !== route ||
-        b.excerpt !== excerpt || b.excerptList !== excerptList || b.brainBody !== brainBody || b.brainNote !== brainNote ||
+        b.excerpt !== excerpt || b.excerptList !== excerptList || b.brainNote !== brainNote ||
         b.saveLocalBuffer !== saveLocalBuffer || Ed.host !== host || host.files !== files || files?.cwd !== cwd ||
         host.asyncFiles !== asyncFiles || host.storage !== storage || host.private !== privateSession || Ed.hooks.remoteFiles !== remote)
       fail(`${file ?? name}: lifecycle target or permissions changed`);
