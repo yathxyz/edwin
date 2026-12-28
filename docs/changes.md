@@ -4,11 +4,22 @@
 
 **Brain**
 
-- edwind and the AI's memory tools talk to `second-brain`; the old `brain` service no longer works with them.
-- edwind has one key to it instead of five tokens. In NixOS set `services.edwind.brain.url`, `.keyFile` and `.noteTags`; in
+- Edwin and edwind talk to `second-brain`; the old `brain` service no longer works with them. On a desktop install the program
+  `second-brain`; the address and key are its own settings. `brain-program` is `"second-brain"` now.
+- Everything in Brain is a document with tags, and every document can be found, opened and changed, whatever its tags: its title, tags
+  and other fields stand above the text. Before, only the text of some notes could be changed here.
+- A save sends only what you changed. What somebody else changed meanwhile stays, and Edwin says what it was. If you both changed the
+  same thing, nothing is saved and both are shown; saving again puts yours over it. If no answer comes, saving again is safe.
+- `SPC n r f` finds a document while you type, first by its title, then by the words in its text.
+- A link is `[words](id:ID)`. Links of the form `brain:` still open.
+- A new note is a document in Brain, no longer a file under `note-directory`. A template in `note-capture-templates` is
+  `(KEY DESCRIPTION TEXT TAGS)` now, without a file name.
+- The agenda follows changes from elsewhere on every kind of frame. A task that is done or cancelled gets the time it was.
+- **Gone:** tasks that repeat; `brain-login` and `brain-logout`, since a key file takes their place.
+- edwind has one key instead of five tokens. In NixOS set `services.edwind.brain.url`, `.keyFile` and `.noteTags`; in
   `edit.json`, `brain` is `{url, credential, noteTags}`. The old options and fields are refused, so take them out before you update.
-- Edwin no longer sends the titles, tags and links of your note files to Brain. The files stay as they are, and Edwin removes
-  nothing that Brain already has of them. `projector.json` in edwind's state directory can be deleted.
+- Edwin no longer sends the titles, tags and links of your note files to Brain. The files stay as they are.
+  `projector.json` in edwind's state directory can be deleted.
 - Flashcards can no longer be read or reviewed through edwind: `brain-decks`, `brain-cards`, `brain-reviews` and
   `brain-reviews-add` are gone.
 - In standalone Edwin the AI's memory tools take their address and key from `brain` in `edit.json`, no longer from `BRAIN_URL` and

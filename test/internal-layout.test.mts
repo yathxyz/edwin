@@ -134,7 +134,7 @@ for (const mode of ['direct', 'gen'] as const) test(`temporary window configurat
     const errors = [];
     for (let i = 0; i < 2 && Ed.getBuffer('*Task*'); i++) try { await finish(); } catch (e) { errors.push(String(e)); }
     assert.equal(writes(), 1); assert.deepEqual(errors, []);
-    assert.match(Ed.getBuffer('*Messages*').text, /task added/);
+    assert.match(Ed.getBuffer('*Messages*').text, /Task \S+ added/);
   });
   await t.test('a task cannot be submitted from a different frame', async t => {
     frame(t, 'capture owner'); const writes = brain(t);

@@ -252,7 +252,7 @@
   (if (string? brain-task-tags) (brain-task--words brain-task-tags) (user-error "brain-task-tags is not a string of tags")))
 (define (brain-task--added task)
   (let ((tags (brain-task--tags task)))
-    (apply string-append (vector-ref task 0) " added" (if (string-null? tags) "" (string-append " " tags))
+    (apply string-append "Task " (vector-ref task 0) " added" (if (string-null? tags) "" (string-append " " tags))
            (map (lambda (k field) (let ((v (brain-task--text task k))) (if (string-null? v) "" (string-append ", " field " " (brain-task--date v)))))
                 '(8 7) '("scheduled" "due")))))
 (define-command (brain-task-add title #!optional body)
