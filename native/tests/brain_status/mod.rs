@@ -514,11 +514,13 @@ fn refreshed_title_neither_rewrites_unchanged_prefill_nor_rebases_a_typed_title(
         mark(&dir, "release-open");
         t.wait_for(from, b"Remote renamed task");
         if changed_input {
-            action(&mut t, " extra\r", b"title changed while prompting");
+            // Sent against the title the prompt showed, so Brain refuses it.
+            action(&mut t, " extra\r", b"Changed there meanwhile: title is now");
         } else {
             action(&mut t, "\r", b"No Brain changes");
         }
-        assert_eq!(writes(&dir), 0);
+        assert_eq!(writes(&dir), usize::from(changed_input));
+        assert!(document(&dir, ALPHA).contains(r#""title":"Remote renamed task""#));
     }
 }
 

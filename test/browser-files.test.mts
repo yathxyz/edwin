@@ -519,7 +519,9 @@ test('browser crash recovery excludes Brain journal drafts and editable conflict
     const entry = { id, title: 'Private recovery fixture', place: 'document', tags: ['journal', 'prv'], change: 1, base: 1,
       body: { title: 'Private recovery fixture', tags: ['journal', 'prv'], text: 'Private baseline', journal: { date: day, tz: 'UTC' } } };
     Ed.sync.started = true;
-    Ed.sync.call = async ({ cmd, args: [{ method, path }] }) => {
+    // Each answer is a copy, as one that came over a connection is.
+    Ed.sync.call = async request => structuredClone(answer(request));
+    const answer = ({ cmd, args: [{ method, path }] }) => {
       if (cmd !== 'brain-request') throw new Error('Unexpected journal fixture command');
       if (path.startsWith('/v1/find?')) return { value: { code: 200, answer: { found: [entry] } } };
       if (path === '/v1/whoami') return { value: { code: 200, answer: { key: { name: 'fixture', sees: ['prv'] }, hiding: { prv: {} }, does_not_see: [] } } };
