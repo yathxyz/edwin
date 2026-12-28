@@ -111,6 +111,58 @@ test('what somebody else wrote after a lost answer is a conflict still', async (
   assert.equal((await brain.doc(id)).body.text, 'Theirs\n');
 });
 
+test('typing during a save that took over another text does not put the old text over it unseen', async () => {
+  const [id] = await start({ title: 'Busy', text: 'Base\n' }), b = await open(id);
+  await brain.set(id, { text: 'Theirs\n' });
+  const at = b.text.indexOf('Busy'), h = brain.hold('/v1/save');
+  Ed.applyBufferEdits(b, [{ pos: at, del: 0, ins: 'Very ', target: at }]);
+  await save(); await h.arrived;
+  b.pt = b.text.indexOf('Base'); Ed.insertText(b, 'Mine ');
+  await saying(/changed there meanwhile: the text; later edits are not saved yet/, () => h.release());
+  assert.deepEqual((await brain.doc(id)).body, { title: 'Very Busy', text: 'Theirs\n' });
+  await saying(/Changed there meanwhile: the text/, save);
+  assert.equal((await brain.doc(id)).body.text, 'Theirs\n'); assert.match(b.text, /Mine Base\n$/);
+  await saying(/Saved in Brain/, save);
+  assert.deepEqual((await brain.doc(id)).body, { title: 'Very Busy', text: 'Mine Base\n' });
+});
+
+test('typing during a save that conflicts meets the conflict again', async () => {
+  const [id] = await start({ title: 'Clash', text: 'Base\n', state: 'one' }), b = await open(id);
+  await brain.set(id, { text: 'Theirs\n', state: 'two' });
+  const h = brain.hold('/v1/save');
+  Ed.insertText(b, 'Mine ');
+  await save(); await h.arrived;
+  Ed.insertText(b, 'own ');
+  await saying(/Changed there meanwhile/, () => h.release());
+  await saying(/Changed there meanwhile/, save);
+  assert.match(b.text, /\nstate: two\n/);
+  await saying(/Saved in Brain/, save);
+  assert.deepEqual((await brain.doc(id)).body, { title: 'Clash', text: 'Mine own Base\n', state: 'two' });
+});
+
+test('a text taken back after a save whose answer was lost is taken back in Brain too', async () => {
+  for (const lose of ['before', 'after'] as const) {
+    const [id] = await start({ title: `Back ${lose}`, text: 'Base\n' }), b = await open(id);
+    Ed.insertText(b, 'Wrong ');
+    brain.lose = lose;
+    await saying(/may have been saved/, save);
+    const at = b.text.indexOf('Wrong ');
+    Ed.applyBufferEdits(b, [{ pos: at, del: 6, ins: '', target: at }]);
+    assert.equal(b.modified, true);
+    await saying(/Saved in Brain/, save);
+    assert.equal((await brain.doc(id)).body.text, 'Base\n'); assert.equal(b.modified, false);
+  }
+});
+
+test('an empty field and a name that ends in a space are kept as they are written', async () => {
+  const [id] = await start({ title: 'Odd', 'odd ': 'x', text: 'Base\n' }), b = await open(id);
+  assert.match(b.text, /\n"odd ": x\n/);
+  const at = b.text.indexOf('"odd ');
+  Ed.applyBufferEdits(b, [{ pos: at, del: 0, ins: 'summary: ""\n', target: at }]);
+  await saying(/Saved in Brain/, save);
+  assert.deepEqual(lastSave().set, { summary: '' });
+});
+
 test('a new document is made by its first save, once, even when that answer is lost', async () => {
   await start();
   scheme("(set! brain-note-tags '(\"mine\"))"); brain.noteTags = ['prv'];

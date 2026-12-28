@@ -107,6 +107,17 @@ test('a confirmed change is not taken back by an older read', async () => {
   brain.instead = older;
 });
 
+test('what somebody else changed while a key asked is not overwritten', async () => {
+  const ids = await open();
+  on('Beta next task', 'Next tasks');
+  await keys('p'); await until(() => E.prompt, 'the key prompt');
+  await brain.set(ids[1], { priority: 'C' });
+  L.call('%brain-status-refresh', []);
+  await until(() => lineOn('Beta next task', 'Next tasks').includes('[#C]'), 'the new priority');
+  await saying(/Saved 0\/1.*priority is now C/, () => keys('b'));
+  assert.equal((await body(ids[1])).priority, 'C');
+});
+
 test('undo is refused once the changed field was changed again', async () => {
   const ids = await open();
   on('Beta next task', 'Next tasks');

@@ -127,7 +127,9 @@ test('a save that got no whole answer may have been made, and is said so', () =>
 }));
 
 test('a request waits 15 seconds, one for changes as long as it asked and 10 more', () => withClient(async c => {
-  next = () => {};
+  // Bytes that trickle in do not keep a request alive.
+  let drip: ReturnType<typeof setInterval> | undefined;
+  next = res => { if (!drip) { res.writeHead(200); drip = setInterval(() => res.write(' '), 1000); } };
   const t = Date.now(), stuck = c.request({ t: 'call', cmd: 'brain-request', args: [save], ctx: {} });
   await until(() => asked.length === 1, 'the save arrives');
   const changes = c.next(m => m.t === 'result' && m.rid === 'changes', 25000);
@@ -135,6 +137,7 @@ test('a request waits 15 seconds, one for changes as long as it asked and 10 mor
   await assert.rejects(stuck, /timeout waiting/, 'nothing after ten seconds');
   const late = await c.next(m => m.t === 'result' && m.error, 10000);
   assert.ok(Date.now() - t >= 14900, `after ${Date.now() - t} ms`);
+  clearInterval(drip);
   assert.match(late.error.report, /in time/); assert.equal(late.error.unknownOutcome, true);
   await new Promise(r => setTimeout(r, 1000));
   json(held!, 200, { upto: 1, changes: [] });
@@ -144,7 +147,8 @@ test('a request waits 15 seconds, one for changes as long as it asked and 10 mor
 test('the key is read for each request, and neither it nor what was asked is told or logged', () => withClient(async c => {
   const file = path.join(creds, 'brain-key');
   fs.writeFileSync(file, NEXT_KEY);
-  next = res => json(res, 200, { echo: `Bearer ${NEXT_KEY}` });
+  // JSON can write the key in another way.
+  next = res => { res.writeHead(200); res.end(JSON.stringify({ echo: `Bearer ${NEXT_KEY}` }).replace('fixture', '\\u0066ixture')); };
   assert.deepEqual((await c.call('brain-request', [find])).value.answer, { echo: 'Bearer [redacted]' });
   assert.equal(asked[0].headers.authorization, `Bearer ${NEXT_KEY}`);
   for (const bad of ['', 'two words', 'line\nbreak']) {

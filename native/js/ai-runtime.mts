@@ -423,7 +423,7 @@ function install() {
       checkNamed(file) {
         // Credential files can be hard-linked out of their directory. Match by identity too.
         for (const key of brainKeys) if (N.sameFile(file, key)) throw fail('Protected AI source');
-        if (credentialDir) for (const name of models.credentials.keys())
+        if (credentialDir) for (const name of [...models.credentials.keys(), ...(typeof brainCredential === 'string' ? [brainCredential] : [])])
           if (N.sameFile(file, H.join(credentialDir, name))) throw fail('Protected AI source');
       },
     },

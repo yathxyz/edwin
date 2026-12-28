@@ -92,6 +92,13 @@ test('what somebody else changed beside it is said; the same field changed there
   await until(() => /C/.test(lines()[lineOf('Pay the invoice')]), 'the agenda as Brain has it');
 });
 
+test('a title of two lines stays so when its prompt is answered with what it showed', async () => {
+  const [id] = await show('t', [issue('Two\nlines')]);
+  on('Two lines');
+  await command('brain-task-title', 'Two lines');
+  assert.equal((await brain.doc(id)).body.title, 'Two\nlines');
+});
+
 test('a change whose answer is lost says so; the agenda then shows whether Brain has it', async () => {
   const [id] = await show('t');
   brain.lose = 'after';

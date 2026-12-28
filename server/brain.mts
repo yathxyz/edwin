@@ -23,6 +23,7 @@ const TIMEOUT_MS = 15 * 1000;
 /* The service holds a request for changes at most this long. */
 const MAX_WAIT_S = 60;
 const ANSWER_BYTES = 4 * 1024 * 1024;
+const LATE = 'brain did not answer in time';
 
 export interface BrainAnswer { code: number; answer: unknown }
 export class BrainError extends Error {
@@ -65,10 +66,11 @@ function send(base: URL, key: string, r: Route, signal: AbortSignal): Promise<Br
   if (local && !net.isIP(host)) throw new BrainError('brain-unavailable', `plain http only to this host: ${host} must be one of its addresses, as a number`);
   /* SENT: the whole request was handed to the connection. Before that the service cannot have acted on it. */
   let sent = false;
+  const late = AbortSignal.timeout(r.timeoutMs);
   const fail = (report: string) => reject(new BrainError('brain-unavailable', report, sent && r.method === 'POST'));
   const headers: Record<string, string | number> = { authorization: `Bearer ${key}`, 'x-session': 'edwind' };
   if (r.body !== undefined) { headers['content-type'] = 'application/json'; headers['content-length'] = Buffer.byteLength(r.body); }
-  const req = (u.protocol === 'https:' ? https : http).request(u, { method: r.method, timeout: r.timeoutMs, signal, ...(local ? { localAddress: host } : {}), headers }, res => {
+  const req = (u.protocol === 'https:' ? https : http).request(u, { method: r.method, signal: AbortSignal.any([signal, late]), ...(local ? { localAddress: host } : {}), headers }, res => {
     const chunks: Buffer[] = [];
     let size = 0;
     res.on('data', (d: Buffer) => {
@@ -78,14 +80,13 @@ function send(base: URL, key: string, r: Route, signal: AbortSignal): Promise<Br
     });
     res.on('end', () => {
       const code = res.statusCode!;
-      try { resolve({ code, answer: JSON.parse(Buffer.concat(chunks).toString().replaceAll(key, '[redacted]')) }); }
+      try { resolve({ code, answer: JSON.parse(Buffer.concat(chunks).toString(), (_, v) => (typeof v === 'string' ? v.replaceAll(key, '[redacted]') : v)) }); }
       catch { fail(`brain answered HTTP ${code} without JSON`); }
     });
-    res.on('error', e => fail(`brain's answer broke off: ${e.message}`));
+    res.on('error', e => fail(late.aborted ? LATE : `brain's answer broke off: ${e.message}`));
   });
   req.on('finish', () => { sent = true; });
-  req.on('timeout', () => { fail('brain did not answer in time'); req.destroy(); });
-  req.on('error', (e: NodeJS.ErrnoException) => fail(local && e.code === 'EADDRNOTAVAIL'
+  req.on('error', (e: NodeJS.ErrnoException) => fail(late.aborted ? LATE : local && e.code === 'EADDRNOTAVAIL'
     ? `plain http only to this host, and ${host} is not an address of it` : `brain cannot be reached: ${e.message}`));
   req.end(r.body);
   return promise;

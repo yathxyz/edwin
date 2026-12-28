@@ -60,7 +60,7 @@ let
     ++ lib.optional (
       cfg.models.openai.apiKeyFile != null
     ) "openai-api-key:${cfg.models.openai.apiKeyFile}"
-    ++ lib.optional (cfg.brain.keyFile != null) "${brainCredential}:${cfg.brain.keyFile}"
+    ++ lib.optional (cfg.brain.keyFile != null) "${brainCredential}:${toString cfg.brain.keyFile}"
     ++ lib.optional (cfg.agentHub != null) "${agentHubCredential}:${toString cfg.agentHub.tokenFile}"
     ++ lib.mapAttrsToList (name: c: "${name}:${c.file}") cfg.credentials;
   # edwind's key to brain is not among the credentials Scheme can name.

@@ -430,10 +430,8 @@ prim('%brain-status-change', 'PICK FIELDS', 'Change the tasks of PICK with FIELD
   if (s.regionEpoch !== p.epoch) return signal('user-error', 'Brain selection changed; reselect tasks before writing');
   readable(s, p.sections);
   const plans = p.shown.map(old => {
-    const before = existing(s, old.id);
-    if (before.kind !== 'task') return signal('user-error', 'That item is no longer a Brain task');
-    if ('title' in fields && old.title !== before.title) return signal('user-error', 'Brain title changed while prompting; start the edit again');
-    return { before, fields };
+    if (existing(s, old.id).kind !== 'task') return signal('user-error', 'That item is no longer a Brain task');
+    return { before: old, fields };
   }).filter(({ before }) => Object.keys(inverse(before, patched(before, fields), fields)).length);
   if (!plans.length) { Ed.message('No Brain changes'); return false; }
   if (Evil.stateOf(s.b) === 'visual') Evil.setState(s.b, 'motion');

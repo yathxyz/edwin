@@ -30,7 +30,7 @@ interface BrainDraft { id: string; base: number; view: BrainFields; lost: BrainF
 interface BrainNoteDraft extends BrainDraft { title: string; journal?: BrainJournalDraft }
 /* ALSO says what somebody else changed beside it, '' for nothing. NOW, after a conflict, is what was to be saved
    with those other changes in it. */
-type BrainPut = { kind: 'saved' | 'unchanged'; also: string } | { kind: 'unknown' | 'refused' | 'unavailable'; report: string } |
+type BrainPut = { kind: 'saved' | 'unchanged'; also: string; apart?: Pick<BrainDraft, 'base' | 'view'> } | { kind: 'unknown' | 'refused' | 'unavailable'; report: string } |
   { kind: 'conflict'; report: string; now: BrainFields };
 /* A document tagged issue. TAGS leaves that tag out; VIEW is what was read of its fields. */
 interface BrainTask { id: string; ref: string; title: string; tags: string[]; by: string; base: number; view: BrainFields }
@@ -211,7 +211,7 @@ async function noteTitled(title: string) {
 /* A value as text that is the same for the same fields in any order. */
 const canon = (x: unknown): string => JSON.stringify(x ?? null, (_, v) => (isObj(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v));
 /* Brain sorts tags, and an empty text is as none. */
-const plainField = (k: string, x: unknown) => canon(k === 'tags' ? [...new Set(words(x))].sort() : x === '' ? null : x);
+const plainField = (k: string, x: unknown) => canon(k === 'tags' ? [...new Set(words(x))].sort() : k === 'text' && x === '' ? null : x);
 const same = (k: string, a: unknown, b: unknown) => plainField(k, a) === plainField(k, b);
 const brief = (x: unknown) => { const t = oneLine(typeof x === 'string' ? x : x === null || x === undefined ? 'nothing' : JSON.stringify(x)); return t.length > 60 ? t.slice(0, 60) + '…' : t; };
 const fresh = (): BrainDraft => ({ id: crypto.randomUUID(), base: 0, view: {}, lost: [] });
@@ -220,28 +220,34 @@ const fresh = (): BrainDraft => ({ id: crypto.randomUUID(), base: 0, view: {}, l
    on and taken off by both are joined. A change of tags stops a new text once, as it may have opened a private document. A conflict moves D on to what Brain has
    now, so that a save after it goes on top. A write whose answer was lost may be sent again: Brain takes a new
    document's ID once, and a change only on the state it was made from; D.lost tells our own earlier write from
-   somebody else's. */
+   somebody else's. APART, with a save that took over changes, is the state for a draft that does not show them: a
+   save from it meets them again. */
 async function put(d: BrainDraft, now: BrainFields, via?: BrainVia): Promise<BrainPut> {
-  let also = '';
+  const sent = now;
+  let also = '', stale = d.base;
   for (let turn = 0; turn < 5; turn++) {
     const create = !d.base, set: BrainFields = {};
     for (const k of new Set([...Object.keys(d.view), ...Object.keys(now)])) if (!same(k, d.view[k], now[k])) set[k] = now[k] ?? null;
-    if (!create && !Object.keys(set).length) return { kind: turn ? 'saved' : 'unchanged', also };
-    const r = await ask('POST', '/v1/save', create ? { id: d.id, body: set } : { ref: d.id, base: d.base, set }, { via });
-    if (!r.error) {
+    const nothing = !create && !Object.keys(set).length;
+    if (nothing && !d.lost.length) return { kind: turn ? 'saved' : 'unchanged', also, ...(also ? { apart: { base: stale, view: sent } } : {}) };
+    // Nothing to send, but a write whose answer was lost may have changed what is there.
+    const r = nothing ? null : await ask('POST', '/v1/save', create ? { id: d.id, body: set } : { ref: d.id, base: d.base, set }, { via });
+    if (r && !r.error) {
       const change = isObj(r.value) && r.value.change;
       if (typeof change !== 'number') { d.lost.push(set); return { kind: 'unknown', report: 'Brain did not say what it saved' }; }
       Object.assign(d, { base: change, view: now, lost: [] });
-      return { kind: 'saved', also };
+      return { kind: 'saved', also, ...(also ? { apart: { base: stale, view: sent } } : {}) };
     }
-    const { kind, report, unknown, more } = r.error;
+    const { kind, report, unknown, more } = r?.error ?? { kind: 'conflict', report: 'Brain does not have this document any more', unknown: false };
     if (unknown) d.lost.push(set);
     if (kind !== 'conflict') return { kind: unknown ? 'unknown' : kind === 'refused' ? 'refused' : 'unavailable', report };
     let body = isObj(more) && isObj(more.body) ? more.body : null, change = isObj(more) && typeof more.change === 'number' ? more.change : 0;
     if (!body || !change) {
       const v = await ask('GET', showPath(d.id), undefined, { via });
+      if (v.error?.kind === 'unavailable') return { kind: 'unavailable', report: v.error.report };
       if (v.error || !isObj(v.value) || v.value.gone === true) return { kind: 'refused', report };
       ({ body, base: change } = rowOf(v.value));
+      if (nothing && change === d.base) { d.lost = []; continue; }
       if (!change || change === d.base) return { kind: 'refused', report };
     }
     const newest = body, ours = (k: string) => d.lost.some(x => Object.hasOwn(x, k) && same(k, newest[k], x[k]));
@@ -252,6 +258,7 @@ async function put(d: BrainDraft, now: BrainFields, via?: BrainVia): Promise<Bra
     now = { ...now };
     for (const k of beside) if (k === 'tags') now.tags = [...new Set([...words(newest.tags).filter(t => mine.includes(t) || !was.includes(t)), ...mine.filter(t => !was.includes(t))])];
       else if (Object.hasOwn(newest, k)) now[k] = newest[k]; else delete now[k];
+    stale = d.base;
     Object.assign(d, { base: change, view: newest, lost: [] });
     if (clash.length || 'text' in set && beside.includes('tags')) return { kind: 'conflict', report: `Changed there meanwhile: ${said(theirs)}`, now };
     if (beside.length) also += `; changed there meanwhile: ${said(beside)}`;
@@ -281,7 +288,7 @@ async function noteTags(more: string[]) {
 /* ---------- a document as text ---------- */
 /* The fields between lines of ---, one a line: a string as it is when it reads back as itself, tags as words, and
    anything else as JSON. The text follows after an empty line. */
-const HEAD_KEY = /^[^\s:"#-][^:\n]*$/;
+const HEAD_KEY = /^[^\s:"#-](?:[^:\n]*[^\s:])?$/;
 const plainWords = (x: unknown): x is string[] => Array.isArray(x) && x.length > 0 && x.every(t => typeof t === 'string' && /^[^\s,"[\]]+$/.test(t));
 const json = (s: string): { value: unknown } | null => { try { return { value: JSON.parse(s) }; } catch { return null; } };
 function fieldText(k: string, v: unknown) {
@@ -680,18 +687,23 @@ async function saveNote(b: EdBuffer): Promise<false> {
       now = inStep(d.view, stands);
       writeFields(b, stands, now);
     }
-    const written = b.text;
+    const written = b.text, was = { base: d.base, view: d.view, lost: [...d.lost] };
     b.saving = true;
     try { r = await (j ? saveJournal(d, j, written) : put(d, now)); } finally { b.saving = false; }
     const still = b.text === written;
     if (!('report' in r)) {
       d.title = text(d.view.title);
       if (still && r.also && !j) writeFields(b, now, d.view);
-      if (still) Ed.markSaved(b); else { Ed.invalidateSaved(b); b.modified = true; }
+      if (still) Ed.markSaved(b);
+      else {
+        if (r.apart) Object.assign(d, r.apart);
+        Ed.invalidateSaved(b); b.modified = true;
+      }
     } else if (r.kind === 'conflict') {
       if (still && !j) writeFields(b, now, r.now);
       present(() => showConflict(b, j ? text(d.view.text) : render(d.view).text));
-    }
+      if (!still) Object.assign(d, was);
+    } else if (r.kind === 'unknown') { Ed.invalidateSaved(b); b.modified = true; }
     if (r.kind === 'saved' || r.kind === 'unknown') H.brainChanged?.();
   }
   const outcome = [intern(r.kind), label(), 'report' in r ? r.report : r.also];
@@ -728,7 +740,9 @@ Ed.blockingEditorPrimitive('%brain-note-draft', 'TITLE TEXT POINT TAGS', 'Show a
   const body = j ? (await fromJournal(j, own)).body : own;
   if (!active()) return false;
   const { head, text: s } = render(words(body.tags).length ? body : { ...body, tags: undefined });
-  Ed.setWindowBuffer(noteBuffer({ ...fresh(), title: name }, s, Math.min(s.length, head + Math.max(0, L.S.num(at)))), w);
+  const b = noteBuffer({ ...fresh(), title: name }, s, Math.min(s.length, head + Math.max(0, L.S.num(at))));
+  if (j) Ed.isolateYanks(b);
+  Ed.setWindowBuffer(b, w);
   return false;
 });
 Ed.blockingEditorPrimitive('%brain-note-create', 'TITLE TEXT TAGS', 'Make a document at once and give #(ID TITLE). From a journal entry it takes the tags that hide the entry (internal).', async ([title, contents, tags]) => {
@@ -805,6 +819,8 @@ const taskData = (t: BrainTask): SchemeValue => [cut(t.ref), cut(t.title), cut(t
   L.listOf(t.tags.slice(0, 64).map(cut)), cut(t.view.trust), cut(t.by), cut(t.view.due), cut(t.view.scheduled)];
 /* The fields of FIELDS, as changeFields gives them, on TASK. */
 function changed(task: BrainTask, { add_tags, remove_tags, ...fields }: BrainFields): BrainTask {
+  // A title as it was shown, on one line and cut, is no change of it.
+  if (fields.title === cut(task.title)) delete fields.title;
   const tags = [...new Set([...words(task.view.tags).filter(t => !words(remove_tags).includes(t)), ...words(add_tags)])];
   const view = inStep(task.view, Object.fromEntries(Object.entries({ ...task.view, ...fields, tags }).filter(([, v]) => v !== null && v !== undefined)));
   return { ...task, title: text(view.title), tags: tagsOf(tags).filter(t => t !== ISSUE), view };
@@ -912,7 +928,7 @@ async function fillAgenda(view: AgendaView, keep: boolean, following?: { buffer:
   if (!following) explicitFills++;
   let read: AgendaRows;
   try { read = await readAgenda(view, following?.upto); } finally { if (!following) explicitFills--; }
-  if (active && !active()) return null;
+  if (active && !active() || keep && !Ed.getBuffer(AGENDA)) return null;
   if (following) {
     const { buffer, agenda } = following;
     if (agendaShown() !== buffer || buffer.agenda !== agenda || mine !== fills) return buffer;
@@ -1190,7 +1206,8 @@ Ed.blockingEditorPrimitive('%brain-task-fields', 'ROW', 'The task ROW showed, as
 L.D('%brain-task-draft', 'TEXT POINT ROW DATA', 'Show *Task* in a window below with TEXT, front matter between lines of ---, and point at POINT: a new task, in Insert state, or with ROW a change to that task. DATA is kept for %brain-task-draft-state (internal).', ([contents, at, x, data]: SchemeValue[]) => {
   const t = x === false ? undefined : taskIn(x), from = E.frame ?? E.implicit;
   if (capturing(false)) signal('user-error', 'A task is being written already');
-  const s = typeof contents === 'string' && contents.length <= DRAFT && /^---\n[^]*\n---(\n|$)/.test(contents) ? contents : `${HEAD}\nstate: todo\n---\n\n`;
+  if (typeof contents === 'string' && contents.length > DRAFT) signal('user-error', 'That is too long for a task');
+  const s = typeof contents === 'string' && /^---\n[^]*\n---(\n|$)/.test(contents) ? contents : `${HEAD}\nstate: todo\n---\n\n`;
   const b = Ed.newFileBuffer(CAPTURE), journal = t ? undefined : Notes.journalSource(cur());
   const c: Capture = { win: L.call('%window-configuration-save'), owner: new WeakRef(from.tab), initial: b.ver, sending: false, data,
     d: t ? { id: t.id, base: t.base, view: t.view, lost: [] } : fresh(), task: t, journal };
