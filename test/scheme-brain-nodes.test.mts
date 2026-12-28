@@ -4,8 +4,7 @@ import { test } from 'node:test';
 import { loadSchemeIn, MODES, SCHEME_SOURCE } from './scheme-load.mts';
 
 const nodes = readFileSync(new URL('../scm/brain-nodes.scm', import.meta.url), 'utf8');
-const row = (id: string, kind: string, title: string, alias: string | false = false, path: string | false = false, tags = '()') =>
-  `(vector "${id}" "${kind}" "${title}" ${alias ? `"${alias}"` : '#f'} ${path ? `"${path}"` : '#f'} '${tags})`;
+const row = (id: string, title: string, tags = '()', place = 'document') => `(vector "${id}" "${title}" "${place}" '${tags} #t)`;
 
 for (const mode of MODES) {
   function setup() {
@@ -18,34 +17,34 @@ for (const mode of MODES) {
     return ev;
   }
 
-  test(`brain node labels are told apart by kind, then by the end of their ID (${mode})`, () => {
+  test(`picker labels are told apart by tags and place, then by the end of their ID (${mode})`, () => {
     const ev = setup();
-    const labels = ev(`(map car (brain--label-rows (list ${row('n1', 'note', 'Meeting', false, 'meeting.md')} ${row('t1', 'task', 'Meeting')}
-      ${row('m-00000000a1', 'memory', 'Standup')} ${row('m-00000000a2', 'memory', 'Standup')} ${row('m-00000000a2', 'memory', 'Standup')}
-      ${row('a1', 'note', 'Alpha note', 'First\nletter', 'alpha.md')})))`);
+    const labels = ev(`(map car (brain--label-rows (list ${row('n1', 'Meeting', '("note")')} ${row('t1', 'Meeting', '("issue")')}
+      ${row('f1', 'Meeting', '()', 'file')} ${row('m-00000000a1', 'Standup')} ${row('m-00000000a2', 'Standup')} ${row('m-00000000a2', 'Standup')}
+      ${row('a1', 'First\nletter', '("note")')})))`);
     assert.deepEqual(labelsOf(labels),
-      ['Meeting (note)', 'Meeting (task)', 'Standup (memory 000000a1)', 'Standup (memory 000000a2)', 'First letter']);
+      ['Meeting (:note:)', 'Meeting (:issue:)', 'Meeting (file)', 'Standup (000000a1)', 'Standup (000000a2)', 'First letter']);
   });
 
-  test(`brain node annotations give a note's path and title, and anything else its tags (${mode})`, () => {
+  test(`a picker annotation gives the tags, and the place of what is no document (${mode})`, () => {
     const ev = setup();
-    assert.equal(ev(`(brain--annotation ${row('a1', 'note', 'Alpha‮note', 'First', 'alpha.md')})`), 'note       alpha.md  → Alpha note');
-    assert.equal(ev(`(brain--annotation ${row('t1', 'task', 'Ship', false, false, '("prv" "a\nb" "")')})`), 'task       :prv:a b:');
-    assert.equal(ev(`(brain--annotation ${row('t1', 'reference-long', 'Ship')})`), 'reference-long ');
+    assert.equal(ev(`(brain--annotation ${row('a1', 'Ship', '("prv" "a\\nb" "")')})`), ':prv:a b:');
+    assert.equal(ev(`(brain--annotation ${row('a1', 'Page', '("web")', 'address')})`), 'address :web:');
+    assert.equal(ev(`(brain--annotation ${row('a1', 'Bare')})`), '');
     assert.equal(ev('(brain--annotation #f)'), '');
   });
 
   test(`a Brain link label stays on one line and cannot end the link (${mode})`, () => {
     const ev = setup();
-    assert.equal(ev('(brain-link "[WIP]\nRoadmap" "id-1")'), '[(WIP) Roadmap](brain:id-1)');
-    assert.equal(ev('(brain-link "⁦⁩" "task:2")'), '[task:2](brain:task:2)');
+    assert.equal(ev('(brain-link "[WIP]\nRoadmap" "id-1")'), '[(WIP) Roadmap](id:id-1)');
+    assert.equal(ev('(brain-link "⁦⁩" "task:2")'), '[task:2](id:task:2)');
   });
 
-  test(`backlinks come first in a node's link sections, each relation in Brain's order (${mode})`, () => {
+  test(`backlinks come first in a document's link sections, each in Brain's order (${mode})`, () => {
     const ev = setup();
-    assert.equal(ev(`(brain--links-text "Alpha\nnote" (vector (vector "linked from" "b" "note" "Beta") (vector "links_to" "s" "note" "Section")
-      (vector "linked from" "t" "task" "Ship [it]")))`),
-    '# Alpha note\n\n## Backlinks (2)\n- [Beta](brain:b) · note\n- [Ship (it)](brain:t) · task\n\n## links to (1)\n- [Section](brain:s) · note\n');
+    assert.equal(ev(`(brain--links-text "Alpha\\nnote" (vector (vector "Links" "id:s" "Section" "") (vector "Backlinks" "id:b" "Beta" "") (vector "Links" "https://example.org" "Page" "")
+      (vector "Links" #f "id:gone" "nothing there yet") (vector "Backlinks" "id:t" "Ship [it]" ":issue:")))`),
+    '# Alpha note\n\n## Backlinks (2)\n- [Beta](id:b)\n- [Ship (it)](id:t) · :issue:\n\n## Links (3)\n- [Section](id:s)\n- https://example.org\n- id:gone · nothing there yet\n');
     assert.equal(ev('(brain--links-text "Section" (vector))'), '# Section\n\n## Backlinks (0)\n');
   });
 

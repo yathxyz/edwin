@@ -114,11 +114,14 @@ for (const mode of ['direct', 'gen'] as const) test(`temporary window configurat
   const finish = () => Ed.callWithEditorIO(L.intern('brain-capture-finalize'), []);
   function brain(t: TestContext, delay?: Promise<void>, reading?: () => void) {
     let writes = 0;
-    t.mock.method(Ed.sync, 'call', async ({ cmd }: { cmd: string }) => {
-      if (cmd === 'brain-tasks-follow') return { value: true };
-      if (cmd === 'brain-task-add') { writes++; await delay; return { value: { id: 'one', revision: 1, title: 'Once' } }; }
-      assert.equal(cmd, 'brain-agenda'); reading?.(); await delay;
-      return { value: { overdue: [], dated: [], next: [] } };
+    t.mock.method(Ed.sync, 'call', async ({ cmd, args: [{ method, path, body }] }: { cmd: string; args: [{ method: string; path: string; body?: { id: string } }] }) => {
+      assert.equal(cmd, 'brain-request');
+      const said = (answer: unknown) => ({ value: { code: 200, answer } });
+      if (method === 'POST') { writes++; await delay; return said({ id: body!.id, change: 1 }); }
+      if (path === '/v1/whoami') return said({ key: { name: 'edwind', sees: [] }, hiding: {}, does_not_see: [] });
+      if (path.startsWith('/v1/changes')) return said({ upto: 1, changes: [] });
+      reading?.(); await delay;
+      return said({ found: [] });
     });
     t.after(() => { const b = Ed.getBuffer('*Task*'); if (b) call('kill-buffer', b); });
     return () => writes;

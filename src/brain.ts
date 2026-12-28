@@ -18,10 +18,11 @@ type BrainVia = 'program' | 'edwind';
 interface BrainRow { id: string; title: string; place: string; at: string; tags: string[]; base: number; body: BrainFields; by: string; made: string; gone: boolean }
 /* SECTION is Backlinks, Links or Thread; TARGET what the link opens, null for one that leads nowhere yet. */
 interface BrainLink { section: string; target: string | null; title: string; note: string }
-interface BrainNode extends BrainRow { text: string; links: BrainLink[] }
+/* TEXT is a file's, or NOTEXT says why it has none. */
+interface BrainNode extends BrainRow { text: string; noText: string; links: BrainLink[] }
 interface BrainError { kind: 'missing' | 'unavailable' | 'refused' | 'conflict'; report: string; unknown: boolean; more?: unknown }
 /* NOTETAGS: the tags this machine has set for its owner's new notes. */
-type BrainReply = { via: BrainVia; value: unknown; noteTags?: string[]; error?: undefined } | { via: BrainVia; value?: undefined; error: BrainError };
+type BrainReply = { via: BrainVia; value: unknown; noteTags?: string[]; error?: undefined } | { via: BrainVia; value?: undefined; noteTags?: undefined; error: BrainError };
 /* A document being written: BASE 0 until it is saved, VIEW its fields as they were read, and LOST what was sent
    without an answer. */
 interface BrainDraft { id: string; base: number; view: BrainFields; lost: BrainFields[] }
@@ -180,7 +181,7 @@ function linksOf(v: BrainFields): BrainLink[] {
     ...list(v.thread).map(l => ({ section: 'Thread', target: `id:${text(l.id)}`, title: text(l.title), note: note('text', l.tags) })),
   ].map(l => ({ ...l, title: oneLine(l.title) || l.target?.replace(/^id:/, '') || '(no title)' }));
 }
-const nodeOf = (v: unknown): BrainNode => ({ ...rowOf(v), text: text((v as BrainFields).text), links: linksOf(v as BrainFields) });
+const nodeOf = (v: unknown): BrainNode => ({ ...rowOf(v), text: text((v as BrainFields).text), noText: text((v as BrainFields).no_text), links: linksOf(v as BrainFields) });
 const showPath = (ref: string) => `/v1/show/${encodeURIComponent(ref)}`;
 const node = async (ref: string, o?: AskOptions) => nodeOf(answered(await ask('GET', showPath(ref), undefined, o)));
 /* The key that asks: its name, the tags that hide what carries them and that it sees, and the way it was asked. */
@@ -457,7 +458,7 @@ function linkLines(links: BrainLink[]) {
 function recordText(n: BrainNode) {
   const { title: _, tags: __, text: written, ...rest } = n.body;
   const fields = Object.entries(rest).filter(([, v]) => v !== null && v !== '').map(([k, v]) => `${oneLine(k)}: ${oneLine(typeof v === 'string' ? v : JSON.stringify(v))}`);
-  const body = (text(written) || n.text).trimEnd();
+  const body = (text(written) || n.text || n.noText && `(no text: ${oneLine(n.noText)})`).trimEnd();
   return [`# ${oneLine(n.title) || n.id}`, '', [n.gone ? 'taken away' : '', n.place, tagText(n.tags)].filter(Boolean).join(' · '), ...(n.at ? [oneLine(n.at)] : []), '',
     ...(fields.length ? [...fields, ''] : []), ...(body ? [body, ''] : []), ...linkLines(n.links)].join('\n').replace(/\n+$/, '') + '\n';
 }
@@ -944,8 +945,8 @@ async function fillAgenda(view: AgendaView, keep: boolean, following?: { buffer:
   return b;
 }
 async function showAgenda(view: AgendaView | undefined) {
-  requireBrain();
   const { w: sel, active } = brainTarget();
+  // Read before anything is refused, or the key would go into the text.
   if (!view) view = await Ed.callWithEditorIO(intern('brain-agenda-read-view'), []) === intern('list') ? 'list' : 'week';
   if (!active()) return;
   const b = await fillAgenda(view, false, undefined, active);

@@ -174,6 +174,9 @@ test('a file or a document taken away opens as a record to read', { skip: !!brai
   const [id] = await start({ title: 'Gone', text: 'Old text\n' }), file = brain.fake.put('papers', 'paper.pdf', 'sub/paper.pdf', { pages: 3 });
   const b = await open(file);
   assert.equal(b.name, '*brain: paper.pdf*'); assert.equal(b.readOnly, true); assert.match(b.text, /^# paper.pdf\n\npapers\nsub\/paper.pdf\n\npages: 3\n/);
+  const shown = await brain.raw('GET', `/v1/show/${file}`);
+  brain.instead = a => (a.path.endsWith(file) ? { code: 200, answer: { ...shown.answer, no_text: 'it is not text' } } : null);
+  assert.match((await open(file)).text, /\n\(no text: it is not text\)\n/);
   await brain.raw('POST', '/v1/hide', { ref: id });
   assert.match((await open(id)).text, /taken away/); assert.equal(cur().readOnly, true);
 });

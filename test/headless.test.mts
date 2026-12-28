@@ -1078,9 +1078,9 @@ test('without a local process runner or edwind, Brain reports its transport opti
   ed.Ed.Store.set('held.md', '---\nid: file-id\n---\n\n# Held\n## Entry {#entry-id}\ntext\n## File Destination\n');
   await fresh('md');
   const from = ed.E.current;
-  from.text = '[there](brain:markdown-id:entry-id) [lost](brain:markdown-id:nowhere) [file](held.md#file-destination)\n';
+  from.text = '[there](id:markdown-id:entry-id) [lost](brain:markdown-id:nowhere) [file](held.md#file-destination)\n';
   for (const k of ['SPC n r f', 'SPC n r i']) { await ed.keys(k); assert.equal(ed.E.mini, null, 'nothing is asked for'); }
-  const unavailable = 'This frame cannot run the Brain CLI';
+  const unavailable = 'This frame cannot run the second-brain program';
   await said(`${unavailable}. Use desktop \`edwin\``);
   await ed.keys('SPC n r b'); await said('No identified Markdown note at point');
   from.pt = from.text.indexOf('nowhere');

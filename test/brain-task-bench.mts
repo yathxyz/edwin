@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
+import { installProgram, Transport } from './fake-brain.mts';
 import type { HeadlessEdwin } from './headless.mts';
 
-// Keys on the task draft (*Task*), from an in-process stand-in for edwind's Brain commands (no sockets, no
-// Brain), over an agenda of 200 synthetic open tasks: RET opening a task's draft, a opening a new one, j moving
+// Keys on the task draft (*Task*), from the stand-in for second-brain in this process (no sockets), over an agenda of 200 synthetic open tasks: RET opening a task's draft, a opening a new one, j moving
 // between its fields and a character typed in Insert state. Each sample is key to idle, including a render.
 // Usage: node test/brain-task-bench.mts direct|gen
 const mode = process.argv[2];
@@ -11,25 +11,17 @@ assert.ok(mode === 'direct' || mode === 'gen');
 const root = process.env.EDWIN_ROOT;
 const { startEdwin }: { startEdwin(opts: { mode: typeof mode; workers: boolean }): Promise<HeadlessEdwin> } =
   await import(root ? pathToFileURL(`${root}/test/headless.mts`).href : './headless.mts');
-const { Ed, E, L } = await startEdwin({ mode, workers: false });
+const edwin = await startEdwin({ mode, workers: false }), { Ed, E, L } = edwin;
 Ed.makeFrame(null, { backend: { size: () => ({ cols: 100, rows: 30 }), draw() {} } });
-const tasks = Array.from({ length: 200 }, (_, i) => ({
-  id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`, kind: 'task', title: `Synthetic task ${i}`, tags: ['x', 'y'],
-  trust: 'owner', revision: 1, number: i + 1, body: 'Its text.\n\nMore of it.\n',
-  props: { state: 'todo', priority: 'B', due: '2026-11-12', scheduled: '2026-11-11T10:00', waiting_on: 'someone' },
-}));
-const sync = Ed.sync;
-sync.started = true;
-sync.call = async ({ cmd, args }: { cmd: string; args: unknown[] }) => {
-  if (cmd === 'brain-tasks') { const { limit, offset } = args[0] as { limit: number; offset: number }; return { value: { tasks: tasks.slice(offset, offset + limit) } }; }
-  if (cmd === 'brain-tasks-follow') return { value: true };
-  return { error: { condition: 'brain-unavailable', report: `not in the bench: ${cmd}` } };
-};
+const brain = Object.assign(new Transport(), { program: undefined });
+for (let i = 0; i < 200; i++) await brain.add({ title: `Synthetic task ${i}`, tags: ['issue', 'x', 'y'], text: 'Its text.\n\nMore of it.\n',
+  state: 'todo', priority: 'B', due: '2026-11-12', scheduled: '2026-11-11T10:00', waiting_on: 'someone' });
+installProgram(edwin, brain);
 await Ed.callWithEditorIO(L.intern('brain-agenda'), ['t']);
 await Ed.whenIdle(); Ed.render();
 const agenda = Ed.getBuffer('*Agenda*'), shown = Ed.windowFor(agenda);
 assert.ok(shown, 'the agenda is shown');
-const first = Ed.lineStartB(agenda, agenda.text.split('\n').findIndex((l: string) => l.startsWith('  task:')) + 1);
+const first = Ed.lineStartB(agenda, agenda.agenda.lines.findIndex((l: { row?: unknown }) => l.row) + 1);
 /* Drop a draft left by a sample, and select the agenda on its first task. */
 function reset() {
   const d = Ed.getBuffer('*Task*');
