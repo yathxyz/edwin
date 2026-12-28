@@ -230,7 +230,7 @@ const patched = (before: Task, fields: Fields): Task => ({ ...brain.changed(befo
 /* The fields that take AFTER, made from BEFORE with FIELDS, back to it. */
 function inverse(before: Task, after: Task, fields: Fields) {
   const back: Fields = {};
-  for (const k of ['title', 'state', 'resolved', 'priority', 'due', 'scheduled'])
+  for (const k of ['title', 'state', 'resolved', 'priority', 'due', 'scheduled', 'waiting_on'])
     if ((k in fields || k === 'resolved' && 'state' in fields) && (before.view[k] ?? null) !== (after.view[k] ?? null)) back[k] = before.view[k] ?? null;
   const add = (fields.remove_tags as string[] | undefined)?.filter(t => before.tags.includes(t) && !after.tags.includes(t));
   const remove = (fields.add_tags as string[] | undefined)?.filter(t => !before.tags.includes(t) && after.tags.includes(t));

@@ -242,7 +242,7 @@ async function put(d: BrainDraft, now: BrainFields, via?: BrainVia): Promise<Bra
       if (typeof change !== 'number') { d.lost.push(set); return failed({ kind: 'unknown', report: 'Brain did not say what it saved' }); }
       // A document made by an earlier request may have been changed since: CHANGE is then not of what was sent.
       const again = create && (r.value as BrainFields).same === true;
-      Object.assign(d, { base: change, view: now, lost: again ? [{}] : [] });
+      Object.assign(d, { base: change, view: now, lost: again ? [...d.lost, {}] : [] });
       if (again) continue;
       return saved('saved');
     }
@@ -265,7 +265,7 @@ async function put(d: BrainDraft, now: BrainFields, via?: BrainVia): Promise<Bra
     now = { ...now };
     for (const k of beside) if (k === 'tags') now.tags = [...new Set([...words(newest.tags).filter(t => mine.includes(t) || !was.includes(t)), ...mine.filter(t => !was.includes(t))])];
       else if (Object.hasOwn(newest, k)) now[k] = newest[k]; else delete now[k];
-    stale = d.base;
+    if (d.base !== change) stale = d.base;
     Object.assign(d, { base: change, view: newest, lost: [] });
     if (clash.length || beside.includes('tags') && !same('text', now.text, newest.text)) return { kind: 'conflict', report: `Changed there meanwhile: ${said(theirs)}`, now };
     if (beside.length) also += `; changed there meanwhile: ${said(beside)}`;
@@ -1265,7 +1265,8 @@ Ed.blockingEditorPrimitive('%brain-task-draft-save', 'FIELDS', 'Save the selecte
   } finally { c.sending = b.saving = false; }
   if (r.kind === 'saved' || r.kind === 'unknown') H.brainChanged?.();
   const now = r.kind === 'conflict' && taskData(taskMade(d));
-  if (r.kind === 'conflict' && !same('text', was.view.text, d.view.text)) {
+  // What the report has no room for is shown beside the draft.
+  if (r.kind === 'conflict' && Object.entries(d.view).some(([k, v]) => !same(k, was.view[k], v) && (k === 'text' || brief(v).endsWith('…')))) {
     if (active()) showConflict(b, render(d.view).text); else Object.assign(d, was);
   }
   if ('report' in r) return [intern(r.kind), r.report, now, false, false];

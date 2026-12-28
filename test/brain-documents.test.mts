@@ -200,6 +200,37 @@ test('a new document that somebody changed before its lost save was sent again s
   assert.match(b.text, /Theirs$/); assert.equal((await brain.doc(b.brainNote.id)).body.text, 'Theirs');
 });
 
+test('typing while a lost first save is sent again does not hide what somebody else wrote', async () => {
+  await start();
+  await command('brain-new-note', 'Twice');
+  const b = cur();
+  await keys('i'); await type('Mine');
+  brain.lose = 'after';
+  await saying(/may have been saved/, save);
+  await brain.set(b.brainNote.id, { text: 'Theirs' });
+  const h = brain.hold('/v1/save');
+  await save(); await h.arrived;
+  Ed.applyBufferEdits(b, [{ pos: b.text.length, del: 0, ins: ' more', target: b.text.length }]);
+  await saying(/later edits are not saved yet/, () => h.release());
+  await saying(/Changed there meanwhile: the text/, save);
+  assert.equal((await brain.doc(b.brainNote.id)).body.text, 'Theirs'); assert.match(b.text, /Mine more$/);
+});
+
+test('a first save and a change of it, both lost and then taken back, end as the draft says', async () => {
+  await start();
+  await command('brain-new-note', 'Thrice');
+  const b = cur(), end = (del: number, ins: string) => Ed.applyBufferEdits(b, [{ pos: b.text.length - del, del, ins, target: b.text.length - del }]);
+  end(0, 'One');
+  brain.lose = 'after'; await saying(/may have been saved/, save);
+  end(0, ' two');
+  const h = brain.hold('/v1/save');
+  await save(); await h.arrived;
+  brain.lose = 'after'; await saying(/may have been saved/, () => h.release());
+  end(4, '');
+  await saying(/Saved in Brain/, save);
+  assert.equal((await brain.doc(b.brainNote.id)).body.text, 'One'); assert.match(b.text, /One$/);
+});
+
 test('an empty field and a name that ends in a space are kept as they are written', async () => {
   const [id] = await start({ title: 'Odd', 'odd ': 'x', text: 'Base\n' }), b = await open(id);
   assert.match(b.text, /\n"odd ": x\n/);
