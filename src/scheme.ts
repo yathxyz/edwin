@@ -1916,6 +1916,11 @@ function compValuesStore(formals: Formals, scope: Scope | null) {
     return UNSPEC;
   };
 }
+/* The arguments of a tail call, as a rest parameter and not as a literal. V8 counts for each array literal how much of what
+   it made outlives a collection, and past 85 % makes all of it in the old generation, where a loop pays for each turn.
+   All Scheme code shares the one literal of compCall, and what ran while Edwin started brought it to that limit in most
+   processes. V8 keeps no such count for a rest parameter. */
+const argsOf = (...args: SchemeValue[]): SchemeValue[] => args;
 function compCall(form: Pair, scope: Scope | null, tail: boolean): SchNode {
   const fc = comp(form.car, scope, false);
   const argcs = arr(form.cdr).map(a => comp(a, scope, false));
@@ -1924,7 +1929,7 @@ function compCall(form: Pair, scope: Scope | null, tail: boolean): SchNode {
   if (tail) {
     if (n === 0) return env => new TailCall(fc(env), [], loc);
     if (n === 1) return env => new TailCall(fc(env), [argcs[0](env)], loc);
-    if (n === 2) return env => new TailCall(fc(env), [argcs[0](env), argcs[1](env)], loc);
+    if (n === 2) return env => new TailCall(fc(env), argsOf(argcs[0](env), argcs[1](env)), loc);
     return env => { const f = fc(env), args = new Array(n); for (let i = 0; i < n; i++) args[i] = argcs[i](env); return new TailCall(f, args, loc); };
   }
   const call = makeCall(loc);

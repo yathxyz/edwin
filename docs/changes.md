@@ -22,6 +22,7 @@
 
 - What you define at a stop of the debugger is seen at the next stops too, and a definition in the environment of one call no longer
   reaches into others.
+- A loop that calls itself with two values no longer runs up to a fifth slower in most starts of Edwin.
 
 **Ex commands**
 
