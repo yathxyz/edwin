@@ -43,9 +43,6 @@ impl Provider {
     fn brain_editor(&self) -> Pty {
         let init = self.home.join("config/edwin/init.scm");
         let source = read(&init) + r#"
-(set! brain-program "./absent-program/brain")
-(set! brain-note-tags '("fixture-private"))
-(set! brain-timeout 60)
 (define memory-fixture-session (ai-session "Brain fixture" #f #f))
 (define memory-fixture-job #f)
 (define memory-fixture-sourced #f)
@@ -70,13 +67,7 @@ impl Provider {
   #f)
 "#;
         std::fs::write(init, source).unwrap();
-        let credentials = self.home.join("credentials");
-        let token = self.home.join("brain-token");
-        Pty::spawn(&self.home, &["-nw"], &[
-            ("CREDENTIALS_DIRECTORY", credentials.to_str().unwrap()),
-            ("BRAIN_URL", self.origin.trim()),
-            ("BRAIN_TOKEN_FILE", token.to_str().unwrap()),
-        ])
+        self.editor(&["-nw"])
     }
 
     fn brain_requests(&self) -> Vec<Value> {
@@ -274,7 +265,7 @@ fn brain_tool_result(t: &mut Pty, provider: &Provider, round: usize, tool: &str,
     assert_eq!(result["role"], "tool");
     assert_eq!(result["tool_call_id"], call["id"]);
     let serialized = serde_json::to_string(messages).unwrap();
-    for hidden in ["fixture-actor-original", "fixture label", "synthetic-brain-fixture", "unsent-"] {
+    for hidden in ["fixture-actor-original", "fixture-private", "synthetic-brain-fixture", "unsent-"] {
         assert!(!serialized.contains(hidden), "Brain details leaked to the model: {serialized}");
     }
     result["content"].as_str().unwrap().to_owned()
@@ -298,8 +289,8 @@ fn standalone_ai_brain_requires_review_and_pins_the_recipient() {
     let requests = provider.brain_requests();
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[2]["path"], "/v1/whoami");
-    assert_eq!(requests[3]["path"], "/v1/search");
-    assert_eq!(requests[3]["query"], json!({ "q": ["--literal fixture search"], "limit": ["5"] }));
+    assert_eq!(requests[3]["path"], "/v1/find");
+    assert_eq!(requests[3]["query"], json!({ "words": ["--literal fixture search"], "limit": ["5"] }));
     t.keys_until("\x1bxmemory-fixture-provenance\r", b"Brain provenance verified");
 
     review_brain(&mut t, &provider, "Change reviewed identity");
@@ -313,11 +304,11 @@ fn standalone_ai_brain_requires_review_and_pins_the_recipient() {
 
     review_brain(&mut t, &provider, "Change reviewed credential");
     assert_eq!(provider.brain_requests().len(), 7);
-    let token = provider.home.join("brain-token");
-    std::fs::write(&token, "synthetic-token-replacement\n").unwrap();
+    let key = provider.home.join("credentials/brain-key");
+    std::fs::write(&key, "synthetic-key-replacement\n").unwrap();
     assert!(brain_tool_result(&mut t, &provider, 3, "brain-search", true).contains("Tool target changed before execution"));
     assert_eq!(provider.brain_requests().len(), 7);
-    std::fs::write(token, "synthetic-brain-fixture\n").unwrap();
+    std::fs::write(key, "synthetic-brain-fixture\n").unwrap();
 
     review_brain(&mut t, &provider, "Store in reviewed Brain");
     assert_eq!(provider.brain_requests().len(), 8);
@@ -325,10 +316,12 @@ fn standalone_ai_brain_requires_review_and_pins_the_recipient() {
     let requests = provider.brain_requests();
     assert_eq!(requests.len(), 10);
     assert_eq!(requests[8]["path"], "/v1/whoami");
-    assert_eq!(requests[9]["path"], "/v1/nodes");
-    assert_eq!(requests[9]["body"], json!({
-        "kind": "note", "title": "--force fixture note", "body": "first fixture line\nsecond $literal\n",
-        "tags": ["fixture-private"],
+    assert_eq!(requests[9]["path"], "/v1/save");
+    let saved = &requests[9]["body"];
+    assert_eq!(saved["id"].as_str().unwrap().len(), 36, "a note has an ID of its own before it is sent");
+    assert_eq!(saved["body"], json!({
+        "title": "--force fixture note", "text": "first fixture line\nsecond $literal\n",
+        "tags": ["note", "fixture-private"],
     }));
 
     review_brain(&mut t, &provider, "Redirect reviewed Brain");
@@ -336,7 +329,7 @@ fn standalone_ai_brain_requires_review_and_pins_the_recipient() {
     assert!(brain_tool_result(&mut t, &provider, 5, "brain-search", true).contains("Tool execution failed"));
     let requests = provider.brain_requests();
     assert_eq!(requests.len(), 13, "the native transport must not follow Brain redirects");
-    assert_eq!(requests[12]["query"], json!({ "q": ["redirect-fixture"], "limit": ["5"] }));
+    assert_eq!(requests[12]["query"], json!({ "words": ["redirect-fixture"], "limit": ["5"] }));
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }
@@ -359,7 +352,7 @@ fn standalone_ai_brain_cancellation_closes_the_request() {
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[0]["path"], "/v1/whoami");
     assert_eq!(requests[1]["path"], "/v1/whoami");
-    assert_eq!(requests[2]["query"]["q"], json!(["wait-fixture"]));
+    assert_eq!(requests[2]["query"]["words"], json!(["wait-fixture"]));
     assert_eq!(provider.requests().len(), 1);
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
