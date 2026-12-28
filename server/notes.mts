@@ -97,8 +97,6 @@ export class Notes extends NotesIndex {
   declare snapshotTimer: NodeJS.Timeout | undefined;
   declare sweepSoon: NodeJS.Timeout | null | undefined;
   declare ready: Promise<void>;
-  /* Called after every change of the index (changed()). */
-  declare onChange: (() => void)[];
   private skippedNames = 0;
   /* The version of each buffer whose text the index has. */
   private indexed = new WeakMap<SBuf, number>();
@@ -117,7 +115,6 @@ export class Notes extends NotesIndex {
     this.sweeping = null; this.sweepTimer = null; this.broadcastTimer = null;
     this.startup = { total: 0, parsed: 0, reused: 0, buffers: 0, ms: 0 };
     this.watcher = null; this.recursiveWatch = false;
-    this.onChange = [];
   }
 
   /* ---------- grammar and Scheme ---------- */
@@ -207,7 +204,6 @@ export class Notes extends NotesIndex {
   changed() {
     super.changed(); this.dirty = true;
     try { this.L.set('notes-generation', this.gen); } catch (e) { /* the variable is defined by notes-syntax.scm */ }
-    for (const f of this.onChange) f();
     if (!this.broadcastTimer) this.broadcastTimer = setTimeout(() => {
       this.broadcastTimer = null;
       const msg = { t: 'notes', gen: this.gen };

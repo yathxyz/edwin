@@ -2489,7 +2489,7 @@ interface EdSyncApi {
   shutdown(): void;
   call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown; frame?: EdFrame | null; cancel?: EdPromptCancel }): Promise<EdServerReply>;
   waitForQueuedEdits(b: EdBuffer): boolean | Promise<boolean | 'timeout'>;
-  /* FN is called on EV: 'state' with the new state, 'welcome' on receipt, 'tasks' when a task changed in brain. The result removes it. */
+  /* FN is called on EV: 'state' with the new state, 'welcome' on receipt. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;
   save(b: EdBuffer | string): Promise<EdServerReply>;
   openInNewDirectory(name: string): Promise<EdBuffer>;

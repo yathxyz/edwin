@@ -141,7 +141,7 @@ export type ClientKind = 'frame' | 'cli' | 'web';
 
 /* The result object of call (§7.4): a value, or the error of a condition; msg is the echo area, out the
    output port. */
-export interface Condition { condition: string; report: string; restarts: unknown[]; backtrace: string[]; currentBody?: string; unknownOutcome?: true; status?: number; review?: number }
+export interface Condition { condition: string; report: string; restarts: unknown[]; backtrace: string[]; unknownOutcome?: true }
 export type CallResult =
   | { value: unknown; error?: never; msg?: string; out?: string }
   | { error: Condition; value?: never; msg?: string; out?: string };
@@ -218,14 +218,12 @@ export interface DisplayMsg {
 export interface ImageMsg { t: 'image'; gen: number; forms: string[] }
 export interface VarMsg { t: 'var'; name: string; value: unknown }
 export interface NotesMsg { t: 'notes'; gen: number }
-/* A task changed in brain (brain.mts, brain-tasks-follow): that one did, and nothing of which or how. */
-export interface TasksMsg { t: 'tasks' }
 export interface AskMsg { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown; preview?: string }
 export interface SchemeOutputMsg { t: 'scheme-output'; rid: string; text: string }
 // `rid` correlates an RPC when there is one. `stop` correlates notifications, not authority.
 export interface SchemeStopMsg { t: 'scheme-stop'; evaluation: string; rid?: string; stopped: boolean; loc: SchemeLocation | null; buf: string; stop: string }
 export type SchemeSourceMsg = { t: 'scheme-source'; loc: SchemeLocation; checked: true; frame?: number }
   | { t: 'scheme-definition'; loc: SchemeLocation };
-export type ServerMessage = WelcomeMsg | BootstrapInitMsg | BootstrapReadyMsg | ErrorMsg | PingMsg | PongMsg | ResultMsg | OpenedMsg | SnapMsg | ChunkMsg | MetaMsg | MovedMsg | KilledMsg | AckMsg | EditsMsg | SelOutMsg | EchoMsg | DisplayMsg | ImageMsg | VarMsg | NotesMsg | TasksMsg | AskMsg | SchemeOutputMsg | SchemeStopMsg | SchemeSourceMsg;
+export type ServerMessage = WelcomeMsg | BootstrapInitMsg | BootstrapReadyMsg | ErrorMsg | PingMsg | PongMsg | ResultMsg | OpenedMsg | SnapMsg | ChunkMsg | MetaMsg | MovedMsg | KilledMsg | AckMsg | EditsMsg | SelOutMsg | EchoMsg | DisplayMsg | ImageMsg | VarMsg | NotesMsg | AskMsg | SchemeOutputMsg | SchemeStopMsg | SchemeSourceMsg;
 /* What Client.send takes: a §7 message, or a module's own (sample.text, …). */
 export type OutMessage = ServerMessage | WireMessage;
