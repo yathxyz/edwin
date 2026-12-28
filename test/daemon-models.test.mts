@@ -22,7 +22,7 @@ const DAEMON = process.env.EDWIN_DAEMON || '', EXTRA = process.env.EDWIND_CONFIG
 if (!DAEMON || !EXTRA) throw new Error('EDWIN_DAEMON (edwin-daemon) and EDWIND_CONFIG_EXTRA (the module\'s fragment) must be set; the edwin-daemon-models check sets them');
 const FRAGMENT = JSON.parse(fs.readFileSync(EXTRA, 'utf8'));
 /* Distinctive bytes, one per credential the fragment names; the whole run is scanned for them. */
-const KEYS: Record<string, string> = { 'anthropic-api-key': 'sk-test-' + randomBytes(12).toString('hex'), 'brain-read-token': 'brain-' + randomBytes(12).toString('hex') };
+const KEYS: Record<string, string> = { 'anthropic-api-key': 'sk-test-' + randomBytes(12).toString('hex'), 'brain-key': 'brain-' + randomBytes(12).toString('hex') };
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 interface User { home: string; run: string; sock: string; creds: string; secrets: string; env: NodeJS.ProcessEnv }
@@ -110,14 +110,14 @@ test('no form and no frame request gets a credential\'s bytes', async () => {
     `(begin (find-file ${q}) (buffer-string))`,
     `(begin (find-file "leak.md") (buffer-string))`,
     `(credential "anthropic-api-key")`,
-    `(credential "brain-read-token")`,
+    `(credential "brain-key")`,
     `(gptel-backend-info)`,
     `(model-backends)`,
   ];
   const out: string[] = [];
   for (const form of forms) { const r = await s.form(form); out.push(form + ' => ' + JSON.stringify(r)); }
   assert.match(out[0], /Cannot open file/, 'load: no such file, as far as Scheme can tell');
-  assert.match(out[7], /no credential named/, 'brain\'s token is no handle Scheme can name');
+  assert.match(out[7], /no credential named/, 'brain\'s key is no handle Scheme can name');
   assert.equal((await s.form('(credential-available? (credential "anthropic-api-key"))')).value, '#t');
   /* The symlink by its absolute path is refused as its target is; by its notes-relative id it escapes the notes. */
   for (const [id, code] of [[key, 'refused_path'], [path.join(u.home, 'notes/leak.md'), 'refused_path'], ['leak.md', 'bad_id']]) {
