@@ -566,20 +566,17 @@ notes. Use `RET` to visit a projected note's source file instead. The open and d
 read one page (up to 200 tasks each); the recent sections show up to 20 items each. If an
 installed CLI refuses a query, the section shows the error and keeps its previous rows.
 
-**Legacy transport.** Browser frames and desktop clients attached by SSH still use the daemon's
-existing `brain.readCredential`, `brain.taskCredential` and `brain.notesCredential` settings.
+**Through edwind.** Browser frames and desktop clients attached by SSH use the daemon's key: `brain` in its
+`edit.json` is `{url, credential, noteTags}`, in NixOS `services.edwind.brain.{url, keyFile, noteTags}`.
 SSH edwind supplies Scheme config and image entries; those must not start programs on the desktop.
-For a local daemon, `(set! brain-program #f)` selects its static credentials for data commands.
-If the default `brain` is missing, an attached desktop also tries the old daemon path. A custom
-executable that is missing, a sign-in failure, a timeout or a refusal does not switch credentials.
-The note projector is unchanged.
+For a local daemon, `(set! brain-program #f)` selects its key for data commands.
+If the default `brain` is missing, an attached desktop also tries the daemon. A custom
+executable that is missing, a sign-in failure, a timeout or a refusal does not switch keys.
 
 **CLI gaps.** `search` and `recent` replace title completion; they don't offer the daemon's
 partial-title/alias ranking or matching path annotations. `tasks` has no offset, so the CLI
 open-task list shows up to 200 rows and marks a full page. `changes --json` does not return
 the cursor on an empty response, so CLI agendas refresh with `r` or after an Edwin write.
-Title/alias completion, task pagination and pushed agenda updates remain available on the
-legacy transport.
 
 ## Host-supplied folds
 

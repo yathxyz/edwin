@@ -66,11 +66,13 @@ full review does not fit the review budget.
 
 ## Enable Brain explicitly
 
-In standalone desktop Edwin, set `BRAIN_URL` and `BRAIN_TOKEN_FILE`, the file
-with the token of your agents: these tools never use your own sign-in. An attached frame can also use its owner's configured Brain adapter.
+In standalone desktop Edwin, set `brain` in `edit.json`: `{"url": "https://brain.example", "credential":
+"brain-key", "noteTags": []}`. The credential is the name of a file under `CREDENTIALS_DIRECTORY` with the key of
+your agents: these tools never use your own sign-in. An attached frame uses the `brain` of its edwind, which has the same
+fields. A saved note gets the tag `note` and those in `noteTags`.
 Paste this after the example above. It adds **search only**. Every search shows the
-separate Brain recipient and the query in `ai-review-tool`. To also offer creation of
-held memory notes, replace
+separate Brain recipient, the key's name and what it can see, and the query in `ai-review-tool`. To also offer to save
+memory notes, replace
 `(list (car (ai-brain-tools)))` with `(ai-brain-tools)`; each note needs its own
 approval. Do not offer these tools to an unattended timer: no frame means no
 service request.
