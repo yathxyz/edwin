@@ -22,6 +22,14 @@ export class FakeAgentHub {
   busy = false;
   /** The next fork starts, but its answer is lost. */
   losing = false;
+  /** How starts with a first prompt are answered: the next ones in turn, then as Workbench does when all goes well. LOST
+      starts the agent and gives no answer, DOWN gives none and starts nothing, HELD waits for release(). */
+  answers: ('lost' | 'down' | 'held' | { status: number; body: Json })[] = [];
+  /** A Workbench from before starts with a first prompt: it knows neither `text` nor `key`. */
+  old = false;
+  release: () => void = () => {};
+  /** The sessions started with a first prompt, by the key of the request, with what was asked for. */
+  begun = new Map<string, { sid: string; asked: string }>();
   get forks() { return [...this.sessions.keys()].filter(sid => sid.startsWith('fork_')); }
   journals = new Map<string, Json[]>();
   calls: { method: string; path: string; body: Json | undefined }[] = [];
@@ -59,6 +67,24 @@ export class FakeAgentHub {
     if (ev.e === 'permission' || ev.e === 'elicitation') s.acp.pending.push({ req: ev.seq, kind: ev.e, title: ev.toolCall?.title || ev.request?.message || '' });
     if (ev.e.endsWith('_resolved')) s.acp.pending = s.acp.pending.filter((p: Json) => p.req !== ev.req);
     this.emit('session', s); return ev;
+  }
+  private async begin(body: Json, reply: (status: number, body: unknown) => void, res: http.ServerResponse) {
+    if (typeof body.text !== 'string' || !body.text.trim() || Buffer.byteLength(body.text) > 65536) return reply(400, { code: 'bad_request', error: 'text must be 1 to 65536 bytes and not blank' });
+    if (typeof body.key !== 'string' || !body.key || body.sid !== undefined) return reply(400, { code: 'bad_request', error: 'text and key go together, without a sid' });
+    const how = this.answers.shift(), asked = JSON.stringify(body);
+    if (how === 'down') { res.destroy(); return; }
+    if (typeof how === 'object') return reply(how.status, how.body);
+    if (how === 'held') await new Promise<void>(resolve => { this.release = resolve; });
+    const before = this.begun.get(body.key);
+    if (before && before.asked !== asked) return reply(409, { code: 'id_conflict', error: 'the key was used for another request' });
+    const sid = before?.sid ?? 'api_begun' + (this.begun.size + 1);
+    if (!before) {
+      this.begun.set(body.key, { sid, asked });
+      this.add(sid, [{ seq: 1, e: 'prompt', prompt: [{ type: 'text', text: body.text }] }]);
+      const s = this.sessions.get(sid)!; Object.assign(s, { host: body.host || 'test', cwd: body.cwd }); Object.assign(s.acp, { agent: body.agent, title: body.text.split('\n')[0] }); this.emit('session', s);
+    }
+    if (how === 'lost') { res.destroy(); return; }
+    return reply(before ? 200 : 201, { sid, session: this.sessions.get(sid), configErrors: [] });
   }
   async handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const reply = (status: number, body: unknown) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
@@ -116,7 +142,9 @@ export class FakeAgentHub {
       if (query) return badQuery();
       if (method === 'GET') return reply(200, { host: 'test', sessions: [...this.sessions.values()] });
       if (method !== 'POST') return notFound();
-      if (!body) return badBody();
+      const fields = ['agent', 'host', 'cwd', 'config', 'worktree', 'task', 'policy', 'sid', ...(this.old ? [] : ['text', 'key'])];
+      if (!body || Object.keys(body).some(k => !fields.includes(k))) return badBody();
+      if (body.text !== undefined || body.key !== undefined) return this.begin(body, reply, res);
       const sid = 'api_' + (this.sessions.size + 1), s = this.add(sid);
       Object.assign(s, { host: body.host || 'test', cwd: body.cwd }); s.acp.agent = body.agent;
       return reply(201, { sid, session: s });

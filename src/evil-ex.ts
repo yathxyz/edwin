@@ -272,7 +272,7 @@ async function exExecute(line: string, discard?: EdKeyboardDiscard) {
     } else if (e && takesNoLines(e.cmd)) signal('user-error', 'E481: No range allowed');
     else {
       // Above the first line, where the command can put text there.
-      if (lines[1] === 0 && L.prop(e?.cmd, 'evil-ex-line-0')) bang = true;
+      if (Math.max(...lines) === 0 && L.prop(e?.cmd, 'evil-ex-line-0')) bang = true;
       lines = checked(lines);
     }
   }

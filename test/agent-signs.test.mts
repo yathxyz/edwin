@@ -2,7 +2,7 @@
 // made-up events on a clock the test sets, in both evaluators.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { refused, setup } from './agent-list-frame.mts';
+import { after, refused, setup } from './agent-list-frame.mts';
 
 const BEAT = 1000 / 12, T0 = 1_800_000_000_000;
 const tail = (...events: [number, string][]) => events.map(([s, kind]) => ({ at: T0 + s * 1000, kind, text: 'private words' }));
@@ -135,10 +135,14 @@ for (const mode of ['direct', 'gen'] as const) {
     const height = (r: ReturnType<typeof rows>) => Math.max(...Array.from({ length: 80 }, (_, x) => r.reduce((n, row) => n + Math.max(0, ' ▁▂▃▄▅▆▇█'.indexOf(row.text[x])), 0)));
     const calmest = Math.max(...[0, 1, 2, 3, 4].map(n => height(rows(n))));
     ev(s, '(define drawn 0) (define the-draw agent-tree-draw!) (define (agent-tree-draw! x) (set! drawn (+ drawn 1)) (the-draw x))');
+    rows(1);   // looked at in the beat in which it comes
     s.fake.report('o_a', { title: 'a', ...working([-60, 'prompt'], [0, 'tool_start'], [0, 'tool_end']) }); await told(s);
     const rough = [1, 1.2, 1.4, 1.6].map(rows);
     assert.ok(Math.max(...rough.map(height)) > calmest + 2, 'rough where something came'); assert.equal(rough[0][0].next, 2); assert.equal(rows(5)[0].next, 4);
     assert.equal(ev(s, 'drawn'), 0, 'the list is not drawn for it');
+    // Wider within the same beat, it has water for every column.
+    s.L.evalText('(define the-room sea--room) (define (sea--room) (+ 20 (the-room)))'); ev(s, '(agent-sea-lines sea--keys)');
+    assert.equal(rows(5)[2].text.length, 100); s.L.evalText('(define sea--room the-room)'); ev(s, '(agent-sea-lines sea--keys)'); assert.equal(rows(5)[2].text.length, 80);
     // Point stays on its agent when the sea goes and comes, and the sea comes into view.
     s.point(s.at('b1')); const b = s.list(), column = b.pt - s.Ed.lineStartB(b, s.at('b1'));
     assert.equal(ev(s, '(ag-id (agent-sessions--at-point))'), 'o_b1');
@@ -168,5 +172,43 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(boats().length, 30);
     s.size.cols = 43; s.Ed.display.input(s.E.frame, { type: 'resize' }); await s.settle();
     assert.equal(boats().length, 21); assert.equal(boats().replace(/·/g, '').length, 20);
+  });
+
+  test(`${mode}: in a session a light runs over the row at work, and up the branch of a helper that works; what is over stands still`, async t => {
+    const id = { host: 'test', harness: 'claude', sessionId: 'one' }, top = { ...id, key: 'test/claude/one', title: 'top' }, sub = { ...id, key: 'test/claude/one/a_1', title: 'sub', parent: 'o_a' };
+    const s = await setup(t, mode, hub => {
+      const tree = hub.report('o_a', { ...top, ...working([-30, 'prompt'], [-20, 'tool_start']) });
+      tree.head = { ...tree.head, name: 'top', state: 'running', trail: [] };
+      tree.you('Water the 🌱 garden'); tree.says('I look first.'); tree.tool('Bash', 'npm run water');
+      hub.report('o_a/a_1'); hub.observed.delete('o_a/a_1'); hub.report('o_sub', { ...sub, ...working([-30, 'prompt']) });
+    }, 160), tree = s.fake.trees.get('o_a')!;
+    after(t, () => { s.L.evalText('(set! run-with-timer (lambda args #f))'); for (const b of [...s.E.buffers]) if (/^\*(?:Session|Entry)/.test(b.name)) s.Ed.retireOwnedBuffer(b, () => true); });
+    begin(s); await s.open(); s.point(s.at('top')); s.Ed.feedKey('RET', true, undefined, true); for (let i = 0; i < 6; i++) await s.settle();
+    ev(s, '(if session--timer (cancel-timer session--timer))');
+    const spans = () => Array.from<any, string>(s.E.current.textProperties?.get('motion') ?? [], m => s.E.current.text.slice(m.s, m.e));   // any: the frame's spans
+    const poll = async () => { ev(s, '(session--beat)'); for (let i = 0; i < 6; i++) await s.settle(); };
+    const lit = (at: number) => { const v = ev(s, `(let ((f (get-text-property ${s.E.current.textProperties.get('motion')[0].s + 1} 'motion))) (set! f-now f) (f-now ${beat(at)} #t))`); return Array.from<any>(s.L.arr(v.cdr)).filter(p => p.cdr && /^motion/.test(p.cdr.name)).map(p => p.car + ':' + p.cdr.name.slice(7)).join(' '); }; // any: Scheme pairs
+    ev(s, '(define f-now #f)');
+    assert.deepEqual(spans(), ['npm run water'], 'the call that runs, not the prompt above it');
+    assert.notEqual(lit(0), lit(.5)); assert.match(lit(.5) + lit(1), /think-5/); assert.doesNotMatch(lit(.5), /run/);
+    s.fake.report('o_a', { ...top, ...working([-20, 'tool_start'], [3, 'tool_end']) }); clock(s, 3); s.fake.trees.set('o_a', tree); await told(s);
+    assert.match(lit(3.5), /run-5/, 'an event is bright'); assert.equal(ev(s, `(car (f-now ${Math.ceil(beat(3) / 72) * 72 + 50} #t))`), 3, 'it rests between, but looks for the next event');
+    // Nothing runs now, but the agent is at work: a long thought.
+    tree.result(tree.rows.length, 'wet'); await poll();
+    assert.match(s.E.current.text, /\n {2}At work\n$/); assert.deepEqual(spans(), ['At work']);
+    const here = () => s.E.current.text.split('\n')[s.Ed.lineNoB(s.E.current, s.E.current.pt) - 1].trim();
+    s.Ed.feedKey('G', true, undefined, true); await s.settle(); assert.equal(here(), 'Run   npm run water', 'it is no entry to stop at');
+    tree.tool('Read', 'beds.txt', 'three'); tree.tool('Bash', 'npm run rake'); await poll();
+    assert.equal(here(), 'Run   npm run rake ◩ running', 'who stands at the end stays there');
+    tree.result(tree.rows.length, 'raked'); await poll(); assert.equal(here(), 'Run   npm run rake'); assert.deepEqual(spans(), ['At work']);
+    // A helper at work moves on its branch, and nothing above it does.
+    const call = tree.tool('Agent', 'Count the beds'); tree.helper(call, 'a_1', { says: 'Count the beds' }); await poll();
+    assert.match(s.E.current.text, /├─ Helper Count the beds ◩ running\n$/); assert.deepEqual(spans(), ['├─', '◩'], 'its sign breathes, also while it says nothing');
+    s.fake.report('o_sub', { ...sub, ...working([5, 'tool_start']) }); clock(s, 5); await told(s);
+    assert.equal(lit(5 + 2.5 / 12), '┣:run-5 ━:run-4');
+    ev(s, "(set! motion-moves? #f)"); assert.equal(String(ev(s, `(car (f-now ${beat(6)} #f))`)), 'false');
+    // It is over.
+    Object.assign(tree.head, { state: 'done' }); tree.result(call, 'Three'); Object.assign(tree.workers[0], { state: 'done', tick: ++tree.tick }); await poll();
+    assert.deepEqual(spans(), []); assert.doesNotMatch(s.E.current.text, /At work|running/);
   });
 }

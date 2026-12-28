@@ -65,6 +65,8 @@ test('# is the last file and % this one in a file argument, with modifiers; \\# 
   for (const [text, want] of [['A', 'A\nx\r\ny'], ['A\nB\n', 'A\nx\r\ny\r\nB\n']]) {
     const c = open(`reads-${text.length}.txt`, text); await type(':r crlf\n'); assert.equal(c.text, want, E.echo); Ed.markSaved(c); Ed.setWindowBuffer(two);
   }
+  // A file of one empty line gives one, also after a last line without a break.
+  writeFileSync(at('empty-line'), '\n'); const bare = open('bare.txt', 'A'); await type(':r empty-line\n'); assert.equal(bare.text, 'A\n\n', E.echo); Ed.markSaved(bare); Ed.setWindowBuffer(two);
   await type(':r none.txt\n'); assert.match(E.echo, /^E484/); assert.equal(two.text, 'two\n');
   // A page has no file name, but # by itself shows it.
   const page = Ed.getBufferCreate('a page'); Ed.setWindowBuffer(page); Ed.setWindowBuffer(two);

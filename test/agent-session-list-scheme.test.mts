@@ -183,6 +183,12 @@ for (const mode of ['direct', 'gen'] as const) {
     const old = s.fake.sessions.get(sid)!, next = { ...structuredClone(old), createdAt: old.createdAt + 1 }; s.fake.sessions.set(sid, next); s.owner.event('session', next); await s.settle();
   };
 
+  test(`${mode}: the ages go on only while the list is in a window`, async t => {
+    const s = await start(t, fill), goes = () => s.L.evalText('(if agent-sessions--timer #t #f)');
+    assert.equal(goes(), true); await s.run('(switch-to-buffer "*scratch*")'); await beat(s); assert.equal(goes(), false);
+    await s.open(); assert.equal(goes(), true);
+  });
+
   test(`${mode}: P and RET in the peek mean the agent it shows, wherever point is; one that left the list or was replaced is no more to act on`, async t => {
     const s = await start(t, hub => { fill(hub); run(hub.add('hub-one'), ago(5), { cwd: '/home/mira/garden' }); run(hub.add('hub-two'), ago(6), { cwd: '/home/mira/garden' }); });
     const enter = () => { s.Ed.selectWindow(s.Ed.windowList().find((w: Json) => w.buffer.name === '*Agent Peek*')); };

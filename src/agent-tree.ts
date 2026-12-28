@@ -1,6 +1,6 @@
 /* An agent's history and the messages sent to it, for scm/agent-tree.scm. Scheme names an agent only by an opaque
    handle: a session list ROW, or an AGENT that came with a page of history. It gets bounded plain data and lays it out. */
-globalThis.Ed.installAgentTree = function (steer, send) {
+globalThis.Ed.installAgentTree = function (steer, send, begin) {
 'use strict';
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
 Ed.installAgentSurface();
@@ -46,7 +46,7 @@ function pageOf(page: Wire, a: Agent): SchemeValue {
   if (page.stale === true) return intern('stale');
   const nodes = (xs: unknown) => objects(xs).map(n => node(n, a.id));
   if (Array.isArray(page.hits)) return [text(page.revision), number(page.total), objects(page.hits).filter(h => object(h.node)).map(h =>
-    [node(h.node as Wire, a.id), line(h.line), object(h.turn) ? some(h.turn.summary) : false]), page.more === true];
+    [node(h.node as Wire, a.id), line(h.line), object(h.turn) ? some(h.turn.summary) : false]), page.more === true, number(page.next), number(page.until)];
   const head = object(page.agent) ? page.agent : {};
   const trail = objects(head.trail).filter(s => typeof s.observed === 'string').map(s => new L.Pair(line(s.name), agent(s.observed as string, typeof s.agent === 'string' ? s.agent : undefined, line(s.name))));
   return [text(page.revision), number(page.total), number(page.target), nodes(page.nodes), nodes(page.ancestors),
@@ -64,7 +64,8 @@ function entryOf(e: Wire, a: Agent): SchemeValue {
   for (const k of ['purpose', 'command', 'query', 'text', 'task']) if (typeof e[k] === 'string') out.push([k, whole(e[k])]);
   for (const k of ['from', 'to']) if (number(e[k]) !== false) out.push([k, number(e[k])]);
   if (e.next) out.push(['more', true]);
-  if (Array.isArray(e.args)) out.push(['args', L.listOf(e.args.filter(Array.isArray).map(p => new L.Pair(line(p[0]), whole(p[1]))))]);
+  // An argument that is off says nothing; the raw entry has it.
+  if (Array.isArray(e.args)) out.push(['args', L.listOf(e.args.filter(p => Array.isArray(p) && p[1] !== 'false').map(p => new L.Pair(line(p[0]), whole(p[1]))))]);
   if (Array.isArray(e.changes)) out.push(['changes', L.listOf(objects(e.changes).map(c => [line(c.path), intern(line(c.how)), some(c.was), whole(c.diff)]))]);
   if (object(e.output)) out.push(['output', [whole(e.output.text), number(e.output.exit), number(e.output.seconds), !!e.output.next]]);
   if (Array.isArray(e.workers)) out.push(['workers', L.listOf(objects(e.workers).map(w => node(w, a.id)))]);
@@ -106,7 +107,7 @@ async function read(a: Agent, q: SchemeValue): Promise<SchemeValue> {
   return [r.steerable === true, some(r.reason), L.listOf(objects(r.messages).slice(-64).map(receipt))];
 }
 const PAGE = '#(REVISION TOTAL TARGET NODES ANCESTORS #(NAME TYPE STATE DOING TRAIL HARNESS CAN DID LACKS) RESET? NOTICE), TRAIL a list of (NAME . AGENT), CAN of (WHAT . #t or why not), LACKS of (WHAT . WHY)';
-Ed.blockingEditorPrimitive('agent-read', 'AGENT QUERY', `A page of AGENT's history for QUERY, an alist of the tree route's fields: ${PAGE}. With find, #(REVISION TOTAL HITS MORE?), each hit #(NODE LINE TURN). stale when the transcript was replaced since the page a revision names. With entry, every word of that entry as an alist of its fields; whole takes in the rest of a very long one. With context, what agent-read-context gives. QUERY messages gives #(REACHABLE? REASON RECEIPTS).`,
+Ed.blockingEditorPrimitive('agent-read', 'AGENT QUERY', `A page of AGENT's history for QUERY, an alist of the tree route's fields: ${PAGE}. With find, #(REVISION TOTAL HITS MORE? NEXT UNTIL), each hit #(NODE LINE TURN); with in all it looks in every word, NEXT goes into after for the rest, and UNTIL is the time it came to when that took too long. stale when the transcript was replaced since the page a revision names. With entry, every word of that entry as an alist of its fields; whole takes in the rest of a very long one. With context, what agent-read-context gives. QUERY messages gives #(REACHABLE? REASON RECEIPTS).`,
   async ([x, q]) => read(agentOf(x), q));
 L.D('agent-read-later', 'AGENT QUERY FN', 'As agent-read, without waiting: FN gets the answer between commands or while a prompt waits, or a string saying why there is none. Returns a thunk that forgets it.', ([x, q, fn]: SchemeValue[]) => {
   const a = agentOf(x); return later(() => read(a, q), fn);
@@ -129,6 +130,17 @@ function later(answers: () => Promise<SchemeValue>, fn: SchemeValue): SchemeValu
   })();
   return () => { wanted = false; return false; };
 }
+L.D('agent-start-changes-later', 'HOST FOLDER FN', 'Ask Git, without waiting, how many files of the project of FOLDER are not as in its last commit, new ones too: FN gets, as with agent-read-later, the number, the symbol none when FOLDER is in no Git repository, or #f when that cannot be known here, as when this is not the machine HOST.', ([x, y, fn]: SchemeValue[]) => {
+  const host = L.S.str(x), folder = L.S.str(y);
+  return later(async () => {
+    if (!Ed.proc.available() || (await Ed.proc.run(['uname', '-n'], { timeout: 5000, maxBytes: 1024 })).out.trim() !== host) return false;
+    if (Ed.host.files?.tree?.entry(folder)?.kind !== 'dir') return false;
+    const repo = Vc.repo(folder, 'git');
+    if (!repo) return intern('none');
+    const r = await Vc.run(repo, ['status', '--porcelain', '-z', '--untracked-files=all', '--no-renames'], { timeout: 20000, maxBytes: 4 << 20 });
+    return r.code === 0 && !r.truncated && !r.timedOut && r.out.split('\0').length - 1;
+  }, fn);
+});
 const words = (field: 'body' | 'raw') => async ([x, revision, id]: SchemeValue[]) => {
   const a = agentOf(x);
   return await api().call('agent-tree-text', [a.id, { agent: a.agent, [field]: number(id), revision: L.S.str(revision, 'agent-read-text') }]) as string;
@@ -148,12 +160,14 @@ L.D('agent-same?', 'A B', 'Whether A and B are the same agent.', ([a, b]: Scheme
 
 /* ---------- writing to an agent ---------- */
 /* A message is written in a buffer of its own below the window it was asked for in. The host keeps who it is for, so
-   nothing can send its text elsewhere, and what was not sent, for the next time. */
-interface Letter { to: Agent; from: EdWindow | null; fork?: { node: string; revision: string; after: string } }
+   nothing can send its text elsewhere, and what was not sent, for the next time. START is what a new agent is started
+   with, whose task is written; TO then only names it. */
+interface Letter { to: Agent; from: EdWindow | null; fork?: { node: string; revision: string; after: string }; start?: Wire }
+const NEW: Agent = { id: '', name: 'a new agent', __print: () => '#<agent>' };
 const letters = new Map<EdBuffer, Letter>(), drafts = new Map<string, string>();
 /* The addresses a message is on its way to: C-g ends the wait for the answer, not the message. */
 const sending = new Set<string>();
-const address = ({ to, fork }: Pick<Letter, 'to' | 'fork'>) => JSON.stringify([to.id, to.agent, fork?.node]);
+const address = ({ to, fork, start }: Pick<Letter, 'to' | 'fork' | 'start'>) => JSON.stringify([to.id, to.agent, fork?.node, start]);
 const letter = (): Letter => letters.get(E.current) ?? signal('user-error', 'No message is being written here') as never;
 function leave(b: EdBuffer, l: Letter) {
   const w = Ed.windowList().find(w => w.buffer === b), here = w === E.sel;
@@ -166,34 +180,48 @@ if (steer) {
   Ed.defineMinorMode({ name: 'agent-message-mode', lighter: ' Message: C-c C-c sends, C-c C-k drops', pretty: 'Agent message', doc: 'The keys of a buffer a message to an agent is written in: C-c C-c or ZZ sends it, C-c C-k or ZQ drops it. Closing its window keeps it for the next time.' });
   L.D('agent-compose', 'AGENT &optional FORK', 'Write a message to AGENT in a window below, starting from what was not sent to it the last time. With FORK, #(NODE REVISION AFTER DRAFT), write the first prompt of a new session after the entry whose key is NODE.', ([x, f]: SchemeValue[]) => {
     const a = agentOf(x), given = f ? L.S.vec(f, 'agent-compose') : undefined;
-    const fork = given && { node: L.S.str(given[0], 'agent-compose'), revision: L.S.str(given[1], 'agent-compose'), after: line(given[2]) }, to = address({ to: a, fork });
+    const fork = given && { node: L.S.str(given[0], 'agent-compose'), revision: L.S.str(given[1], 'agent-compose'), after: line(given[2]) };
     mailbox(a);
+    write({ to: a, from: null, fork }, fork ? `Fork after: ${cut(fork.after, 60).trim()}` : `Message to ${cut(a.name, 60).trim()}`, given ? L.S.str(given[3], 'agent-compose') : '');
+    return false;
+  });
+  L.D('agent-start-compose', 'AGENT HOST FOLDER MODE TEXT INSTEAD', 'Write the task of a new agent in a window below, from TEXT on, after what was written there and not sent, unless that has TEXT already; the others are as for agent-start-send. It is sent as a message is.', ([agent, host, cwd, mode, text, instead]: SchemeValue[]) => {
+    const [name, on, folder, task] = [agent, host, cwd, text].map(x => L.S.str(x)), optional = (x: SchemeValue) => (L.truthy(x) ? L.S.str(x) : undefined);
+    const b = write({ to: NEW, from: null, start: { agent: name, host: on, cwd: folder, mode: optional(mode), instead: optional(instead) } }, `Task for ${cut(line(name), 20)} in ${cut(line(folder), 60)}`, task);
+    if (!b.text.includes(task)) { b.text = b.text.trim() ? `${b.text}\n\n${task}` : task; b.pt = b.rope.length; }
+    return false;
+  });
+  /* The buffer that L is written in, in a window: what it held or was kept, else DRAFT. */
+  function write(l: Letter, name: string, draft: string): EdBuffer {
+    const to = address(l);
     let b = [...letters].find(([b, l]) => Ed.bufferLive(b) && address(l) === to)?.[0];
     if (!b) {
-      b = Ed.newFileBuffer(String(L.call('generate-new-buffer-name', [fork ? `*Fork after: ${cut(fork.after, 60).trim()}*` : `*Message to ${cut(a.name, 60).trim()}*`])));
-      const kept = drafts.get(to) ?? (given ? L.S.str(given[3], 'agent-compose') : '');
+      b = Ed.newFileBuffer(String(L.call('generate-new-buffer-name', [`*${name}*`])));
+      const kept = drafts.get(to) ?? draft;
       drafts.delete(to); // This buffer has it now; what it holds when it is killed is the next one.
       b.rope.reset(kept); b.pt = kept.length;
       Ed.registerBuffer(b); Ed.switchMajorMode(b, 'markdown-mode');
       Ed.makeLocal(b, 'agent-message-enabled'); b.locals!.set('agent-message-enabled', true);
-      letters.set(b, { to: a, from: E.sel, fork });
     }
     const shown = Ed.windowList().find(w => w.buffer === b);
-    if (!shown) letters.get(b)!.from = E.sel;
+    const before = letters.get(b), from = shown && before ? before.from : E.sel;
+    if (before && !l.start) before.from = from; else letters.set(b, { ...l, from });
     const w = shown ?? Ed.splitWindow(E.sel, 'below');
     if (!shown) { w.popup = true; Ed.setWindowBuffer(b, w); }
     Ed.selectWindow(w);
     if (E.evil) globalThis.EvilCore.enterInsert(b, 1, false);
     Ed.scheduleRender();
-    return false;
-  });
-  Ed.blockingEditorPrimitive('agent-compose-send', '', 'Send the message written in the selected buffer to its agent: at once when a device key asked for it here with nothing changed since, else after a fresh y. Then its window closes, unless what is written there is no longer what was sent. Returns #(AGENT RECEIPT), of a fork (AGENT . PROBLEMS), the new session and which of its settings failed, or #f when declined.', async () => {
+    return b;
+  }
+  Ed.blockingEditorPrimitive('agent-compose-send', '', 'Send the message written in the selected buffer to its agent: at once when a device key asked for it here with nothing changed since, else after a fresh y. Then its window closes, unless what is written there is no longer what was sent. Returns #(AGENT RECEIPT), of a fork (AGENT . PROBLEMS), the new session and which of its settings failed, of the task of a new agent the key of its start, or #f when declined.', async () => {
     const l = letter(), b = E.current, key = Ed.takeFreshKey(), frame = api().inFrame(), { ver, text: said } = b;
     const to = address(l), free = () => { if (sending.has(to)) signal('user-error', 'The message before this one is still on its way; nothing more was sent'); };
     free();
     if (!said.trim()) return signal('user-error', 'Nothing to send');
     const same = () => { frame(); free(); if (b.ver !== ver || letters.get(b) !== l) signal('user-error', 'The message changed; nothing was sent'); };
-    if (key?.buffer !== b || key.ver !== ver) { if (!await Ed.yesOrNo(l.fork ? `Start a new session after ${cut(l.fork.after, 60)}?` : `Send this message to ${l.to.name}?`, same, true)) return false; same(); }
+    if (key?.buffer !== b || key.ver !== ver) { if (!await Ed.yesOrNo(l.start ? `Start ${line(l.start.agent)} on ${line(l.start.host)} in ${line(l.start.cwd)}, ${l.start.mode === undefined ? 'with its own settings' : `mode ${line(l.start.mode)}`}, with this task?` : l.fork ? `Start a new session after ${cut(l.fork.after, 60)}?` : `Send this message to ${l.to.name}?`, same, true)) return false; same(); }
+    // Its task is safe with the start: its line in the list says what comes of it.
+    if (l.start) { letters.delete(b); leave(b, l); return begin({ ...l.start, text: said.trim() }); }
     sending.add(to);
     const reply = await (l.fork ? send('agent-fork', [mailbox(l.to), { node: l.fork.node, revision: l.fork.revision, text: said.trim() }]) : send('agent-message', [mailbox(l.to), said.trim()])).finally(() => { sending.delete(to); }) as Wire;
     // Meanwhile the text may have been changed, or its window closed and opened again: only what was sent goes.

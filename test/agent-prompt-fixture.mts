@@ -106,7 +106,7 @@ export async function promptFrame(mode: 'direct' | 'gen', fake: FakeAgentHub, st
   };
   const settle = async () => { for (let i = 0; i < 3; i++) { await Ed.whenIdle(); await new Promise(r => setTimeout(r, 0)); } };
   const stop = async () => { await prompts.stop(); owner.stop(); };
-  return { Ed, L, E, owner, commands, calls, store, settle, stop, call: async (cmd: string, args: unknown[] = []): Promise<any> => commands.get(cmd)!(args) }; // any: wire results
+  return { Ed, L, E, Vc: (ctx as Runtime).Vc, owner, commands, calls, store, settle, stop, call: async (cmd: string, args: unknown[] = []): Promise<any> => commands.get(cmd)!(args) }; // any: wire results
 }
 
 /* Evaluate EXPR in a cooperative command, as a key binding would run it: its value, or its condition's report thrown. */

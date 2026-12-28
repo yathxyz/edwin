@@ -77,10 +77,10 @@ for (const mode of ['direct', 'gen'] as const) {
     const s = await open(t, mode, (tree, hub) => { work(tree); more(tree, hub); }), tree = s.fake.trees.get('o_x')!;
     assert.match(s.text(), /▸ 09:00 Look at the other pages\n {5}5s Interrupted\n {8}1 command, 1 helper\n\n▾ 09:00 Go on ◩ running\n▾ I go on\.\n {4}Run {3}npm run build ◩ running$/);
     await s.go('Look at the other'); await s.press('TAB');
-    assert.match(s.text(), /▾ 09:00 Look at the other pages\n {2}Thought Which pages are there\?\n▾ A helper looks\.\n▸ {3}Helper Look at every page ◩ running\n {4}Run {3}sleep 100 stopped\n {2}Interrupted\n/);
+    assert.match(s.text(), /▾ 09:00 Look at the other pages\n {2}Thought Which pages are there\?\n▾ A helper looks\.\n▸ {3}├─ Helper Look at every page ◩ running\n {4}Run {3}sleep 100 stopped\n {2}Interrupted\n/);
     assert.match(s.reader(), /\n\nInterrupted$/);
     await s.go('Look at every page'); assert.match(s.reader(), /^Helper {2}Look at every page\n09:00 · running\n\nLook at every page\n\nTAB in the list shows what it did\.$/);
-    await s.press('TAB'); assert.match(s.text(), /▾ {3}Helper Look at every page ◩ running\n {6}Run {3}ls\n {6}There are two\.\n/);
+    await s.press('TAB'); assert.match(s.text(), /▾ {3}├─ Helper Look at every page ◩ running\n {6}Run {3}ls\n {6}There are two\.\n/);
     await s.go('sleep 100'); assert.equal(s.reader(), 'Run\n09:00 · stopped\n\n$ sleep 100');
     await s.go('Make the header'); await s.press('TAB'); await s.go('Compacted'); assert.match(s.reader(), /What was said so far, in short$/);
     await s.press('G'); assert.equal(s.here(), 'Run   npm run build ◩ running');
@@ -155,6 +155,38 @@ for (const mode of ['direct', 'gen'] as const) {
     await s.press('<cmd:session-show-7>'); assert.match(s.E.current.name, /^\*Session/);
     const old = await open(t, mode, tree => { work(tree); tree.old = true; });
     assert.match(old.E.current.name, /^\*Agent Page work/); assert.deepEqual(old.shown().length, 1);
+  });
+
+  test(`${mode}: a search looks in every word, and reads only the prompts with something in them`, async t => {
+    const day = (everyWord: boolean) => (tree: FakeTree) => {
+      tree.everyWord = everyWord;
+      for (let i = 1; i <= 90; i++) { tree.you(`Prompt ${i}`); for (let j = 1; j <= 60; j++) tree.tool('Bash', `call ${i} ${j}`, i === 7 && j === 9 ? `${'x\n'.repeat(9000)}a pinecone lay there\n${'y\n'.repeat(9000)}` : 'ok'); tree.says(`Done ${i}`); }
+    };
+    const s = await open(t, mode, day(true)), request = s.owner.request; let pages = 0, searches = 0;
+    s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('around=')) pages++; if (a[1].includes('in=all')) searches++; return request(...a); };
+    await s.press('/', ...'pinecone', 'RET');
+    assert.match(s.text(), /^\/ pinecone · 1 of \d+ entries, under 1 prompt/); assert.doesNotMatch(s.text(), /only the/); assert.match(s.text(), /call 7 9|a pinecone lay there/); assert.ok(pages <= 2, `${pages} pages`); assert.ok(searches <= 8, `${searches} searches`);
+    assert.equal(s.L.evalText('(around-word "…in the morning and shade at noon. quincunx" 35 44)'), '…in the morning and shade at noon. quincunx', 'what fits is not shortened');
+    await s.press('ESC', '/', ...'nowhere', 'RET'); assert.match(s.buffer('Session').text, /nothing matches/); assert.ok(pages <= 2, 'and what is not there needs no reading');
+    const old = await open(t, mode, day(false)); await old.press('/', ...'Done 3', 'RET'); for (let i = 0; i < 9; i++) await old.settle();
+    assert.match(old.text(), /Done 3$/m, 'a Workbench that cannot look for it: all is read here'); assert.match(old.text().replace(/\s+/g, ' '), /under 18 prompts; of long texts only the beginning was searched/);
+    await old.press('ESC', '/', ...'is:run', 'RET'); for (let i = 0; i < 9; i++) await old.settle(); assert.match(old.text(), /of \d+ entries/); assert.doesNotMatch(old.text(), /beginning/, 'no such words where only a filter is asked for');
+    await old.press('ESC', '/', ...'pinecone', 'RET'); for (let i = 0; i < 9; i++) await old.settle(); assert.match(old.text(), /nothing matches in what is here; of\s+long\s+texts that is the beginning/);
+  });
+
+  test(`${mode}: a word far in a long message is shown under it, a helper's row is not taken for one of the session, and a prompt that could not be read is asked for again`, async t => {
+    const s = await open(t, mode, (tree, hub) => {
+      tree.you('Start'); const call = tree.tool('Agent', 'Look around'); tree.helper(call, 'a_1', { says: 'Look around' });
+      const sub = hub.report('o_x/a_1', { title: 'helper' }); sub.you('Look around'); for (let i = 0; i < 9; i++) sub.tool('Bash', `inner ${i}`, 'ok');
+      tree.says(`${'long words '.repeat(200)}\nthen a pinecone fell, long ago\n${'and more '.repeat(200)}`); tree.you('And now?'); tree.says('Nothing.');
+      for (let i = 0; i < 90; i++) { tree.you(`Prompt ${i}`); for (let j = 0; j < 60; j++) tree.tool('Bash', `call ${i} ${j}`, i === 30 && j === 3 ? `${'x\n'.repeat(9000)}a thistle` : 'ok'); }
+    }), request = s.owner.request;
+    s.L.evalText("(for-each (lambda (n) (when (sn-is? n 'helper) (sn-read-later n))) (vector->list (session-order)))"); await s.settle();
+    await s.press('/', ...'pinecone', 'RET'); assert.match(s.text(), /^\/ pinecone · 1 of/); assert.match(s.text(), /then a pinecone fell/); assert.doesNotMatch(s.text(), /inner/);
+    await s.press('ESC', '/', ...'long pinecone', 'RET'); assert.match(s.text(), /^\/ long pinecone · 1 of/); assert.match(s.text(), /then a pinecone fell/, 'also when another word is at its beginning');
+    let failed = 0; s.owner.request = async (...a: Parameters<typeof request>) => { if (a[1].includes('around=') && !failed++) throw new Error('gone for a moment'); return request(...a); };
+    await s.press('ESC', '/', ...'thistle', 'RET'); for (let i = 0; i < 4; i++) { s.L.evalText('(session--tell! #f)'); await s.settle(); }
+    assert.ok(failed > 1, `${failed} asked`); assert.match(s.text(), /^\/ thistle · 1 of/); assert.match(s.text(), /a thistle/);
   });
 
   test(`${mode}: of a long session only the prompts are read at first, and what is in one when it is opened`, async t => {

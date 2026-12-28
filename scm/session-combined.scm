@@ -25,7 +25,7 @@
     (ss-kept s 'lines (sn-key n) (list width depth fold (sn-busy? n)) (if (sn-busy? n) (floor (/ (current-time) 10)) (sn-tick n))
              (lambda () (if (and (sn-is? n 'turn) (eq? fold 'closed)) (combined--closed n width depth) (panes--lines n width depth fold))))))
 (define (combined--all s width)
-  (let* ((all (sn-children (session-root))) (now (and (pair? all) (last all))) (lines (combined--lines s)))
+  (let* ((all (panes--listed s (sn-children (session-root)))) (now (and (pair? all) (last all))) (lines (combined--lines s)))
     (if (null? all) (list (session-item "empty" 0 #f #f (list (list (dim "Nothing was said here yet")))))
         (append-map (lambda (n) (panes--items s width n 0 (lambda (n) (or (eq? n now) (and (panes--open? n) (not (sn-is? n 'turn))))) lines)) all))))
 
@@ -73,13 +73,45 @@
        (let* ((line (string-trim (car (call-complaint n)))) (error (regexp-match call--error-line line)))
          (car (string-split (if error (cadr error) line) #\space)))))
 
+;;;; What moves: a light over the row the agent is at, and one up the branch of a helper that works (scm/agent-signs.scm)
+(define (combined--busy? i) (and (si-node i) (sn-busy? (si-node i))))
+;; A long thought is no entry yet: then the end of the open prompt says that the agent is at work.
+(define (combined--with-work items)
+  (let ((now (let ((all (sn-children (session-root)))) (and (pair? all) (ss-item-in items (last all))))))
+    (if (and now (combined--busy? now) (eq? (si-fold now) 'open) (not (any (lambda (i) (and (not (eq? i now)) (combined--busy? i) (sn-within? (si-node i) (si-node now)))) items)))
+        (append items (list (session-item "at-work" 1 #f #f (list (list "  " (dim "At work"))))))
+        items)))
+(define (combined--signed s items)
+  (let* ((helpers (filter (lambda (i) (and (combined--busy? i) (sn-is? (si-node i) 'helper))) items))
+         (rows (filter (lambda (i) (or (string=? (si-key i) "at-work") (and (combined--busy? i) (not (memq i helpers))))) items)) (row (and (pair? rows) (last rows)))
+         (row (and row (not (and (si-node row) (any (lambda (h) (sn-within? (si-node h) (si-node row))) helpers))) row)))      ; a helper at work moves for it
+    ;; I with a sign in place of pieces of its first line with words: SIGNS says which, given that line, as (PIECE . FIELD), FIELD
+    ;; a procedure of the work of AGENT that gives a motion field.
+    (define (moves i agent signs)
+      (let ((line (find pair? (si-lines i))) (work (agent-work agent)))
+        (if (not work) i
+            (let ((signs (map (lambda (e)
+                                (let ((p (car e)))
+                                  (cons p (cons (if (pair? p) (car p) p) (ss-kept s 'signs (string-append (si-key i) " " (if (pair? p) (car p) p)) p 0 (lambda () ((cdr e) work)))))))
+                              (begin (require 'agent-signs) (signs line)))))
+              (session-item (si-key i) (si-depth i) (si-node i) (si-fold i) (map (lambda (l) (if (eq? l line) (map (lambda (p) (cond ((assq p signs) => cdr) (else p))) l) l)) (si-lines i)))))))
+    (define (at-work line)
+      (let ((said (find (lambda (p) (not (memq p panes--busy))) (reverse line)))) (list (cons said (lambda (w) (if (pair? said) (motion-glint w (car said) (cdr said)) (motion-glint w said #f)))))))
+    (define (helping line) (list (cons panes--branch (lambda (w) (motion-sap w '() #f))) (cons panes--busy-sign motion-state)))
+    (if (and (null? helpers) (not row)) items
+        (map (lambda (i)
+               (cond ((eq? i row) (moves i (if (si-node i) (sn-agent (si-node i)) (session-agent)) at-work))
+                     ((memq i helpers) (moves i (agent-entry-agent (sn-row (si-node i))) helping))
+                     (else i)))
+             items))))
+
 ;; The levels of the whole list and of the narrowed one are apart.
 (define (combined--layout s width)
   (let ((asks? (search-first--asks? s)))
     (unless (eq? asks? (ss-local s 'narrowed))
       (let ((level (ss-level s))) (ss-level! s (ss-local s 'other-level)) (ss-local! s 'other-level (if asks? level #f)))
       (ss-local! s 'narrowed asks?))
-    (if asks? (combined--narrowed s width) (combined--all s width))))
+    (combined--signed s (if asks? (combined--narrowed s width) (combined--with-work (combined--all s width))))))
 
 ;; A new query is seen itself, with how to get everything back, where there is room for it above the hit.
 (define (combined--moved s n)

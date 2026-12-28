@@ -9,6 +9,7 @@
 ;;;   (motion-state WORK)      1 cell: what the agent is at
 ;;;   (motion-trace WORK)     16 cells: the last half minute, two seconds a cell
 ;;;   (motion-sap WORK BELOW LAST?) 2 cells: the branch before a helper; light runs up it when an event comes
+;;;   (motion-glint WORK TEXT FACE) no cells of its own: TEXT, over which a light runs while the agent works
 
 (define (work-busy? w) (and (memq (work-state w) '(think run)) #t))
 (define signs--faces
@@ -64,6 +65,19 @@
     (list (and on? (any (lambda (e) (let ((log (work-log (cdr e)))) (and (pair? log) (< (- beat (caar log)) far)))) all) 1)
           (part (if last? "╰" "├") (if last? "╰" "┣") 2 all) (part "─" "━" 1 (list (car all))))))
 
+;; The light goes over TEXT slowly every six seconds, and quickly when an event came. It is on no cell for the rest.
+(define (motion-glint w text face)
+  (define cells (list->vector (map string (string->list text)))) (define size (vector-length cells))
+  (define (shown from end) (if (>= from end) '() (let ((part (apply string-append (map (lambda (k) (vector-ref cells k)) (iota (- end from) from))))) (list (if face (cons part face) part)))))
+  (lambda (beat on?)
+    (if (not (and on? (work-busy? w))) (cons #f (shown 0 size))
+        (let* ((log (work-log w)) (age (if (pair? log) (- beat (caar log)) 99)) (quick? (<= 0 age 17)) (at (if quick? age (modulo beat 72))) (way (if quick? 18 48)))
+          (if (>= at way) (cons (min 3 (- 72 at)) (shown 0 size))      ; an event may come before the next round
+              (let* ((head (- (floor (/ (* at (+ size 8)) way)) 4)) (from (max 0 (min size (- head 3)))) (end (max from (min size (+ head 4)))))
+                (cons 1 (append (shown 0 from)
+                                (map (lambda (k) (sign-ink (vector-ref cells k) (if quick? 'run 'think) (- (if quick? 6 5) (abs (- k head))))) (iota (- end from) from))
+                                (shown end size)))))))))
+
 ;;;; The sea: three rows above the list. Every agent that no other started is a boat, and the water is rough where events come.
 (define sea--widest 120)
 (define sea--size 0)                                    ; the columns, 0 for no sea
@@ -76,7 +90,9 @@
   (* 2.25 (+ (work-output w beat) (work-output w (- beat 6)) (work-output w (- beat 12)) (work-output w (- beat 18)))))
 ;; How high the water stands in each cell, in eighths of a row: 9 when it is flat.
 (define (sea--look! beat on?)
-  (unless (and sea--seen (= (car sea--seen) beat) (eq? (cdr sea--seen) on?))
+  ;; At the same beat an agent may have begun to work, or something may have happened.
+  (define now (list beat on? (map (lambda (w) (let ((log (work-log w))) (cons (work-state w) (and (pair? log) (car log))))) (vector->list sea--boats))))
+  (unless (equal? sea--seen now)
     (let* ((boats (if on? (vector->list sea--boats) '())) (forces (map (lambda (w) (sea--force w beat)) boats)) (busy (map work-busy? boats))
            (rough? (any positive? forces)) (any-busy? (any (lambda (b) b) busy)) (heights (make-vector sea--size 9)))
       (when any-busy?
@@ -88,7 +104,7 @@
              (do ((x first (+ x 1)) (slow (- (* .3 first) (* .07 beat) k) (+ slow .3)) (quick (- (* .55 first) (* .34 beat) (* 2 k)) (+ quick .55))) ((= x end))
                (vector-set! heights x (+ (vector-ref heights x) (* (vector-ref sea--swells (- x from)) (+ (* swell (sin slow)) (if (> force 0) (* force (sin quick)) 0)))))))))
        (iota (length boats)) forces busy)
-      (set! sea--seen (cons beat on?)) (set! sea--heights heights) (set! sea--next (cond (rough? 2) (any-busy? 4) (else #f))))))
+      (set! sea--seen now) (set! sea--heights heights) (set! sea--next (cond (rough? 2) (any-busy? 4) (else #f))))))
 (define (sea--row row)                         ; 0 is the top one
   ;; What a cell of this row shows for each height of the water.
   (define waters
@@ -116,12 +132,11 @@
 ;; The lines of the sea with a boat for each of the agents KEYS, for agent-tree-draw!. While they are the same agents, these
 ;; are the same lines, and nothing is written.
 (define (agent-sea-lines keys)
-  (set! sea--seen #f)                          ; an agent may have begun to work since, at the same beat
   (let* ((size (sea--room)) (keys (if (= size 0) '() (sea--gather keys size))))
     (unless (and (= size sea--size) (equal? keys sea--keys))
       (unless (= size sea--size) (set! sea--rows (map sea--row '(0 1 2))))
       (let ((spread (max 3 (* .62 (/ size (max 1 (length keys)))))))
-        (set! sea--size size) (set! sea--keys keys) (set! sea--boats (list->vector (map agent-work keys)))
+        (set! sea--seen #f) (set! sea--size size) (set! sea--keys keys) (set! sea--boats (list->vector (map agent-work keys)))
         (set! sea--wide (floor (* 2 spread)))
         (set! sea--swells (list->vector (map (lambda (d) (exp (- (expt (/ (- d sea--wide) spread) 2)))) (iota (+ 1 (* 2 sea--wide)))))))
       (motion-refresh!))

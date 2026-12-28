@@ -30,12 +30,13 @@
         (append-map (lambda (c) (if (sn-is? c 'turn) (sn-children c) (list c))) kids)
         kids)))
 ;; NODES as they are listed: a thought stands before nearly every call, so it is read with what follows it, and has a line of
-;; its own only where everything is asked for or nothing follows.
+;; its own only where everything is asked for or nothing follows. So has what a harness tells the model before the first prompt.
 (define (panes--listed s nodes)
   (if (eqv? (ss-level s) 3) nodes
-      (let ((others (remove (lambda (c) (sn-is? c 'thought)) nodes))) (if (null? others) nodes others))))
+      (let ((others (remove (lambda (c) (or (sn-is? c 'thought) (and (sn-is? c 'note) (eq? (sn-note c) 'context) (sn-is? (sn-parent c) 'session)))) nodes))) (if (null? others) nodes others))))
 (define (panes--thought n)                    ; what was thought right before N
   (let ((before (and (sn-is? (sn-parent n) 'step) (memq n (reverse (sn-children (sn-parent n))))))) (and before (pair? (cdr before)) (sn-is? (cadr before) 'thought) (cadr before))))
+(define panes--branch (dim "├─"))              ; before a helper
 (define panes--busy-sign (cons "◩" 'session-good))
 (define panes--busy (list " " panes--busy-sign (dim " running")))
 ;; TITLE stands for what N says; the rest of its line stays.
@@ -56,7 +57,7 @@
       ((branch) (let ((prompts (count-of (length (sn-children n)) "prompt" "prompts")))
                   (list (one-line width (append lead (list (cons "Abandoned branch  " 'session-fork))) (if closed? (string-append prompts ": " title) prompts) 'session-dim tail))))
       (else (let ((word (panes--word n)))
-              (list (one-line width (append lead (list (cons (string-append (string-pad-right (car word) (max 5 (string-length (car word)))) " ") (cdr word)))) title 'session-dim tail)))))))
+              (list (one-line width (append lead (if (sn-is? n 'helper) (list panes--branch " ") '()) (list (cons (string-append (string-pad-right (car word) (max 5 (string-length (car word)))) " ") (cdr word)))) title 'session-dim tail)))))))
 (define (panes--open? n) (and (not (sn-is? n 'helper 'branch)) (sn-read? n)))
 (define panes--reading (list (dim "reading …")))
 ;; The rows of N and what is in it. OPEN? tells what is open at first; LINES gives the lines of a node for its width, depth and fold.

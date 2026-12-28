@@ -129,6 +129,59 @@ test('a name defined at a stop keeps its value when the let* goes on to bind', (
   live.end(100);
 });
 
+for (const mode of ['direct', 'gen'] as const) {
+  const at = (S: LiveScheme, stop: Stop, text: string) => S.evalIn(S.read(text), stop.environment);
+
+  test(`${mode}: what is defined at a stop is there at the later stops and in the later environments`, () => {
+    const S = setup(mode);
+    S.evalString("(define (f a) (break) (let* ((x (begin (break) 1)) (y (begin (break) (environment-bound? (the-environment) 'inspection)))) (list x y)))");
+    const live = session(S, '(f 5)', 'into');
+    live.stop();
+    const entry = live.stop();
+    assert.equal(entry.proc, S.gref('f'));
+    live.onThread(() => at(S, entry, '(begin (define early a) (list early))')); entry.step('continue');
+    assert.deepEqual([...live.stop().locals], [['a', 5], ['early', 5]]);
+    const first = live.stop();
+    at(S, first, '(begin (define inspection (+ early 1)) (define-macro (twice x) (list (quote *) 2 x)))');
+    const second = live.stop();
+    assert.equal(at(S, second, '(twice (+ x inspection))'), 14);
+    assert.equal(second.locals.get('inspection'), 6);
+    const end = live.next();
+    assert.equal(end.done && S.write(end.value), '(1 #t)');
+  });
+
+  test(`${mode}: a stop sees a macro as it is there, not as it is defined again after it`, () => {
+    const S = setup(mode), inside = '(begin (define-macro (m) 1) (break) (define-macro (m) 2) (break) (m))';
+    for (const text of [`(let* ((x ${inside})) x)`, `(let ((x 0)) (let ((y 0)) ${inside}))`, `((lambda () ${inside}))`]) {
+      const live = session(S, text);
+      assert.equal(at(S, live.stop(), '(m)'), 1, text);
+      assert.equal(at(S, live.stop(), '(m)'), 2, text);
+      live.end(2);
+    }
+  });
+
+  test(`${mode}: the locals of a stop have no variable that is a macro there`, () => {
+    const S = setup(mode), live = session(S, `(let ((x 1) (y 2))
+      (define-syntax x (syntax-rules () ((_) 3))) (define a (x)) (break) (define x 4) (break) (list a x))`);
+    assert.deepEqual([...live.stop().locals], [['y', 2], ['a', 3]]);
+    assert.deepEqual([...live.stop().locals], [['x', 4], ['y', 2], ['a', 3]]);
+    const end = live.next();
+    assert.equal(end.done && S.write(end.value), '(3 4)');
+  });
+
+  test(`${mode}: a live replay gives the names of a body the same slots without its transformers`, () => {
+    const S = setup(mode);
+    for (const define of ['define-syntax', 'define-macro']) {
+      S.evalString(`(define (f)
+        (let* ((d (begin (${define} none (if #f (begin (define padding #f) #f) (lambda () 0))) 0)) (x 1) (y 2)
+               (e (begin (define-syntax read-x (syntax-rules () ((_) x))) 0)))
+          (list (none) (read-x) y)))`);
+      const end = session(S, '(f)').next();
+      assert.equal(end.done && S.write(end.value), '(0 1 2)');
+    }
+  });
+}
+
 test('unrelated live code does not arm an installed source breakpoint', () => {
   const S = setup();
   S.evalString('(define (armed) (break) 9)');

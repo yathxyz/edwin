@@ -260,7 +260,7 @@ interface SchemeWeakTable extends Map<SchemeValue, SchemeValue> {}
 /* A compile-time scope: names to frame slots, macros, the parent scope. */
 interface SchemeScope {
   parent: SchemeScope | null;
-  /* the names bound before in the same frame, by the same let* */
+  /* the names bound before in the same frame */
   before: SchemeScope | null;
   /* keys are identifiers (symbols and aliases) */
   names: Map<SchemeValue, number>;
@@ -270,9 +270,8 @@ interface SchemeScope {
 }
 /* A macro: syntax-rules (literals, rules) or a procedural transformer. */
 type SchemeMacro =
-  | { kind: 'rules'; marker?: SchemeSym | SchemeAlias; literals: Set<SchemeValue>; rules: [pattern: SchemeValue, template: SchemeValue, repeats?: Map<SchemeValue, (SchemeSym | SchemeAlias)[]>][]; scope: SchemeScope | null; lazy?: undefined; src?: SchemeValue; loc?: SchemePlainLoc }
-  /* LAZY: the compiled transformer expression, evaluated into PROC on first use */
-  | { kind: 'proc'; proc: SchemeValue; lazy?: (env: SchemeValue[] | null) => SchemeValue; src?: SchemeValue; loc?: SchemePlainLoc };
+  | { kind: 'rules'; marker?: SchemeSym | SchemeAlias; literals: Set<SchemeValue>; rules: [pattern: SchemeValue, template: SchemeValue, repeats?: Map<SchemeValue, (SchemeSym | SchemeAlias)[]>][]; scope: SchemeScope | null; src?: SchemeValue; loc?: SchemePlainLoc }
+  | { kind: 'proc'; proc: SchemeValue; src?: SchemeValue; loc?: SchemePlainLoc };
 /* An object the editor gives Scheme: prints itself, names its type for the predicates. */
 interface SchemeForeign {
   __print(): string;
@@ -1886,8 +1885,9 @@ interface EdApi {
   installAgentSessions(steer: boolean): void;
   installAgentTranscript(steer: boolean): void;
   installAgentPrompts(steer: boolean): void;
-  /* SEND reaches the owner with a written message, which agentSessions.call and rpc refuse */
-  installAgentTree(steer: boolean, send: (cmd: string, args: unknown[]) => Promise<unknown>): void;
+  /* SEND reaches the owner with a written message, which agentSessions.call and rpc refuse; BEGIN starts an agent and
+     returns the key of that start */
+  installAgentTree(steer: boolean, send: (cmd: string, args: unknown[]) => Promise<unknown>, begin: (start: Record<string, unknown>) => string): void;
   installAgentSurface(): void;
   /* SHOW empties B's surface and puts B in MODE */
   /** A session Workbench knows by ID, for agent-tree-open; there once a hub is set up. */

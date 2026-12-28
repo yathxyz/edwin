@@ -83,7 +83,7 @@ const FIELDS: Record<string, (x: unknown) => boolean> = {
 };
 function recordOf(given: Json): Json {
   const r: Json = Object.fromEntries(Object.entries(given).filter(([k, v]) => !Object.hasOwn(FIELDS, k) || FIELDS[k](v)));
-  if (r.acp?.pending !== undefined) r.acp = { ...r.acp, pending: Array.isArray(r.acp.pending) ? r.acp.pending.filter(plain) : [] };
+  if (r.acp?.pending !== undefined) r.acp = { ...r.acp, pending: Array.isArray(r.acp.pending) ? r.acp.pending.filter((p: unknown) => plain(p) && Number.isSafeInteger(p.req)) : [] };
   return r;
 }
 // The tree route's query, as Workbench reads it: a field not listed here is refused before anything is sent.
@@ -92,7 +92,7 @@ const TREE_FIELDS: Record<string, RegExp> = {
   agent: /^[A-Za-z0-9_-]{1,128}$/, around: NUMBER, node: /^[^\x00-\x1f\x7f]{1,600}$/, children: NUMBER, after: NUMBER, context: NUMBER,
   jump: /^(?:first|last|message|question|error|edit)$/, from: NUMBER, direction: /^(?:next|prev)$/,
   since: REVISION, body: NUMBER, raw: NUMBER, revision: REVISION, offset: NUMBER,
-  limit: NUMBER, find: /^[^\x00-\x1f\x7f]{0,200}$/, kind: /^(?:you|agent|error|edit)$/,
+  limit: NUMBER, find: /^[^\x00-\x1f\x7f]{0,200}$/, kind: /^(?:you|agent|error|edit)$/, in: /^all$/,
   entry: NUMBER, field: /^(?:text|output)$/,
 };
 const TREE_BODY = 4 * 1024 * 1024;
@@ -101,6 +101,10 @@ const REQUEST_TIMEOUT = 45000, SNAPSHOT_TIMEOUT = 40000;
 const READ_WAITERS = 64, REGISTRY_LIMIT = 1024, EPOCH_READS = 3;
 const REGISTRY_FULL = 'Agent hub registry exceeds the 1024-record limit';
 const SSE_OVERSIZE = 'Agent hub SSE event exceeds the 1 MiB limit';
+/* A start waits for the agent's setup, its options and a checkout. An unanswered one is asked for again, after STEP and then
+   twice as long each time up to 30 s, until ALL is over. */
+const START_TIMES = { call: 300000, step: 1000, all: 600000 }, STARTS = 64;
+const TOO_OLD = 'This Workbench cannot start an agent with a task yet; nothing was started';
 const retryDelay = (attempt: number) => Math.min(5000, 250 * 2 ** Math.min(attempt, 5));
 interface Turns { active: number; waiters: (() => void)[] }
 /** Run READ as one of the few at a time that TURNS allows: each may hold a whole response. */
@@ -195,6 +199,11 @@ const unref = (timer: ReturnType<typeof setTimeout>) => {
   const handle: unknown = timer;
   if (typeof handle === 'object' && handle !== null && 'unref' in handle && typeof handle.unref === 'function') handle.unref();
 };
+/** A new agent asked for with TEXT as its first prompt. KEY names the request at the hub, so however often it is sent, one
+    agent starts. STATE is starting, then started and, once its session has a row, listed; or failed, which is final for
+    KEY; or unknown, when the hub gave no answer in time. OPEN is whether it was sent and may have acted. */
+type Start = { key: string; agent: string; host: string; cwd: string; mode?: string; text: string;
+  state: 'starting' | 'started' | 'listed' | 'failed' | 'unknown'; why: string; open: boolean; sid?: string; timer?: ReturnType<typeof setTimeout> };
 type SessionView = { opening: number; opened: boolean };
 export class AgentSessionOwner<Published = void> implements AgentBackend {
   readonly requestBodyLimit = 1024 * 1024;
@@ -227,6 +236,8 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   /** The job listing each open transcript's running turn: the prompt that started it and how to end the job. */
   private turns = new Map<string, { key: string; end: () => void }>();
   announced = new Set<string>();
+  readonly startTimes = { ...START_TIMES };
+  private starts = new Map<string, Start>();
   facts = new Map<string, { epoch: number; head: number; model: string }>();
   factReads = new Map<string, Promise<void>>();
   hubStatus = 'unknown';
@@ -289,7 +300,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     }
     return `${this.config.url}/v1/${route}`;
   }
-  async request(method: AgentMethod, route: string, body?: unknown, beforeDispatch?: () => void, dispatched?: () => void): Promise<Json> {
+  async request(method: AgentMethod, route: string, body?: unknown, beforeDispatch?: () => void, dispatched?: () => void, timeoutMs = REQUEST_TIMEOUT): Promise<Json> {
     const url = this.apiURL(method, route);
     if (this.stopped) throw new Error('Agent sessions are stopped');
     const token = this.token(), generation = this.generation;
@@ -301,7 +312,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     let op: HttpOperation | undefined, deadline: ReturnType<typeof setTimeout> | undefined;
     try {
       beforeDispatch?.(); // Persist intent only after all local preflight checks pass.
-      op = this.host.http.open(url, method, headers, data, { stream: false, timeoutMs: REQUEST_TIMEOUT, maxBytes: RESPONSE_LIMIT });
+      op = this.host.http.open(url, method, headers, data, { stream: false, timeoutMs, maxBytes: RESPONSE_LIMIT });
       dispatched?.();
       this.requests.add(op);
       const reply = op.response.then(async res => {
@@ -315,7 +326,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
         return { status: res.status, text: chunks.join('') };
       });
       const { status, text } = await Promise.race([reply, new Promise<never>((_, reject) => {
-        deadline = setTimeout(() => reject(new Error('Agent hub request deadline exceeded; a write may already have acted')), REQUEST_TIMEOUT);
+        deadline = setTimeout(() => reject(new Error('Agent hub request deadline exceeded; a write may already have acted')), timeoutMs);
       })]);
       if (generation !== this.generation) throw new Error('Agent hub configuration changed during the request');
       this.host.debug?.(method, status);
@@ -573,14 +584,20 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
      the rows and the peek. */
   private linked() {
     const known = this.known(), sessions = new Map([...this.lost, ...known.sessions]), reports = new Map<string, Json>();
-    const joined = (o: Json) => { const s = sessions.get(o.wbSession); return !!s && s.host === o.host; };
+    const joined = (o: Json) => { const s = sessions.get(o.wbSession); return !!s && isText(s.host) && s.host === o.host; };
     for (const o of known.observed.values()) if (joined(o)) reports.set(o.wbSession, o);
     return { known, sessions, reports, joined };
   }
   /* Hub sessions joined with what was reported about them, then the sessions only reported. PARENT is the row key of
-     the agent that started this one: s:SID or o:ID. OBSERVED is the reported id of a session the hub runs. */
+     the agent that started this one: s:SID or o:ID. OBSERVED is the reported id of a session the hub runs. HELPER is
+     ID/AGENT for the helper AGENT, as the tree calls it, of the reported session ID. */
   rows(): Json[] {
     const { known, sessions, reports, joined } = this.linked(), observed = known.observed, rows: Json[] = [];
+    const ids = new Map([...observed.values()].map(o => [o.key, o.id]));
+    const helper = (o: Json): string | undefined => {
+      const top = `${o.host}/${o.harness}/${o.sessionId}`;
+      return typeof o.key === 'string' && o.key.startsWith(top + '/') && ids.has(top) ? `${ids.get(top)}/${o.key.slice(top.length + 1)}` : undefined;
+    };
     const parent = (o: Json | undefined): string | undefined => {
       if (typeof o?.parent !== 'string') return undefined;
       const p = observed.get(o.parent);
@@ -593,7 +610,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
         model: label(modelName(o?.model) || modelName(facts && facts.epoch === s.createdAt ? facts.model : '') ||
           modelName(transcript && transcript.epoch === s.createdAt ? modelOf(transcript.controls().configOptions) : '')) });
     }
-    for (const o of observed.values()) if (!joined(o)) rows.push({ ...rowOf(standing(undefined, o), undefined, o), observedId: o.id, parent: parent(o), model: label(modelName(o.model)) });
+    for (const o of observed.values()) if (!joined(o)) rows.push({ ...rowOf(standing(undefined, o), undefined, o), observedId: o.id, parent: parent(o), helper: helper(o), model: label(modelName(o.model)) });
     return rows;
   }
   /** What the list has no room for of the session SID of the hub, as made at EPOCH, or else of the reported one ID. Only reads. */
@@ -643,7 +660,75 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   }
   async drawList(valid: () => boolean) {
     const status = this.status === 'connected' ? `${this.status} (hub ${this.hubStatus})` : this.status;
-    await this.publish(LIST, 'special-mode', '', { agentRows: { status, rows: this.rows() } }, valid);
+    await this.publish(LIST, 'special-mode', '', { agentRows: { status, rows: this.rows(), ...(this.config?.steer ? { offers: this.offers(), starts: this.startsShown() } : {}) } }, valid);
+  }
+  /** The agents the hub can start, each with its host, those of the hub's own host first, and whether it works there in a copy of
+      the project: on the hub's own host, unless the hub says that it does not. */
+  private offers(): Json[] {
+    return [this.info, ...(Array.isArray(this.info?.hosts) ? this.info.hosts : [])].flatMap((h: Json) =>
+      (Array.isArray(h?.agents) ? h.agents : []).filter((a: Json) => isText(a?.name) && isText(h.host ?? h.name)).map((a: Json) => ({ agent: a.name, host: h.host ?? h.name, copies: h === this.info && h.clones !== false }))).slice(0, 64);
+  }
+  private startsShown(): Json[] {
+    const { sessions } = this.linked();
+    for (const s of this.starts.values()) if (s.state === 'started' && sessions.has(s.sid!)) s.state = 'listed';
+    return [...this.starts.values()].map(({ key, state, why, sid, text }) => ({ key, state, why: why.slice(0, 1024), sid, text: label(text) }));
+  }
+  /** Start an agent with TEXT as its first prompt; it goes on whoever asked is still there or not. The same KEY again changes
+      nothing. INSTEAD is a start that did not come about and that this one replaces. */
+  launch({ key, agent, host, cwd, mode, text, instead }: Json) {
+    if (typeof key !== 'string' || !/^[A-Za-z0-9-]{16,128}$/.test(key) || ![agent, host, cwd].every(x => typeof x === 'string' && x) || mode !== undefined && typeof mode !== 'string')
+      throw new Error('A start takes a key, an agent, a host and a folder');
+    if (typeof text !== 'string' || !text.trim() || byteLength(text) > 65536) throw new Error('A task is 1 to 65536 bytes and not blank');
+    if (this.starts.has(key)) return;
+    const over = [...this.starts.values()].filter(s => s.state === 'listed');
+    if (this.starts.size - over.length >= STARTS) throw new Error(`Nothing was started: ${STARTS} starts before this one have not come about; forget some of them`);
+    if (this.starts.size >= 2 * STARTS) this.starts.delete(over[0].key);
+    if (typeof instead === 'string' && this.starts.get(instead)?.state === 'failed') this.starts.delete(instead);
+    const s: Start = { key, agent, host, cwd, mode, text, state: 'starting', why: '', open: false };
+    this.starts.set(key, s); void this.carry(s);
+  }
+  private startOf(key: unknown): Start {
+    const s = this.starts.get(String(key));
+    if (!s) throw new Error('That start is no longer known');
+    return s;
+  }
+  /** Ask again for a start of which nothing is known, under its key. */
+  relaunch(key: unknown) { const s = this.startOf(key); if (s.state === 'unknown') void this.carry(s); }
+  /** What was asked for, to be changed and asked for anew. */
+  startText(key: unknown): Json { const { agent, host, cwd, mode, text } = this.startOf(key); return { agent, host, cwd, mode, text }; }
+  /** Take the line of a start away. That ends nothing at the hub. */
+  forgetStart(key: unknown) {
+    if (this.startOf(key).state === 'starting') throw new Error('The hub is still asked to start it');
+    this.starts.delete(String(key)); this.redrawList();
+  }
+  private async carry(s: Start) {
+    const { call, step, all } = this.startTimes, until = Date.now() + all, { agent, host, cwd, mode, text, key } = s;
+    const settle = (state: Start['state'], why: string) => {
+      s.state = state; s.why = why; this.redrawList();
+      if (state === 'failed' || state === 'unknown') this.host.notify('error', `${state === 'failed' ? 'The new agent did not start' : 'Whether the new agent started is not known'}: ${why}`);
+    };
+    s.state = 'starting'; s.why = ''; this.redrawList();
+    for (let attempt = 0; ; attempt++) {
+      const open = s.open;
+      try {
+        const reply = await this.request('POST', 'sessions', { agent, host, cwd, ...(mode ? { config: { mode } } : {}), text, key }, undefined, () => { s.open = true; }, call);
+        s.sid = sidOf(reply?.sid); s.text = label(text); return settle('started', '');
+      } catch (e) {
+        if (this.stopped) return;
+        const why = line(this.cleanDiagnostic(String(e?.message || e))).slice(0, 1024), status = e?.status;
+        // One that was sent before may have acted, whatever keeps this one from being heard.
+        const unsure = status === undefined ? s.open : status === 503 || status === 504 || status === 409 && e.code === 'busy' || open && (status === 401 || status === 403);
+        if (!unsure) {
+          s.open = false;
+          // Such a Workbench knows no `text` and refuses a body with a field that it does not know.
+          return settle('failed', status === 400 && /(?:^|: )bad body$/.test(why) ? TOO_OLD : why);
+        }
+        if (Date.now() >= until) return settle('unknown', why);
+        s.why = `No answer yet, asked again: ${why}`; this.redrawList();
+      }
+      await new Promise<void>(resolve => { s.timer = setTimeout(resolve, Math.min(30000, step * 2 ** Math.min(attempt, 10))); unref(s.timer); });
+      if (this.stopped) return;
+    }
   }
   async list() {
     this.token();
@@ -657,8 +742,10 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     if (!liveRegistry && sessions.status === 'rejected' && observed.status === 'rejected') throw sessions.reason;
     // A snapshot begun or updated during this listing is newer, even before its ready event.
     if (!this.streamActive && revision === this.registryRevision) {
-      this.sessions = new Map((sessions.status === 'fulfilled' ? sessions.value.sessions || [] : []).map((s: Json) => [s.sid, s]));
-      this.observed = new Map((observed.status === 'fulfilled' ? observed.value.sessions || [] : []).map((s: Json) => [s.id, s]));
+      // The one that did not come stays as it was known last.
+      const known = this.known();
+      this.sessions = sessions.status === 'fulfilled' ? new Map(sessions.value.sessions.map((s: Json) => [s.sid, s])) : known.sessions;
+      this.observed = observed.status === 'fulfilled' ? new Map(observed.value.sessions.map((s: Json) => [s.id, s])) : known.observed;
       if (sessions.status === 'rejected' || observed.status === 'rejected') this.status = 'partial — hub or observed registry unavailable';
     }
     this.listOpened = true;
@@ -745,7 +832,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
     view.opening++;
     const valid = () => this.views.get(id) === view;
     try {
-      let s = await this.request('GET', 'sessions/' + sid);
+      let s = recordOf(await this.request('GET', 'sessions/' + sid));
       if (!valid()) throw new Error('Agent view was closed; reopen it');
       const current = this.known().sessions.get(sid);
       if (registered && !current && revision !== this.registryRevision) throw new Error('Agent session was removed; refresh the sessions list');
@@ -939,6 +1026,7 @@ export class AgentSessionOwner<Published = void> implements AgentBackend {
   stop() {
     if (this.stopped) return;
     this.stopped = true; this.generation++; clearTimeout(this.reconnect);
+    for (const s of this.starts.values()) clearTimeout(s.timer);
     for (const sid of this.turns.keys()) this.turn(sid);
     for (const queue of [this.retries, this.factRetries]) for (const sid of queue.keys()) this.clearRetry(queue, sid);
     for (const req of this.requests) this.cancelHttp(req);
@@ -973,6 +1061,10 @@ export function installAgentSessionCommands<Published>(hub: AgentSessionOwner<Pu
   if (hub.config?.steer) {
     cmd('agent-message', a => hub.message(a[0], a[1]));
     cmd('agent-fork', a => hub.fork(a[0], a[1]));
+    cmd('agent-start', a => hub.launch(a[0]));
+    cmd('agent-start-again', a => hub.relaunch(a[0]));
+    cmd('agent-start-text', a => hub.startText(a[0]));
+    cmd('agent-start-forget', a => hub.forgetStart(a[0]));
     cmd('agent-session-start', async a => { const r = await hub.request('POST', 'sessions', a[0]); return hub.open(r.sid); });
     const action = (name: string, send: (session: string, epoch: number, body: Json) => Promise<Json>, validate?: (body: Json) => void) =>
       cmd('agent-session-' + name, async ([id, body]) => {

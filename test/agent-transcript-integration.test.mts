@@ -136,7 +136,8 @@ test('scrollback pin overflow withdraws already published pending controls from 
   await backend.open(sid);
   assert.deepEqual(sb.ed.agentLocals.agentSession.pending.map((p: { req: number }) => p.req), [1]);
   session.acp.headSeq++;
-  session.acp.pending = Array.from({ length: 32769 }, (_, i) => ({ req: i + 1, kind: 'permission' }));
+  backend.sessions.get(sid)!.acp.headSeq = session.acp.headSeq;
+  backend.sessions.get(sid)!.acp.pending = Array.from({ length: 32769 }, (_, i) => ({ req: i + 1, kind: 'permission' }));
   await assert.rejects(backend.replay(sid), /limit.*32768.*pending/);
   assert.deepEqual(backend.snapshot(sid).pending, []);
   assert.equal(updates.length, 1, 'publish the cleared metadata even though the replay failed');

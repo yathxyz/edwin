@@ -136,11 +136,13 @@
 (define agent-sessions--whole (make-string-hash-table))      ; the groups and agents of which all that is over is shown
 (define agent-sessions--all? #f)                             ; or everywhere (e)
 (define agent-sessions--filter "")
+(define agent-sessions--filters '("s:" "a:" "n:" "o:"))        ; what a word begins with that looks at one thing only
+(define agent-start--now #f)                                 ; #(AGENT HOST FOLDER MODE) while the task of a new agent is typed
 (define (agent-sessions--by) (string->symbol (kept-value "agent-sessions-by" "folder")))
 (define (agent-sessions--toggle! table key) (if (hash-table-ref/default table key #f) (hash-table-delete! table key) (hash-table-set! table key #t)))
 ;; A folder as one reads it: ~ for a home.
-(define (agent-sessions--folder r)
-  (agent-sessions--some (regexp-replace (regexp "^(/home/[^/]+|/Users/[^/]+|/root)(?=/|$)") (ag-folder r) "~") (ag-project r) "No folder"))
+(define (agent-sessions--home folder) (regexp-replace (regexp "^(/home/[^/]+|/Users/[^/]+|/root)(?=/|$)") folder "~"))
+(define (agent-sessions--folder r) (agent-sessions--some (agent-sessions--home (ag-folder r)) (ag-project r) "No folder"))
 (define agent-sessions--states '((0 . "Needs you") (1 . "Finished, for you to read") (2 . "Working") (3 . "Completed")))
 (define (agent-sessions--group-name t) (if (eq? (agent-sessions--by) 'state) (cdr (assv (at-rank t) agent-sessions--states)) (agent-sessions--folder (at-record t))))
 ;; The TREES, in order, in groups: a list of (NAME TREE ...).
@@ -158,7 +160,7 @@
 ;; (LATER RAIL ...): the keys of those of the same agent below it, and for each agent above, the nearest first, whether
 ;; its own branch goes on down.
 (define agent-sessions--shown '())
-(define (agent-sessions--blocks trees heading kept)
+(define (agent-sessions--blocks trees heading starts kept)
   (let ((out '()) (match? (agent-sessions--matcher agent-sessions--filter)) (filter? (not (string=? agent-sessions--filter ""))))
     (define (emit! key what indent hidden branch) (set! out (cons (vector key what indent hidden branch) out)))
     (define (text! key indent hidden . pieces) (emit! key (list (cons (make-string indent #\space) pieces)) indent hidden #f))
@@ -191,6 +193,7 @@
     ;; The sea is of the first block, so that a window which shows the top goes on to.
     (for-each (lambda (line k) (if (= k 0) (emit! "top" (append (agent-sea-lines (map at-key (remove (lambda (t) (ag-ended? (at-record t))) trees))) (list line)) 0 0 #f) (emit! (format #f "top~a" k) (list line) 0 0 #f)))
               heading (iota (length heading)))
+    (for-each (lambda (s) (emit! (string-append "n:" (as-key s)) (agent-start-lines s (- (agent-tree-columns) 1)) 0 0 #f)) (remove (lambda (s) (eq? (as-state s) 'listed)) starts))
     (let ((groups (agent-sessions--groups (if filter? (filter found? trees) trees))))
       (when (null? groups) (text! "b:" 0 0) (text! "none" 0 0 (agent-sessions--quiet (if filter? "No agent matches" "No agents"))))
       (for-each
@@ -204,6 +207,20 @@
            (some! key (if folded? (filter at-point? (cdr g)) (cdr g)) 0 (if (eq? (agent-sessions--by) 'state) 10 3) #f)))
        groups))
     (reverse out)))
+
+;; A start is #(KEY STATE WHY ROW TEXT), as agent-list-starts gives it; its block is "n:KEY". Its lines are WIDTH wide.
+(agent-sessions--fields (as-key 0) (as-state 1) (as-why 2) (as-row 3) (as-text 4))
+(define (agent-start-lines s width)
+  (define (first sign words face) (list sign " " (cons words face) (agent-sessions--quiet (string-append " · " (agent-clip (as-text s) (max 6 (- width (string-length words) 5)))))))
+  (define (below text) (map (lambda (l) (cons "  " (map (lambda (p) (agent-sessions--quiet (if (pair? p) (car p) p))) l))) (agent-prose text (- width 2) #t)))
+  (case (as-state s)
+    ((failed) (cons (first '("✗" . session-bad) "Not started" 'session-bad) (append (below (as-why s)) (below "a brings the task back, x drops it"))))
+    ((unknown) (cons (first '("✗" . session-bad) "Not known whether it started" 'session-bad)
+                     (append (below (as-why s)) (below "RET asks the hub for the same start again, so that no second agent starts; x drops this line"))))
+    (else (cons (first "◦" (if (eq? (as-state s) 'started) "Started" "Starting") 'session-agent) (if (string=? (as-why s) "") '() (below (as-why s)))))))
+;; The start at point, or #f.
+(define (agent-start--at-point)
+  (let ((key (agent-tree-key))) (find (lambda (s) (equal? (string-append "n:" (as-key s)) key)) (agent-list-starts (agent-list)))))
 
 ;; The branch before a helper, INDENT columns wide: what it is under, and what goes on beside it.
 (define (agent-sessions--branch r indent branch)
@@ -220,12 +237,14 @@
   "Draw the agents of the list BUFFER again, as they are now."
   (require 'agent-signs)
   (with-current-buffer buffer
-    (let* ((lst (agent-list buffer)) (records (vector->list (agent-list-records lst))) (now (real-time)) (width (- (agent-tree-columns) 1)) (kept (agent-tree-key))
+    (let* ((lst (agent-list buffer)) (records (vector->list (agent-list-records lst))) (now (real-time)) (width (- (agent-tree-columns) 1)) (starts (agent-list-starts lst)) (at (agent-tree-key))
+           ;; From the line of a start point goes on to its session, once that has a row.
+           (began (find (lambda (s) (and (equal? (string-append "n:" (as-key s)) at) (find (lambda (r) (equal? (ag-key r) (as-row s))) records))) starts)) (kept (if began (as-row began) at))
            (trees (agent-sessions--forest records)) (numbers (min 6 (fold-left (lambda (n r) (max n (string-length (ag-number r)))) 0 records)))
            (usual (agent-sessions--usual-host records)) (hosts (min 10 (fold-left (lambda (n r) (if (string=? (ag-host r) usual) n (max n (display-string-column (ag-host r))))) 0 records)))
            (shape (list agent-sessions-row agent-sessions-sign agent-sessions-words width numbers usual hosts)) (before agent-sessions--made)
            (counts (agent-sessions--counts trees records)) (heading (agent-sessions-heading (car counts) (cadr counts) (caddr counts) (agent-list-status lst) agent-sessions--filter))
-           (blocks (agent-sessions--blocks trees heading kept)) (made (make-string-hash-table)))
+           (blocks (agent-sessions--blocks trees heading starts kept)) (made (make-string-hash-table)))
       (unless (equal? shape agent-sessions--shape) (set! agent-sessions--shape shape) (set! before (make-string-hash-table)))
       (agent-tree-draw!
        (map (lambda (b)
@@ -238,9 +257,11 @@
       (set! agent-sessions--made made) (set! agent-sessions--shown blocks)
       ;; The first agent once there is one; from one that is gone from here to what it was under, else to its group.
       (when (member kept '(#f "none")) (let ((first (find (lambda (b) (vector? (vector-ref b 1))) blocks))) (when first (agent-sessions--go! (vector-ref first 0)))))
+      (when began (agent-sessions--go! kept))
       (unless (or (not kept) (equal? kept (agent-tree-key)) (agent-tree-span kept)) (agent-sessions--go-near! kept records trees))
       (agent-sessions--peek-renew! records)
-      (agent-surface-keys! (string-append "Agents by " (symbol->string (agent-sessions--by))) '("SPC peek" "RET open" "/ filter" "? keys"))
+      (if agent-start--now (agent-start--say!)
+          (agent-surface-keys! (string-append "Agents by " (symbol->string (agent-sessions--by))) '("SPC peek" "RET open" "/ filter" "? keys")))
       (agent-sessions--beat-on!)))
   #f)
 (define (agent-sessions--usual-host records)
@@ -296,7 +317,10 @@
   "Open the agent at point: the transcript of a session the hub runs, or the history of any other. A heading folds, and a line that counts what is not shown shows it (RET, l)."
   (interactive)
   (agent-sessions--on-agent
-   (lambda (r) (if r (agent-sessions--open-agent (agent-sessions--row r) (ag-observed? r)) (agent-sessions-toggle))))
+   (lambda (r)
+     (cond (r (agent-sessions--open-agent (agent-sessions--row r) (ag-observed? r)))
+           ((agent-start--at-point) => agent-start--go-on)
+           (else (agent-sessions-toggle)))))
   #f)
 (define-command (agent-sessions-toggle)
   "Open or close the helpers of the agent at point; fold the group whose heading this is; show what a line counts (TAB)."
@@ -357,7 +381,7 @@
 ;; Whether a record has every word of FILTER; s: a: n: o: before a word look only at the state, the harness or kind, the
 ;; name, the host.
 (define (agent-sessions--matcher filter)
-  (let ((words (map (lambda (w) (let ((field (find (lambda (f) (string-prefix? f w)) '("s:" "a:" "n:" "o:")))) (cons field (if field (substring w 2 (string-length w)) w))))
+  (let ((words (map (lambda (w) (let ((field (find (lambda (f) (string-prefix? f w)) agent-sessions--filters))) (cons field (if field (substring w 2 (string-length w)) w))))
                     (remove (lambda (w) (string=? w "")) (string-split (string-downcase filter) #\space)))))
     (lambda (r) (every (lambda (w) (string-contains (agent-sessions--texts r (car w)) (cdr w))) words))))
 (define (agent-sessions--filter! text)
@@ -375,6 +399,16 @@
               (for-each (lambda (name) (hash-table-delete! agent-sessions--folded (string-append "g:" name)) (hash-table-set! agent-sessions--whole (string-append "g:" name) #t))
                         (cons (agent-sessions--folder r) (map cdr agent-sessions--states))))))
       (agent-sessions--redraw!) (agent-sessions--go! key))))
+;; Show in the list BUFFER what TEXT matches: with point on the agent KEY, where it was, if that is one of them, else on the first.
+(define (agent-sessions--narrow! text key buffer)
+  (agent-sessions--filter! text)
+  (with-current-buffer buffer
+    (let ((found (filter-map (lambda (b) (let ((r (vector-ref b 1))) (and (vector? r) ((agent-sessions--matcher text) r) (ag-key r)))) agent-sessions--shown)))
+      (when (pair? found) (agent-sessions--go! (if (member key found) key (car found)))))))
+;; Show again what BEFORE matches, with point on KEY.
+(define (agent-sessions--unnarrow! before key buffer)
+  (agent-sessions--filter! before)
+  (with-current-buffer buffer (when key (agent-sessions--reveal! key))))
 (define-command (agent-sessions-filter)
   "Show only the agents that have every word typed, as you type: in the title, folder, state or what matters now; s:
 state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all again, C-g leaves things as they were (/)."
@@ -382,18 +416,9 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
   (let ((before agent-sessions--filter) (key (agent-tree-key)) (list-buffer (current-buffer)) (done? #f))
     (unwind-protect
      (begin
-       (read-minibuffer-string "Only: " before
-                               (lambda (text)
-                                 (agent-sessions--filter! text)
-                                 (with-current-buffer list-buffer
-                                   ;; On the agent where point was if it is one of them, else on the first.
-                                   (let ((found (filter-map (lambda (b) (let ((r (vector-ref b 1))) (and (vector? r) ((agent-sessions--matcher text) r) (ag-key r)))) agent-sessions--shown)))
-                                     (when (pair? found) (agent-sessions--go! (if (member key found) key (car found)))))))
-                               "agent-filter")
+       (read-minibuffer-string "Only: " before (lambda (text) (agent-sessions--narrow! text key list-buffer)) "agent-filter")
        (set! done? #t))
-     (unless done?
-       (agent-sessions--filter! before)
-       (with-current-buffer list-buffer (when key (agent-sessions--reveal! key))))))
+     (unless done? (agent-sessions--unnarrow! before key list-buffer))))
   #f)
 (define-command (agent-sessions-clear)
   "Take the filter away; point keeps its agent. Without one, close the peek (ESC)."
@@ -500,12 +525,13 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
 (define (agent-sessions--beat-on!) (unless agent-sessions--timer (set! agent-sessions--timer (run-with-timer 5 5 agent-sessions--beat))))
 (define (agent-sessions--beat)
   (let ((b (agent-sessions--buffer)))
-    (cond ((not b) (cancel-timer agent-sessions--timer) (set! agent-sessions--timer #f))
-          ((get-buffer-window b)
-           (agent-sessions-draw! b)
-           (unless agent-sessions--peek-asked (agent-sessions--peek-ask!))))))
+    (if (and b (get-buffer-window b))
+        (begin (agent-sessions-draw! b)
+               (unless agent-sessions--peek-asked (agent-sessions--peek-ask!)))
+        (when agent-sessions--timer (cancel-timer agent-sessions--timer) (set! agent-sessions--timer #f)))))      ; until it is in a window again
 (define (agent-sessions--fit-windows)
   (let ((b (agent-sessions--buffer)))
+    (when (and b (get-buffer-window b)) (agent-sessions--beat-on!))
     (when (and b (get-buffer-window b) (pair? agent-sessions--shape)
                (with-current-buffer b (not (and (= (- (agent-tree-columns) 1) (list-ref agent-sessions--shape 3)) (= (sea--room) sea--size)))))
       (agent-sessions-draw! b)
@@ -552,7 +578,7 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
           ((equal? (car ls) input) i)
           (else (loop (cdr ls) (+ i 1) input)))))
 (define agent-sessions--steering
-  '(agent-session-cancel agent-session-remove agent-session-mode agent-session-config agent-session-quick-prompt))
+  '(agent-session-start agent-session-cancel agent-session-remove agent-session-mode agent-session-config agent-session-quick-prompt))
 (when (bound? 'agent-act)
   (define-command (agent-session-cancel)
     "Cancel the turn of the session shown here, without ending the session (c)."
@@ -592,6 +618,158 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
   (for-each (lambda (binding) (define-key agent-transcript-mode-map (car binding) (cdr binding)))
             '(("c" . agent-session-cancel) ("m" . agent-session-mode) ("o" . agent-session-config)
               ("P" . agent-session-quick-prompt))))
+;;;; A new agent, from one line
+(defvar agent-start-agent 'kept "The agent that a starts: a name such as \"codex\", or kept for the one M-a chose last.")
+(defvar agent-start-mode 'kept "The mode a new agent starts in: the id of one that it has, #f for its own settings, or kept for the one M-r chose last for that agent.")
+(defvar agent-start-folder 'point "The folder of a new agent: a path, or point for the folder of the agent or group at point, else the last one used.")
+;; The modes that can be asked for, as (AGENT WITHOUT (ID . WORDS) ...): WITHOUT says what it does when none is.
+(define agent-start--modes
+  '(("claude" "its own settings"
+     ("default" . "asks before changes") ("acceptEdits" . "edits without asking") ("plan" . "only plans")
+     ("auto" . "decides what to ask") ("bypassPermissions" . "NEVER ASKS"))
+    ("codex" "its own settings"
+     ("read-only" . "asks before changes") ("workspace-write" . "edits in its folder") ("agent" . "a model approves for you") ("agent-full-access" . "NEVER ASKS"))
+    ("omp" "APPROVES EVERYTHING")))
+(define (agent-start--modes-of agent) (let ((m (assoc agent agent-start--modes))) (if m (cddr m) '())))
+(define (agent-start--mode-words agent mode)
+  (cond ((assoc mode (agent-start--modes-of agent)) => cdr) ((assoc agent agent-start--modes) => cadr) (else "its own settings")))
+(define (agent-start--mode-of agent)
+  (let ((mode (if (eq? agent-start-mode 'kept) (kept-value (string-append "agent-start-mode " agent) #f) agent-start-mode)))
+    (and (assoc mode (agent-start--modes-of agent)) mode)))
+;; Of OFFERS the agent chosen last, on HOST where it is there, else the first.
+(define (agent-start--offer offers host)
+  (let ((agent (if (eq? agent-start-agent 'kept) (kept-value "agent-start-agent" "") agent-start-agent)))
+    (define (one agent host) (find (lambda (o) (and (or (not agent) (equal? (vector-ref o 0) agent)) (or (not host) (equal? (vector-ref o 1) host)))) offers))
+    (or (one agent host) (one agent (kept-value "agent-start-host" "")) (one agent #f) (one #f host) (car offers))))
+;; The record whose folder is meant: the one at point, or one of the group whose heading that is.
+(define (agent-start--near)
+  (let ((key (or (agent-tree-key) "")))
+    (find (lambda (r) (and (not (string=? (ag-folder r) "")) (or (equal? (ag-key r) key) (string=? (string-append "g:" (agent-sessions--folder r)) key))))
+          (vector->list (agent-list-records (agent-list))))))
+(define (agent-start--choices)
+  (let* ((near (agent-start--near)) (offers (agent-list-offers (agent-list)))
+         (offer (if (null? offers) (user-error "The hub has not said which agents it can start") (agent-start--offer offers (and near (ag-host near))))))
+    (vector (vector-ref offer 0) (vector-ref offer 1)
+            (cond ((string? agent-start-folder) agent-start-folder) (near (ag-folder near)) (else (kept-value "agent-start-folder" "")))
+            (agent-start--mode-of (vector-ref offer 0)))))
+;; The line has one row, so half of it stays for the task: of a long folder the end is shown.
+(define (agent-start--prompt)
+  (let* ((agent (vector-ref agent-start--now 0)) (host (vector-ref agent-start--now 1)) (folder (vector-ref agent-start--now 2)) (offers (agent-list-offers (agent-list (agent-sessions--buffer))))
+         (start (string-append "New agent (" agent (if (or (null? offers) (equal? host (vector-ref (car offers) 1))) "" (string-append " on " host)) ": "
+                               (agent-start--mode-words agent (vector-ref agent-start--now 3)) ", "))
+         (short (agent-sessions--home folder)) (room (max 14 (- (quotient (with-current-buffer (agent-sessions--buffer) (agent-tree-columns)) 2) (string-length start) 3))))
+    (string-append start (cond ((string=? short "") "no folder yet") ((<= (string-length short) room) short)
+                               (else (string-append "…" (substring short (- (string-length short) room -1) (string-length short))))) "): ")))
+;; What an agent on a host that gives it a copy of the project will not see is said before RET, in the line above.
+(define agent-start--changes #f)                             ; what agent-start-changes-later told of the folder
+(define agent-start--forget #f)
+(define (agent-start--offered)
+  (find (lambda (o) (and (equal? (vector-ref o 0) (vector-ref agent-start--now 0)) (equal? (vector-ref o 1) (vector-ref agent-start--now 1))))
+        (agent-list-offers (agent-list (agent-sessions--buffer)))))
+(define (agent-start--copies?) (let ((o (agent-start--offered))) (and o (vector-ref o 2))))
+(define (agent-start--look!)
+  (when agent-start--forget (agent-start--forget))
+  (set! agent-start--changes #f)
+  (set! agent-start--forget
+        (and agent-start--now (agent-start--copies?) (not (string=? (vector-ref agent-start--now 2) ""))
+             (agent-start-changes-later (vector-ref agent-start--now 1) (vector-ref agent-start--now 2)
+                                        (lambda (told) (set! agent-start--changes (and (not (string? told)) told)) (agent-sessions--redraw!)))))
+  (agent-sessions--redraw!))
+(define (agent-start--say!)
+  (let* ((n agent-start--changes)
+         (note (cond ((or (not (agent-start--copies?)) (string=? (vector-ref agent-start--now 2) "")) "New agent")
+                     ((eq? n 'none) "this folder has no Git, so no agent can start here")
+                     ((and n (> n 0)) (string-append "works in a copy of the last commit, without " (number->string n) (if (= n 1) " changed file" " changed files")))
+                     (else "works in a copy of the last commit")))
+         (room (- (agent-tree-columns) (string-length note) 13)))
+    (let loop ((keys '("M-a agent" "M-r mode" "M-i folder" "M-e in a window")) (hint ""))
+      (let ((more (if (null? keys) #f (string-append hint (if (string=? hint "") "" " · ") (car keys)))))
+        (if (and more (<= (string-length more) room)) (loop (cdr keys) more) (agent-surface-title! note hint))))))
+;; The one after X in XS, round.
+(define (agent-start--next x xs) (let ((rest (member x xs))) (if (and rest (pair? (cdr rest))) (cadr rest) (car xs))))
+(define (agent-start--begun key) (when (agent-list) (agent-sessions--go! (string-append "n:" key))))
+;; Read the task, from TEXT on, for an agent as CHOICES say, and start it, in place of the start INSTEAD that failed.
+(define (agent-start--ask choices text instead)
+  (let ((before agent-sessions--filter) (key (agent-tree-key)) (list-buffer (current-buffer)) (narrow? #f))
+    (define (filters? text) (any (lambda (f) (string-prefix? f text)) agent-sessions--filters))
+    (define (widen!) (when narrow? (set! narrow? #f) (agent-sessions--unnarrow! before key list-buffer)))
+    (define (changed text) (if (filters? text) (begin (set! narrow? #t) (agent-sessions--narrow! text key list-buffer)) (widen!)))
+    (define (folder!)
+      (let ((folder (agent-start-read-folder (agent-start--folders (vector-ref choices 2))))) (when folder (vector-set! choices 2 (string-trim folder)))))
+    (define (with act) (act (vector-ref choices 0) (vector-ref choices 1) (vector-ref choices 2) (vector-ref choices 3)))
+    (define (used!) (kept-value! "agent-start-folder" (vector-ref choices 2)))
+    (unwind-protect
+     (begin
+       (set! agent-start--now choices)
+       (agent-start--look!)
+       (let ask ((text text))
+         (let ((typed (agent-start-read (agent-start--prompt) text changed)))
+           (cond ((and (vector? typed) (eq? (vector-ref typed 0) 'folder)) (folder!) (agent-start--look!) (ask (vector-ref typed 1)))
+                 ((vector? typed) (widen!) (used!) (with (lambda (agent host folder mode) (agent-start-compose agent host folder mode (vector-ref typed 1) instead))))
+                 ((filters? typed) (set! narrow? #f))
+                 ((string=? (string-trim typed) "") (message "Nothing was started"))
+                 ((eq? agent-start--changes 'none) (ask typed))
+                 (else
+                  (when (string=? (vector-ref choices 2) "") (folder!))
+                  (let ((key (with (lambda (agent host folder mode) (agent-start-send agent host folder mode typed instead)))))
+                    (if (not key) (message "Nothing was started")
+                        (begin (used!) (agent-start--begun key)))))))))
+     (begin (set! agent-start--now #f) (widen!) (agent-start--look!)))))
+;; The folders to choose from: FOLDER, the last one used, and those of the agents listed.
+(define (agent-start--folders folder)
+  (delete-duplicates (remove (lambda (f) (string=? f ""))
+                             (cons* folder (kept-value "agent-start-folder" "")
+                                    (map ag-folder (sort (vector->list (agent-list-records (agent-list))) (lambda (a b) (> (ag-updated a) (ag-updated b)))))))))
+;; Bring back the task of the start S that failed: to the line, or to the window when it has several lines.
+(define (agent-start--again s)
+  (let* ((asked (agent-start-text (as-key s))) (text (vector-ref asked 4)))
+    (if (string-search-forward "\n" text 0)
+        (agent-start-compose (vector-ref asked 0) (vector-ref asked 1) (vector-ref asked 2) (vector-ref asked 3) text (as-key s))
+        (agent-start--ask (subvector asked 0 4) text (as-key s)))))
+(define (agent-start--go-on s)
+  (case (as-state s)
+    ((failed) (agent-start--again s))
+    ((unknown) (agent-start-again (as-key s)))
+    (else (user-error "Its session is not there yet"))))
+(when (bound? 'agent-start-send)
+  (define-command (agent-start)
+    "Start an agent with the task typed: it is the agent's first prompt. The line says which agent, how it asks and in which folder; M-a, M-r and M-i change these and M-e takes the task to a window. s: a: n: o: at the start filter the list instead. After a start that failed its task is there again (a)."
+    (interactive)
+    (unless (agent-list) (%agent-sessions-open #t))
+    (let ((failed (or (let ((s (agent-start--at-point))) (and s (eq? (as-state s) 'failed) s)) (find (lambda (s) (eq? (as-state s) 'failed)) (reverse (agent-list-starts (agent-list)))))))
+      (if failed (agent-start--again failed) (agent-start--ask (agent-start--choices) "" #f)))
+    #f)
+  (define-command (agent-start-forget)
+    "Drop the line of a start that did not come about, and its task. It ends nothing at the hub (x)."
+    (interactive)
+    (agent-start-drop (as-key (or (agent-start--at-point) (user-error "No start on this line"))))
+    #f)
+  (define-command (agent-start-next-agent)
+    "Let another of the agents that the hub offers do the task that is typed (M-a)."
+    (interactive)
+    (let ((next (agent-start--next (agent-start--offered) (agent-list-offers (agent-list (agent-sessions--buffer))))))
+      (vector-set! agent-start--now 0 (vector-ref next 0)) (vector-set! agent-start--now 1 (vector-ref next 1))
+      (kept-value! "agent-start-agent" (vector-ref next 0)) (kept-value! "agent-start-host" (vector-ref next 1))
+      (unless (eq? agent-start-agent 'kept) (set! agent-start-agent (vector-ref next 0)))
+      (vector-set! agent-start--now 3 (agent-start--mode-of (vector-ref next 0)))
+      (agent-start--look!)
+      (agent-start-prompt! (agent-start--prompt)))
+    #f)
+  (define-command (agent-start-next-mode)
+    "Let the agent for the task that is typed start in another of its modes, or as its own settings say (M-r)."
+    (interactive)
+    (let* ((agent (vector-ref agent-start--now 0)) (mode (agent-start--next (vector-ref agent-start--now 3) (cons #f (map car (agent-start--modes-of agent))))))
+      (vector-set! agent-start--now 3 mode)
+      (kept-value! (string-append "agent-start-mode " agent) mode)
+      (unless (eq? agent-start-mode 'kept) (set! agent-start-mode mode))
+      (agent-start-prompt! (agent-start--prompt)))
+    #f)
+  (define-command (agent-start-choose-folder) "Choose the folder for the task that is typed (M-i)." (interactive) (agent-start-leave 'folder))
+  (define-command (agent-start-in-window) "Take the task that is typed to a window, for a long one (M-e)." (interactive) (agent-start-leave 'window))
+  (define minibuffer-agent-start-map (make-sparse-keymap))
+  (for-each (lambda (b) (define-key minibuffer-agent-start-map (car b) (cdr b)))
+            '(("M-a" . agent-start-next-agent) ("M-r" . agent-start-next-mode) ("M-i" . agent-start-choose-folder) ("M-e" . agent-start-in-window))))
+
 (define-command (agent-sessions-message)
   "Write to the agent at point, or to the one the peek shows (P)."
   (interactive)
@@ -620,7 +798,7 @@ ends the line, else after a fresh y. A failed or ambiguous delivery leaves the d
 ;;;; Keys
 (define agent-sessions--keys
   '((agent-session-open-row "open the agent; fold a group; show what a line counts" "RET" "l") (agent-sessions-peek "look at it in a small window below, or close that" "SPC")
-    (agent-sessions-message "write to it" "P") (agent-session-cancel "cancel its turn" "c") (agent-session-start "start an agent" "a")
+    (agent-sessions-message "write to it" "P") (agent-session-cancel "cancel its turn" "c") (agent-start "start an agent with a task" "a") (agent-start-forget "drop the line of a start that did not come about" "x")
     (agent-sessions-filter "show only what matches" "/") (agent-sessions-clear "show all again" "ESC")
     (agent-sessions-toggle "open or close its helpers, or a group" "TAB") (agent-sessions-toggle-exited "all that is over, or only the latest" "e")
     (agent-sessions-group-by "group by folder, or by state" "s") (agent-sessions-next-group "next group" "] ]" "M-<down>") (agent-sessions-previous-group "previous group" "[ [" "M-<up>")
