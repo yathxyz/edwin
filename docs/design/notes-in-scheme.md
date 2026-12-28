@@ -4,6 +4,11 @@ Design for [row 13](../scheme-moves.md). Move editor policy, not the notes index
 Brain credentials, process access or the shared-buffer owner. This is Markdown
 and Brain, not an Org major mode. The interfaces below are proposals.
 
+**Since 2026-12-28** Edwin speaks to `second-brain`, which has documents and tags instead of nodes, held notes,
+projected notes and tasks with revisions of their own. What was built is under
+[Documents of Brain](../steps.md#documents-of-brain-done); where this text differs, that one is right. The boundary
+between Scheme and the host is as drawn here.
+
 ## Starting point
 
 - [`notes.ts`](../../src/notes.ts) owns the date prompt/history, calendar shorthand,

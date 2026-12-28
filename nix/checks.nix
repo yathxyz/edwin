@@ -931,13 +931,13 @@ lib.mapAttrs (name: check:
     "path-picker.test.mts"
   ];
 
-  # The second brain (server/brain.mts, src/brain.ts): a served Edwin and a real edwind against a stand-in for it.
+  # The second brain (server/brain.mts, src/brain.ts): an Edwin on the program and one on a real edwind (brain-attached), against a stand-in for it.
   # brain-server is the relay alone: the few requests it passes on, its key, and what is said when no answer came.
-  edit-brain = suite "brain" [ "brain.test.mts" "brain-server.test.mts" "brain-nodes-cli.test.mts" "brain-status.test.mts" "journal-write-replies.test.mts" ];
-  # The node picker's stale-reply cases and held-note saves on edwind and the CLI, in the other evaluator.
+  edit-brain = suite "brain" [ "brain-server.test.mts" "brain-attached.test.mts" "brain-documents.test.mts" "brain-tasks.test.mts" "brain-journal.test.mts" "brain-status.test.mts" ];
+  # The commands and what they draw, in the other evaluator.
   edit-brain-gen = pkgs.runCommand "edit-brain-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
-    node --test ${edwin}/edwin/test/brain.test.mts ${edwin}/edwin/test/brain-nodes-cli.test.mts ${edwin}/edwin/test/brain-status.test.mts
+    node --test ${edwin}/edwin/test/brain-documents.test.mts ${edwin}/edwin/test/brain-tasks.test.mts ${edwin}/edwin/test/brain-journal.test.mts ${edwin}/edwin/test/brain-status.test.mts
     touch $out
   '';
 

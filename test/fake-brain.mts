@@ -23,6 +23,9 @@ export class FakeBrain {
   last = 0;
   key = { name: 'edwin', sees: ['prv'] };
   hiding: Record<string, unknown> = { prv: { seals: false }, log: { seals: false } };
+  /* All of it, for a stand-in that is a program of its own for each request. */
+  kept() { return { docs: [...this.docs.values()], last: this.last, clock: this.clock }; }
+  take({ docs, last, clock }: ReturnType<FakeBrain['kept']>) { this.docs = new Map(docs.map(d => [d.id, d])); this.last = last; this.clock = clock; return this; }
   /* Seconds since the start give each document another time. */
   private clock = Date.parse('2026-11-10T08:00:00Z');
 

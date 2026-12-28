@@ -84,7 +84,7 @@ and [inline completion](docs/ai-completion.md) in process. Configure the local
 frames use edwind's settings and run AI there, with the same disclosure and
 approval rules. The [standalone audit](docs/standalone.md) lists separate
 legacy and hub features that still lack a native backend. Organising in
-standalone Edwin goes through the local `brain` command.
+standalone Edwin goes through the local `second-brain` command.
 
 Standalone desktop Edwin installs modules by name: `M-x module-install RET edwin-example RET` or
 `edwin --module-install edwin-example`. Review the URL, version and SHA-256 before approving. Modules run
@@ -267,7 +267,7 @@ show just one group:
 | `r:` | Recently visited files |
 | `f:` | Project files (`project-root`, or the default file inventory) |
 | `c:` | Commands, with their active key bindings |
-| `n:` | Brain notes |
+| `n:` | Documents of Brain |
 | `t:` | Brain tasks |
 
 Use `C-n`/`C-p` (or the arrow keys) to move, `RET` to open or run, and `C-g` to cancel.
@@ -279,7 +279,7 @@ directory. Highlighting an unopened SSH file reads up to 64 KiB; `RET` visits it
 
 The individual pickers still work: `M-x` for commands, `SPC b b` for buffers, `SPC f r` for
 recent files, `SPC p f` for background project-file search with live preview, `SPC p g` for
-project regexp hits with preview, and `SPC n r f` for Brain nodes. In candidate lists, type
+project regexp hits with preview, and `SPC n r f` for documents of Brain. In candidate lists, type
 part of a name (`ff` can match `find-file`). Space-separated terms can appear in any order;
 matching characters are highlighted, and past picks get a recency and frequency boost. `SPC p g` still reads a
 regexp for searching file contents before offering the fuzzy hit picker.
@@ -485,98 +485,71 @@ What runs in such a frame belongs to the other machine, so it reaches only the f
 command line or drop on the window. It starts no program here, opens no links and does not read the clipboard. Versions up
 to 0.28.0 did not limit it: with those, attach only to a machine you trust with everything on this one.
 
-## Brain: notes and tasks
+## Brain: documents and tasks
 
-Desktop Edwin uses the **`brain` command-line client** for Brain commands. Install it on the
-desktop's `PATH`; the pinned nixpkgs does not package it. Both standalone and attached desktop frames launch it on the desktop; a frame attached over ssh does not.
-Plain `edwin` works without starting Node or edwind. A Python installation can use `python3` as the executable:
+Desktop Edwin asks Brain, the second brain, through the program **`second-brain`** on your `PATH`; nixpkgs does not package
+it. The address and the key are that program's own settings, and Edwin never reads the key. Edwin works without it, and
+without edwind. In a frame attached over ssh the program runs on neither side; see **Through edwind** below.
 
 ```scheme
 (require 'brain)
-(set! brain-program '("python3" "-X" "utf8" "/opt/brain/brain_cli.py"))
-;; Or a single executable, with no quoting around spaces inside the string:
-;; (set! brain-program "/opt/Brain client/brain")
-(set! brain-timeout 15)                 ; seconds; login gets at least five minutes
-(set! brain-note-tags '("private"))     ; use a hiding tag your Brain identity can write
+(set! brain-program "/opt/second brain/second-brain")   ; the default is "second-brain"; a list adds fixed arguments
+(set! brain-timeout 15)                                 ; seconds
+(set! brain-note-tags '("private"))                     ; tags every new document starts with
+(set! journal-hiding-tag "prv")                         ; the tag that hides new journal entries
 ```
 
-`M-x brain-login` delegates browser sign-in to Brain and streams its URL and prompts into
-`*brain login*`. Sign-in output stays in that buffer, not the echo area or `*Messages*`.
-Open the URL in a browser if Brain doesn't open it. If your client requires
-typed terminal input, run `brain login` in an external terminal. Use `M-x brain-whoami` to see
-the active identity and clearance and `M-x brain-logout` to sign out. These commands require a
-Brain client that supports the respective subcommand. Edwin does not store a copy of the token.
+`M-x brain-whoami` shows whose key Brain is asked with, which hiding tags it sees, and which way Edwin asks. A program that
+an AI tool starts has `BRAIN_AGENT=1` in its environment, so `second-brain` in it acts with the agents' key and not
+with yours.
 
-Edwin cancels a CLI search when its input is superseded. JSON replies with truncated or invalid
-UTF-8 stdout are refused. Ordinary CLI timeouts may include a short stderr
-excerpt; journal diagnostics do not quote the service response.
+Everything in Brain is a document with tags. A task is a document with the tag `issue`, a journal entry one with the tag
+`journal`; every document can be found and opened, whatever its tags.
 
-The visible agenda refreshes automatically. What you do in Edwin runs the Brain client as you, with
-its sign-in; programs that an AI tool starts have `BRAIN_AGENT=1` in their environment, with which
-the client acts as an agent. See [standalone Brain configuration](docs/standalone.md#brain).
+| Key | Command |
+| --- | --- |
+| `SPC n r f` | Find a document by the beginnings of the words in its title, then by words in its text, and open it. A title Brain does not have starts a new one |
+| `SPC n r i` | Insert a link to a document. A Visual selection is what is looked for, and stays as the words of the link |
+| `SPC n r b` | Show what links to the document at point, beside it; the window follows point |
+| `SPC n r d t` | Today's [journal entry](docs/markdown.md#links-notes-and-tasks) |
+| `SPC m a` | The agenda (`a`) or all open tasks (`t`) |
+| `SPC o` | Write a new task; `C-c C-c` adds it, `C-c C-k` drops it |
 
-`SPC n r f` finds and opens nodes, `SPC n r i` inserts links, and `SPC n r b` shows backlinks.
-The Node prompt also accepts Brain task references such as `task:20261201-151207`
-and legacy references such as `task:45`.
-`M-x brain-new-note` opens a fileless Markdown draft; saving creates or updates the held note.
-`SPC n r d t` opens today's [Brain journal](docs/markdown.md#links-notes-and-tasks)
-for writing; the first nonblank save requires clearance for `journal-hiding-tag`
-(default `"prv"`). The standard native Brain connection can use HTTP directly;
-custom CLI adapters must accept journal Markdown on stdin (`--body-file=-`).
-`SPC m a` opens the agenda or open tasks, `SPC o` captures a task, and `M-x brain-task-add` adds
-one directly. All three work in standalone `edwin` and in attached frames; `C-c C-c` submits
-the capture and `C-c C-k` discards it. CLI note creation uses `brain-note-tags`:
-no tags by default, which leaves a note open to all Brain clients. The CLI's interactive `new`
-defaults and edwind's `noteTags` do not apply to `add note`.
+**A document** opens as Markdown, with its title, tags and other fields in the lines above the text. `C-x C-s` or `:w` sends
+only what you changed, together with what you had read. When somebody else changed something else meanwhile, both changes
+stay and Edwin says what the other one was. When you both changed the same thing, nothing is saved: the other window shows
+what Brain has now, and saving again puts yours over it. When no answer comes, Edwin says that it may have been saved;
+saving again is safe and never makes a second document. A file or an address that Brain knows opens to be read.
 
-`M-x brain-status` opens the local CLI dashboard. It shows the signed-in identity, today's
-agenda (including overdue tasks), next and waiting tasks, recently changed notes, and recently
-done tasks. `TAB` folds the current section; `g` refreshes without losing folds or point on an
-item that is still visible. `?` opens the action menu; press a listed key to use it or `Esc` to
-dismiss it. The keys work in Evil Motion state and in Emacs. Evil Normal state retains its
-usual motions.
+**A new document** starts from `note-capture-templates`, a list of `(KEY DESCRIPTION TEXT TAGS)`, and is in Brain after its
+first save. It has the tags of its template and those of `brain-note-tags`. `M-x brain-new-note` starts an empty one.
+
+**A link** is `[words](id:ID)`. `RET` on it opens the document.
+
+`M-x brain-status` opens a dashboard: whose key it is, today's agenda with what is overdue, the next and the waiting tasks,
+what was changed last, and what was done last. `TAB` folds a section, `g` reads it again, `?` lists the keys. They work in
+Evil Motion state and in Emacs.
 
 | Key | Action |
 | --- | --- |
 | `x`, `t`, `p` | Mark done, change state, or set priority (`SPC` clears priority) |
 | `d`, `s` | Set due or scheduled date (`+3d`, `mon`, `2026-12-04`; blank clears) |
 | `:`, `e` | Change tags (`+tag -tag`) or edit title |
-| `b`, `RET` | Edit the body in a Markdown buffer (`C-x C-s` saves to Brain), or open the item |
-| `a`, `n` | Add a next task or a blank note |
+| `b`, `RET` | Open the item; `C-x C-s` saves it |
+| `a`, `n` | Add a next task or a blank document |
 | `o`, `l` | Follow an outgoing link or list backlinks |
-| `u`, `q` | Undo the last write or quit the window |
+| `u`, `q` | Undo the last change to a task made here, or quit the window |
 
-All actions are also `M-x brain-status-*` commands. The task-field keys apply the same change
-to every distinct task in the active region (or Evil Visual selection), skipping notes and
-headings. Reselect if a refresh changed which tasks the region covers. A refused write rolls
-back its row; a timeout or unusable reply leaves the outcome unknown, so Edwin rereads the item
-or lists. Check the result before retrying, especially after a creation: the retry may duplicate it.
-
-`u` can reverse ordinary task-field and held-body edits, but cannot delete creations, rewind
-recurrence, or erase completion history. Brain's note edit takes an expected revision. Its task
-edit takes only a merge base, so Edwin rereads each task immediately before saving its body or
-applying its inverse, and refuses if the revision or affected fields differ. This is **not atomic**:
-another client can still write between that read and the merge. A reported clash does not undo
-the server write or mark the draft saved. When Brain supplies the replaced body, Edwin shows it
-without replacing the draft. Dirty drafts and saves in progress block killing the draft or
-exiting Edwin.
-
-The CLI adapter exposes body editing for Brain-held notes, but not title or tag edits on
-notes. Use `RET` to visit a projected note's source file instead. The open and done queries
-read one page (up to 200 tasks each); the recent sections show up to 20 items each. If an
-installed CLI refuses a query, the section shows the error and keeps its previous rows.
+All actions are also `M-x brain-status-*` commands. The keys for a task apply to every task in the region or Visual
+selection. `u` refuses when somebody changed the same thing since; it does not take back a new task.
+A section that could not be read shows why and keeps its rows. A draft that is not saved keeps Edwin from exiting without
+a question.
 
 **Through edwind.** Browser frames and desktop clients attached by SSH use the daemon's key: `brain` in its
 `edit.json` is `{url, credential, noteTags}`, in NixOS `services.edwind.brain.{url, keyFile, noteTags}`.
 SSH edwind supplies Scheme config and image entries; those must not start programs on the desktop.
-For a local daemon, `(set! brain-program #f)` selects its key for data commands.
-If the default `brain` is missing, an attached desktop also tries the daemon. A custom
-executable that is missing, a sign-in failure, a timeout or a refusal does not switch keys.
-
-**CLI gaps.** `search` and `recent` replace title completion; they don't offer the daemon's
-partial-title/alias ranking or matching path annotations. `tasks` has no offset, so the CLI
-open-task list shows up to 200 rows and marks a full page. `changes --json` does not return
-the cursor on an empty response, so CLI agendas refresh with `r` or after an Edwin write.
+For a local daemon, `(set! brain-program #f)` selects its key. If the default `second-brain` is missing, a desktop attached to
+a local daemon asks the daemon too. A program you named yourself that is missing, a timeout or a refusal does not switch keys.
 
 ## Host-supplied folds
 

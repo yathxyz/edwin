@@ -422,7 +422,7 @@ function install() {
       protected: protectedFile,
       checkNamed(file) {
         // Credential files can be hard-linked out of their directory. Match by identity too.
-        for (const token of brainTokens) if (N.sameFile(file, token)) throw fail('Protected AI source');
+        for (const key of brainKeys) if (N.sameFile(file, key)) throw fail('Protected AI source');
         if (credentialDir) for (const name of models.credentials.keys())
           if (N.sameFile(file, H.join(credentialDir, name))) throw fail('Protected AI source');
       },
@@ -463,10 +463,10 @@ function install() {
     // The shared importer reports only public validation errors, never reader details.
     catch (e) { throw fail(e instanceof Error ? e.message : 'Cannot import that saved pi log'); }
   };
-  const usageTokenPaths = new Set(brainTokens.map(token => H.resolve(token)));
+  const usageKeyPaths = new Set(brainKeys.map(key => H.resolve(key)));
   const accounting = new ModelAccounting(S, standaloneUsageStorage(stateRoot, file => {
     // A configured token must not become the usage ledger even if it does not exist yet.
-    if (usageTokenPaths.has(file)) throw fail('Protected AI source');
+    if (usageKeyPaths.has(file)) throw fail('Protected AI source');
     owner.files.checkNamed(file);
   }), log);
   const normalized = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;

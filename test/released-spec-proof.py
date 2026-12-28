@@ -267,39 +267,41 @@ def wrong_abi(tty, root, env, compiler, header, source):
 
 
 def fake_brain(root):
-    program = root / "brain"
+    program = root / "second-brain"
     program.write_text(f"#!{Path(sys.executable).resolve()}\n" + """\
 import json
 from pathlib import Path
-import re
 import sys
 
 root = Path(__file__).parent
 argv = sys.argv[1:]
-with (root / "brain-argv.jsonl").open("a") as log:
-    log.write(json.dumps(argv) + "\\n")
+if len(argv) != 3 or argv[0] != "request":
+    sys.exit(f"fake second-brain: unexpected argv {argv!r}")
+method, path = argv[1:]
+body = json.loads(sys.stdin.read()) if method == "POST" else None
+with (root / "brain-requests.jsonl").open("a") as log:
+    log.write(json.dumps([method, path, body]) + "\\n")
 
 closed = root / "brain-task-closed"
-task = {"id": "proof-task", "kind": "task", "number": 42, "title": "Canned agenda task",
-        "revision": 1, "tags": [], "props": {"state": "todo"}}
-if (len(argv) == 4 and argv[:2] == ["--json", "agenda"]
-        and re.fullmatch(r"--from=\\d{4}-\\d{2}-\\d{2}", argv[2]) and argv[3] == "--days=7"):
-    tasks = [] if closed.exists() else [task]
-    response = {"overdue": [], "dated": [{"date": argv[2][7:], "tasks": tasks}], "next": []}
-elif argv == ["--json", "task", "set", "--state=done", "--base-revision=1", "--", "proof-task"]:
+task = {"id": "proof-task", "title": "Canned agenda task", "place": "document", "tags": ["issue"],
+        "change": 1, "base": 1, "body": {"state": "next", "names": ["task:42"]}}
+note = {"id": "proof-note", "title": "Canned release needle result", "place": "document", "change": 2, "base": 2}
+if (method, path) == ("POST", "/v1/save"):
     closed.touch()
-    response = dict(task, revision=2, props={"state": "done"}, clashes=[])
-elif argv == ["--json", "recent", "--limit=50"]:
-    response = {"results": []}
-elif argv == ["--json", "search", "--limit=50", "--", "release needle"]:
-    response = {"results": [{"id": "proof-note", "kind": "note",
-                             "title": "Canned release needle result"}]}
-elif argv == ["--json", "show", "--", "proof-note"]:
-    response = {"id": "proof-note", "kind": "note", "title": "Canned release needle result",
-                "body": "Canned note body opened from Brain", "revision": 1, "tags": []}
+    answer = {"id": "proof-task", "change": 3}
+elif path.startswith("/v1/changes?"):
+    answer = {"upto": 2, "changes": []}
+elif path == "/v1/show/proof-note":
+    answer = dict(note, body={"title": note["title"], "text": "Canned note body opened from Brain"}, links=[], linked_by=[], thread=[])
+elif path.startswith("/v1/find?") and "tag=issue" in path:
+    answer = {"found": [] if closed.exists() else [task]}
+elif path.startswith("/v1/find?title=release%20needle"):
+    answer = {"found": [note]}
+elif path.startswith("/v1/find?"):
+    answer = {"found": []}
 else:
-    sys.exit(f"fake brain: unexpected argv {argv!r}")
-print(json.dumps(response))
+    sys.exit(f"fake second-brain: unexpected request {argv!r}")
+print(json.dumps({"code": 200, "answer": answer}))
 """)
     program.chmod(0o700)
     return program
@@ -315,7 +317,7 @@ def check_brain(binary, root, env, init):
     (root / "brain-probe.txt").write_text("Brain proof buffer\n")
     init.write_text(f"(set! brain-program {json.dumps(str(program))})\n")
     trace = root / "brain-exec.trace"
-    log = root / "brain-argv.jsonl"
+    log = root / "brain-requests.jsonl"
 
     def calls():
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -327,22 +329,21 @@ def check_brain(binary, root, env, init):
             tty.wait(b"all open tasks", tty.send(b"\x1bxbrain-agenda\r"))
             agenda, end = tty.wait(b"Canned agenda task", tty.send(b"a"))
             tty.wait(DRAWN, end)
-            first = calls()[0:1]
-            require(len(first) == 1 and len(first[0]) == 4 and first[0][:2] == ["--json", "agenda"]
-                    and re.fullmatch(r"--from=\d{4}-\d{2}-\d{2}", first[0][2])
-                    and first[0][3] == "--days=7", f"unexpected brain-agenda argv: {first!r}")
-            observed.append(f"agenda argv={first[0]!r}, screen={agenda!r}")
+            asked = [path for method, path, _ in calls() if method == "GET"]
+            require(any(path.startswith("/v1/find?tag=issue&open=1") for path in asked), f"unexpected brain-agenda requests: {asked!r}")
+            observed.append(f"agenda requests={asked!r}, screen={agenda!r}")
 
             before = len(calls())
             done, end = tty.wait(rb"task:42: done", tty.send(b"jx"))
             tty.wait(DRAWN, end)
-            change = ["--json", "task", "set", "--state=done", "--base-revision=1",
-                      "--", "proof-task"]
-            require(change in calls()[before:], f"brain-task-done did not send {change!r}")
-            observed.append(f"task-done argv={change!r}, screen={done!r}")
+            saves = [body for method, _, body in calls()[before:] if method == "POST"]
+            require(len(saves) == 1 and saves[0]["ref"] == "proof-task" and saves[0]["base"] == 1
+                    and saves[0]["set"]["state"] == "done" and saves[0]["set"]["resolved"],
+                    f"brain-task-done sent {saves!r}")
+            observed.append(f"task-done save={saves[0]!r}, screen={done!r}")
 
             before = len(calls())
-            tty.wait(b"Node: ", tty.send(b"\x1bxbrain-node-find\r"))
+            tty.wait(b"Document: ", tty.send(b"\x1bxbrain-node-find\r"))
             # The terminal highlights the query words with SGR in the candidate.
             sgr = rb"(?:\x1b\[[0-9;]*m)*"
             candidate = sgr.join((b"Canned ", b"release", b" ", b"needle", b" result"))
@@ -350,13 +351,11 @@ def check_brain(binary, root, env, init):
             tty.wait(DRAWN, end)
             body, end = tty.wait(b"Canned note body opened from Brain", tty.send(b"\r"))
             tty.wait(DRAWN, end)
-            find = [["--json", "recent", "--limit=50"],
-                    ["--json", "search", "--limit=50", "--", "release needle"],
-                    ["--json", "show", "--", "proof-note"]]
-            queried = [argv for argv in calls()[before:] if argv[:2] != ["--json", "agenda"]]
-            require(queried == find, f"brain-node-find sent {queried!r}; expected {find!r}")
+            queried = [path for _, path, _ in calls()[before:]]
+            require(any(path.startswith("/v1/find?title=release%20needle") for path in queried)
+                    and "/v1/show/proof-note" in queried, f"brain-node-find asked {queried!r}")
             found = re.sub(r"\x1b\[[0-9;]*m", "", found)
-            observed.append(f"find argv={find!r}, screen={found!r}, {body!r}")
+            observed.append(f"find requests={queried!r}, screen={found!r}, {body!r}")
 
         execs = trace.read_text()
         for path in (binary, program):
@@ -367,7 +366,7 @@ def check_brain(binary, root, env, init):
         if daemon:
             raise Failure(f"strace recorded daemon exec: {daemon.group(0)}")
     except Failure as exc:
-        raise Failure("; ".join([*observed, str(exc), f"fake brain argv: {calls()!r}"])) from exc
+        raise Failure("; ".join([*observed, str(exc), f"fake second-brain requests: {calls()!r}"])) from exc
     return "; ".join([*observed, "no edwind or edwin-daemon exec in the traced process tree"])
 
 

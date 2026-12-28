@@ -199,12 +199,11 @@ proof that its backend works locally. Browser/embed capability policies are sepa
 
 ## Brain
 
-The visible agenda refreshes about every five seconds when using the local client. The
-open-tasks view shows up to 2,000 tasks. Your lists, notes, journal, task writes and sign-in all
-use `brain-program`, and so the identity of that client (Brain 0.26.1 or later). A program that
-an AI tool starts has `BRAIN_AGENT=1` in its environment: a Brain client in it acts as an agent,
-with the key in `SECOND_BRAIN_KEY_FILE`, never with your sign-in. A failed refresh keeps the old display and prevents edits
-from it until the view is fresh again.
+Documents, tasks and the journal all go through `brain-program` (`second-brain` by default), which has the address in
+`SECOND_BRAIN_URL` and your key in the file `SECOND_BRAIN_OWNER_KEY_FILE` names. A program that an AI tool starts has
+`BRAIN_AGENT=1` in its environment: `second-brain` in it uses the key in `SECOND_BRAIN_KEY_FILE`, never yours. While the
+agenda is shown, Edwin asks about every five seconds whether something changed. The list of open tasks shows up to 2,000. An
+agenda that could not be read again keeps its lines and takes no change until it was.
 
 The opt-in [`ai-brain-tools`](ai-tools.md#enable-brain-explicitly) don't use that client. They ask the service
 directly, without following redirects, with a key of their own from `brain` in `edit.json`: `brain.url` (HTTPS, or
