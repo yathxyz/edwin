@@ -32,7 +32,7 @@ test('the standalone start screen opens an empty Markdown scratch with working f
   `);
   const { start, keys, markdownBeforeScratch, scratch, text, headingFace, body } = JSON.parse(result);
   assert.match(start, /Edwin \d+\.\d+\.\d+/);
-  assert.match(start, /Brain agenda unavailable\./);
+  assert.match(start, /second-brain agenda unavailable\./);
   assert.match(keys, /Command palette — SPC SPC/);
   assert.equal(markdownBeforeScratch, false);
   assert.deepEqual(scratch, ['*scratch*', 'markdown-mode', '', false]);

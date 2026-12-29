@@ -164,7 +164,7 @@
              (note? (equal? kind "note")))
         (when (and (or note? (equal? kind "task")) (not (hash-table-contains? seen id)))
           (hash-table-set! seen id #t)
-          (let ((entry (vector (string-append (if note? "n:" "t:") title " [Brain " id "]") title
+          (let ((entry (vector (string-append (if note? "n:" "t:") title " [second-brain " id "]") title
                                (vector (if note? 'brain-note 'brain-task) id title (vector-ref row 3)))))
             (if note? (set! notes (cons entry notes)) (set! tasks (cons entry tasks)))))))
     (vector-for-each collect recent)
@@ -172,7 +172,7 @@
     (publish (vector (vector 3 (list->vector (reverse notes)) #t)
                      (vector 4 (list->vector (reverse tasks)) #t)))))
 
-(define picker--brain-history-suffix (regexp " \\[Brain [^\\]]+\\]$"))
+(define picker--brain-history-suffix (regexp " \\[(?:second-brain|Brain) [^\\]]+\\]$"))   ; a saved history may still say Brain
 
 (define (picker--brain-group? group) (or (= group 3) (= group 4)))
 
@@ -209,7 +209,7 @@
        (on-select . ,(lambda (choice) (picker--preview-choice preview choice)))))))
 
 (define-command (command-palette)
-  "Search buffers (b:), recent files (r:), project files (f:), Brain notes (n:), tasks (t:) and commands (c:)."
+  "Search buffers (b:), recent files (r:), project files (f:), second-brain notes (n:), tasks (t:) and commands (c:)."
   (interactive)
   (%call-with-editor-io-or-defer
    (lambda ()

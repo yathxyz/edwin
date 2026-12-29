@@ -214,7 +214,7 @@ the replacement of the two source-specific readers and the duplicate formatter.
 | `bookmark-records`, `store-bookmark!` | No Scheme interface exposed the existing persistent bookmark table. The primitives preserve its disk representation; Scheme chooses how to capture, display, reopen, jump to and forget a record. |
 | `%read-preview-candidate` | Static completion tables do not receive paged inventory updates, keep the same highlight across reranks, or cancel stale remote previews. Scheme declares the sources, filter prefixes and group order; the reader streams candidates and returns data, not an action. |
 | `%read-project-folder`, `%switch-project-tab` | `project-folders` waits for the entire inventory; the reader must offer the default immediately and cancel on exit. The tab primitive exposes the existing lifecycle result so Scheme can decide whether to open the project-file picker. |
-| `%visit-listed-file`, `%open-brain-choice` | A project result must retain its listed local or served backend, not route again by pathname. Brain commands do not expose opening a specified catalogue ID as a buffer data operation. |
+| `%visit-listed-file`, `%open-brain-choice` | A project result must retain its listed local or served backend, not route again by pathname. second-brain commands do not expose opening a specified catalogue ID as a buffer data operation. |
 | `%buffer-lines`, `%absolute-line-position`, `%point-preview` | The line picker has always offered absolute lines, even in a narrowed buffer. `buffer-string` is restricted, and `goto-char` in a reader callback would move the minibuffer rather than its originating buffer. The preview restores the old point and window start on request. |
 | `%buffer-definitions`, `%markdown-heading-facts`, `%lsp-document-symbols` | Read bulk facts from the existing grammar tags or fallback lexer, Markdown heading index, or the document's LSP. Existing Markdown positions alone have no display title; the LSP may time out or invalidate its result. Scheme chooses the source, distinguishes duplicate labels and moves point. |
 
@@ -230,7 +230,7 @@ Outside this group, grep and workspace-symbol pickers (`consult-grep`,
 `project-find-regexp`, `consult-eglot-symbols`) still combine search jobs,
 stale-result checks and preview/visit lifecycles in TypeScript. `kill-buffer`
 still owns buffer disposal and reference cleanup in the host. Feature-local
-prompts (for example LSP code actions, Brain editors, themes, snippets, VC and
+prompts (for example LSP code actions, second-brain editors, themes, snippets, VC and
 layouts) are not part of this general navigation group.
 
 ### Review: assemble and refresh navigation sources in Scheme
@@ -243,7 +243,7 @@ Static `completing-read` has no producer lifetime or batch update interface.
 `%make-side-preview` owns only the detached window and cancels superseded
 reads; `%preview-file-annotation` reports backend/visit metadata without
 visiting the file. `picker-project.scm` groups and annotates the rows, derives
-and deduplicates project folders, merges Brain results, and chooses what to
+and deduplicates project folders, merges second-brain results, and chooses what to
 preview and visit. `file-path-display` replaces `file-display-name`.
 
 The same harness, before (`c8f4814`) and after the reader split. `--wide` also

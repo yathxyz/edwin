@@ -191,9 +191,9 @@ rename, start from an actual code file instead.
 
 ## Links, notes and tasks
 
-Use `[label](file.md#heading-slug)`, `[label](#heading-slug)` or a URL. Use `[label](id:ID)` for a document of Brain (`SPC n r i` writes one) and `[label](brain:markdown-id:ID)` for a stable note ID from front matter or an explicit `{#ID}` heading anchor.
+Use `[label](file.md#heading-slug)`, `[label](#heading-slug)` or a URL. Use `[label](id:ID)` for a document of second-brain (`SPC n r i` writes one) and `[label](brain:markdown-id:ID)` for a stable note ID from front matter or an explicit `{#ID}` heading anchor.
 
-| Brain journal key | Opens |
+| second-brain journal key | Opens |
 |---|---|
 | `SPC n r d t` | Today, in the machine’s local time zone |
 | `SPC n r d d` | A date from the minibuffer |
@@ -206,16 +206,16 @@ visible entries. A date skipped by the local time zone is refused, not
 silently moved to another day. On an empty day you get a fileless Markdown
 draft. `C-x C-s` creates the entry on its first nonblank save. A later save
 goes on top of the version you read. When somebody changed the entry meanwhile, nothing is
-saved and the other window shows Brain’s text; saving again puts yours over it.
+saved and the other window shows second-brain’s text; saving again puts yours over it.
 
 New entries carry the label `journal` and the hiding tag `prv`. To use
 another configured hiding tag, set `(set! journal-hiding-tag "diary")`
 before opening the draft. If that tag hides nothing from others for your key, or your key does not see it, the draft
 stays unsaved. Only `(set! journal-hiding-tag #f)` opts into writing open
 entries. A buffer keeps its original privacy requirements even if the setting
-changes. An entry that is open to others is read-only here. These rules also apply when you open the entry by ID or from Brain
+changes. An entry that is open to others is read-only here. These rules also apply when you open the entry by ID or from second-brain
 status. Tasks and documents made from private journal text inherit its hiding
-tags. Edwin asks before using a journal selection as a Brain search query.
+tags. Edwin asks before using a journal selection as a second-brain search query.
 
 Journal drafts are not autosaved to disk. Save before closing Edwin. Journal
 kills and Evil text registers are local to the buffer, not saved in kill
@@ -229,6 +229,6 @@ may have been saved; saving again is safe and makes no second entry.
 
 `SPC n j j` (`journal-today`) still visits `journal/YYYY-MM-DD.md` on disk.
 
-`SPC o` / `brain-task-capture` opens a Markdown task draft; `C-c C-c` adds it to Brain, `C-c C-k` drops it. `SPC m a a` / `brain-agenda` shows the tasks of Brain. Markdown checkboxes and board markers do not create or update Brain tasks.
+`SPC o` / `second-brain-task-capture` opens a Markdown task draft; `C-c C-c` adds it to second-brain, `C-c C-k` drops it. `SPC m a a` / `second-brain-agenda` shows the tasks of second-brain. Markdown checkboxes and board markers do not create or update second-brain tasks.
 
 GPTel and pi chat notes and `ai-chat-export` use Markdown. The chat send key is `C-c RET` in a chat note.

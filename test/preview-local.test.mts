@@ -1,4 +1,4 @@
-// The real palette and Brain picker with a native host's seams, but no external Brain process or file reads.
+// The real palette and second-brain picker with a native host's seams, but no external second-brain process or file reads.
 import assert from 'node:assert/strict';
 import { posix } from 'node:path';
 import { setImmediate, setTimeout } from 'node:timers/promises';
@@ -13,9 +13,9 @@ type ReadForVisit = (name: string, register: (cancel: () => void) => void, codin
 const format = { encoding: 'utf-16le', bom: true, eol: 'crlf', binary: false } as const;
 
 const file = 'local-preview.txt';
-const note = { id: '10000000-0000-4000-8000-000000000001', title: 'Brain document', place: 'document', tags: [], change: 1, base: 1 };
+const note = { id: '10000000-0000-4000-8000-000000000001', title: 'second-brain document', place: 'document', tags: [], change: 1, base: 1 };
 const oldFile = Promise.withResolvers<string>(), oldNote = Promise.withResolvers<string>();
-const pending = new Map([[file, [oldFile.promise]]]), texts = [oldNote.promise, Promise.resolve('current Brain text')];
+const pending = new Map([[file, [oldFile.promise]]]), texts = [oldNote.promise, Promise.resolve('current second-brain text')];
 const requested: string[] = [], wholeReads: string[] = [];
 const resolve = (path: string) => posix.resolve('/work', path);
 const label = (path: string) => posix.relative('/work', resolve(path));
@@ -54,7 +54,7 @@ const feed = async (keys: string[]) => { for (const key of keys) Ed.feedKey(key)
 const keys = (input: string) => feed(Ed.kbd(input).split(' '));
 const preview = () => (E.frame || E.implicit).preview ?? null;
 
-test('local previews use excerpts, and stale results of files and Brain are discarded before allocation', async () => {
+test('local previews use excerpts, and stale results of files and second-brain are discarded before allocation', async () => {
   const readsBefore = wholeReads.length;
   const Buffer = Ed.Buffer as new (name: string) => Edwin;
   const allocated: string[] = [];
@@ -79,7 +79,7 @@ test('local previews use excerpts, and stale results of files and Brain are disc
     assert.deepEqual(allocated, []);
 
     await keys('C-g');
-    oldNote.resolve('stale Brain text');
+    oldNote.resolve('stale second-brain text');
     await setTimeout(20);
     assert.equal(preview(), null);
     assert.deepEqual(allocated, []);
@@ -89,7 +89,7 @@ test('local previews use excerpts, and stale results of files and Brain are disc
     await setTimeout(20);
     assert.deepEqual(requested, [file]); assert.equal(texts.length, 0);
     assert.deepEqual(allocated, [`*${note.title}*`]);
-    assert.match(preview()?.buffer.text, /current Brain text/);
+    assert.match(preview()?.buffer.text, /current second-brain text/);
     assert.deepEqual(wholeReads.slice(readsBefore), []);
   } finally {
     Ed.Buffer = Buffer;

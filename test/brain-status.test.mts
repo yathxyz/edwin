@@ -1,4 +1,4 @@
-// The Brain dashboard (*Brain Status*, M-x brain-status). Each section keeps its last rows when its read fails, and
+// The second-brain dashboard (*second-brain status*, M-x second-brain-status). Each section keeps its last rows when its read fails, and
 // those take no change; a read that was asked before a change cannot install over it; undo is refused once the
 // task changed since; a dashboard that is closed stops its reads, and one opened again is not written by them.
 import { test } from 'node:test';
@@ -14,7 +14,7 @@ tuesday();
 const issue = (title: string, more: Fields = {}): Fields => ({ title, tags: ['issue'], state: 'next', ...more });
 const DOCS = [issue('Alpha agenda task', { due: '2026-11-01' }), issue('Beta next task'), issue('Gamma waiting task', { state: 'waiting' }),
   issue('Delta done task', { state: 'done', resolved: '2026-11-02T10:00:00Z' }), { title: 'Recent note', tags: ['note'], text: 'Note text' }];
-const dash = () => Ed.getBuffer('*Brain Status*');
+const dash = () => Ed.getBuffer('*second-brain status*');
 const lines = (): string[] => dash().text.split('\n');
 /* The line of SECTION (the start of its heading) that shows TITLE. */
 function lineOf(title: string, section: string) {
@@ -30,16 +30,16 @@ function on(title: string, section: string) {
   dash().pt = Ed.lineStartB(dash(), i + 1);
 }
 const loaded = () => !!dash() && !dash().text.includes('Refreshing') && dash().text.includes('Recent note');
-const show = async () => { void Ed.callInteractively(L.intern('brain-status')).catch(() => {}); await until(loaded, 'the dashboard'); };
+const show = async () => { void Ed.callInteractively(L.intern('second-brain-status')).catch(() => {}); await until(loaded, 'the dashboard'); };
 async function open(docs = DOCS) { const ids = await start(...docs); await show(); return ids; }
 const refresh = async () => { const n = brain.reads.length; await keys('g'); await until(() => brain.reads.length >= n + 4 && loaded(), 'a refresh'); };
 const body = async (id: string): Promise<Fields> => (await brain.doc(id)).body;
-const OPEN = 'open=', saved = /Saved 1\/1 Brain item/;
+const OPEN = 'open=', saved = /Saved 1\/1 second-brain item/;
 const away = (part: string) => { brain.instead = a => (a.path.includes(part) ? { code: 503, answer: { error: 'this is away' } } : null); };
 
 test('the dashboard has what is due, the next and waiting tasks, what changed and what was done', async () => {
   const ids = await open();
-  assert.match(lines()[0], /^Brain · \S+ {3}\[\? keys\]$/);
+  assert.match(lines()[0], /^second-brain · \S+ {3}\[\? keys\]$/);
   for (const [title, section] of [['Alpha agenda task', 'Today’s agenda'], ['Alpha agenda task', 'Next tasks'], ['Beta next task', 'Next tasks'],
     ['Gamma waiting task', 'Waiting'], ['Recent note', 'Recently changed'], ['Delta done task', 'Recently done']]) assert.ok(lineOf(title, section) > 0, `${title} in ${section}\n${dash().text}`);
   assert.equal(lineOf('Beta next task', 'Recently changed'), -1, 'a task is not among the notes');
@@ -187,11 +187,11 @@ test('? lists the keys below the dashboard and runs the one pressed, leaving no 
   await open();
   const windows = Ed.windowList().length, n = brain.reads.length;
   await keys('?');
-  await until(() => Ed.getBuffer(' *Brain status keys*')?.text.includes('Mark done'), 'the menu');
+  await until(() => Ed.getBuffer(' *second-brain status keys*')?.text.includes('Mark done'), 'the menu');
   assert.equal(Ed.windowList().length, windows + 1);
   await keys('g');
   await until(() => brain.reads.length > n && loaded(), 'the refresh the menu ran');
-  assert.equal(Ed.windowList().length, windows); assert.ok(!Ed.getBuffer(' *Brain status keys*'));
+  assert.equal(Ed.windowList().length, windows); assert.ok(!Ed.getBuffer(' *second-brain status keys*'));
   assert.equal(E.current, dash());
 });
 
@@ -203,7 +203,7 @@ test('RET opens a task or a note as its document, which saves without the dashbo
   }
   L.call('kill-buffer', [dash()]);
   await keys('G A'); await type(' More.');
-  await saying(/Saved in Brain: Recent note/, () => keys('C-x C-s'));
+  await saying(/Saved in second-brain: Recent note/, () => keys('C-x C-s'));
   assert.equal((await body(ids[4])).text, 'Note text More.');
 });
 
@@ -216,7 +216,7 @@ test('a and n write a task and a document in their drafts', async () => {
   Ed.setWindowBuffer(dash());
   await answer('n', 'New document'); await until(() => E.current.brainNote, 'the draft');
   assert.equal((await brain.titled('New document')).length, 0, 'the first save makes it');
-  await saying(/Saved in Brain: New document/, () => keys('ESC C-x C-s'));
+  await saying(/Saved in second-brain: New document/, () => keys('ESC C-x C-s'));
   assert.equal((await brain.titled('New document')).length, 1);
 });
 
@@ -244,7 +244,7 @@ test('o lists the links of a task, RET there follows one, l lists the backlinks'
   await brain.add(issue('Beta next task', { text: `[words](id:${gamma}) and [more](id:${note})` })); await brain.add(issue('One link', { text: `[one](id:${gamma})` }));
   await show();
   on('Beta next task', 'Next tasks'); await keys('o');
-  await until(() => E.current.name === '*Brain follow*', 'the link list');
+  await until(() => E.current.name === '*second-brain follow*', 'the link list');
   const list = E.current;
   assert.match(list.text, /^# Follow outgoing link: Beta next task\n\n## Links \(2\)\n/);
   assert.ok(list.text.includes(`- [Gamma waiting task](id:${gamma}) · :issue:\n`), list.text);
@@ -254,13 +254,13 @@ test('o lists the links of a task, RET there follows one, l lists the backlinks'
   Ed.setWindowBuffer(list);
   list.readOnly = false; list.text += `- [Gone](id:${crypto.randomUUID()})\n`; list.readOnly = true;
   list.pt = list.text.indexOf('- [Gone');
-  await saying(/Brain link: /, () => keys('RET')); assert.equal(E.current, list);
+  await saying(/second-brain link: /, () => keys('RET')); assert.equal(E.current, list);
   await keys('q'); assert.ok(!Ed.windowFor(list));
   Ed.setWindowBuffer(dash()); on('One link', 'Next tasks'); await keys('o');
   await until(() => E.current.brainNote?.id === gamma, 'the only link opens at once');
   Ed.setWindowBuffer(dash()); on('Gamma waiting task', 'Waiting'); await keys('l');
   await until(() => /Backlinks \(2\)/.test(E.current.text), 'the backlinks');
-  await assert.rejects(async () => { Ed.setWindowBuffer(dash()); L.call('brain-status-follow-link', []); }, /Not in a Brain status link list/);
+  await assert.rejects(async () => { Ed.setWindowBuffer(dash()); L.call('second-brain-status-follow-link', []); }, /Not in a second-brain status link list/);
 });
 
 test('a link whose answer arrives after a minibuffer opened is not opened', async () => {
@@ -268,7 +268,7 @@ test('a link whose answer arrives after a minibuffer opened is not opened', asyn
   await brain.add(issue('Beta next task', { text: `[words](id:${gamma}) and [more](id:${note})` }));
   await show();
   on('Beta next task', 'Next tasks'); await keys('o');
-  await until(() => E.current.name === '*Brain follow*', 'the link list');
+  await until(() => E.current.name === '*second-brain follow*', 'the link list');
   E.current.pt = E.current.text.indexOf('- [Gamma');
   const h = brain.hold('/v1/show');
   await keys('RET'); await h.arrived;

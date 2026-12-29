@@ -85,7 +85,7 @@ export interface Config {
   writablePaths: string[];
   refusePaths: string[];
   models: ModelsConfig;
-  /* The second brain (server/brain.mts): where it is, the credential with edwind's key, and tags for new notes. */
+  /* second-brain (server/brain.mts): where it is, the credential with edwind's key, and tags for new notes. */
   brain?: BrainConfig;
   agentHub?: agentSessionsModule.AgentHubConfig;
   configFile?: string;
@@ -160,7 +160,7 @@ export function loadConfig(file: string): Config {
     if (m.baseUrl !== undefined) { if (typeof m.baseUrl !== 'string') throw new Error(`${file}: models.${name}.baseUrl must be a string`); checkUrl(`models.${name}.baseUrl`, m.baseUrl); }
     if (m.credential !== undefined && (typeof m.credential !== 'string' || !/^[a-z0-9-]{1,32}$/.test(m.credential))) throw new Error(`${file}: models.${name}.credential must be a credential name`);
   }
-  /* Where plain http to brain may go is checked when a request is made. */
+  /* Where plain http to second-brain may go is checked when a request is made. */
   if (cfg.brain !== undefined) {
     try {
       out.brain = brainConfig(cfg.brain, out.models);

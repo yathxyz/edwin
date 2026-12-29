@@ -1,4 +1,4 @@
-/* Documents of the second brain. Everything is asked with `ask`: on the desktop through the second-brain program,
+/* Documents of second-brain. Everything is asked with `ask`: on the desktop through the second-brain program,
    in an attached frame through edwind. A document opens as a Markdown draft with its fields in front matter and is
    saved by `put`, which sends only the fields that changed, on top of what was read. Files and addresses open as
    read-only records. The agenda is computed here from the open documents tagged issue. */
@@ -52,7 +52,7 @@ interface BrainStatusApi {
   node(ref: string): Promise<BrainNode>;
   /* TASK with FIELDS, as changeFields gives them. */
   changed(task: BrainTask, fields: BrainFields): BrainTask;
-  /* Make that change: the task as Brain has it then, and what somebody else changed beside it. */
+  /* Make that change: the task as second-brain has it then, and what somebody else changed beside it. */
   change(task: BrainTask, fields: BrainFields): Promise<{ task: BrainTask; also: string }>;
   stateOf(task: BrainTask): string;
   /* A task change's fields from Scheme, bounded; TEXT is the longest title. */
@@ -97,10 +97,10 @@ const oneLine = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u202
 
 /* What the service said, {code, answer}; WRITE: something may have been saved when the answer does not say. */
 function said(x: unknown, via: BrainVia, write: boolean): BrainReply {
-  if (!isObj(x) || typeof x.code !== 'number') return { via, error: { kind: 'unavailable', report: 'Brain gave an answer that cannot be read', unknown: write } };
+  if (!isObj(x) || typeof x.code !== 'number') return { via, error: { kind: 'unavailable', report: 'second-brain gave an answer that cannot be read', unknown: write } };
   const { code, answer } = x;
   if (code >= 200 && code < 300) return { via, value: answer, noteTags: tagsOf(x.note_tags) };
-  const report = isObj(answer) && typeof answer.error === 'string' && answer.error ? oneLine(answer.error) : `Brain refused this (${code})`;
+  const report = isObj(answer) && typeof answer.error === 'string' && answer.error ? oneLine(answer.error) : `second-brain refused this (${code})`;
   const refused = code >= 400 && code < 500;
   return { via, error: { kind: code === 409 ? 'conflict' : refused ? 'refused' : 'unavailable', report, unknown: write && !refused, more: isObj(answer) ? answer.more : undefined } };
 }
@@ -118,9 +118,9 @@ async function askProgram(method: string, path: string, body: unknown, o: AskOpt
     const missing = result[0] === intern('missing');
     return { via, error: { kind: missing ? 'missing' : 'unavailable', report: problem, unknown: write && !missing } };
   }
-  if (result[5]) return lost('Brain’s answer is too long (4 MiB at most)');
+  if (result[5]) return lost('second-brain’s answer is too long (4 MiB at most)');
   try { return said(JSON.parse(result[2] as string), via, write); }
-  catch { return lost('Brain gave an answer that cannot be read'); }
+  catch { return lost('second-brain gave an answer that cannot be read'); }
 }
 async function askEdwind(method: string, path: string, body: unknown): Promise<BrainReply> {
   const via = 'edwind', write = method !== 'GET';
@@ -151,7 +151,7 @@ const words = (x: unknown): string[] => (Array.isArray(x) ? x : []).filter((t): 
 const tagsOf = (x: unknown) => words(x).map(oneLine).filter(t => t);
 const text = (x: unknown) => (typeof x === 'string' ? x : '');
 function rowOf(r: unknown): BrainRow {
-  if (!isObj(r) || typeof r.id !== 'string' || !r.id) return signal('user-error', 'Brain gave something that is not a document');
+  if (!isObj(r) || typeof r.id !== 'string' || !r.id) return signal('user-error', 'second-brain gave something that is not a document');
   return { id: r.id, title: text(r.title), place: text(r.place), at: text(r.at), tags: tagsOf(r.tags), base: typeof r.base === 'number' ? r.base : 0,
     body: isObj(r.body) ? r.body : {}, by: text(r.made_by), made: text(r.made_at), gone: r.gone === true };
 }
@@ -161,7 +161,7 @@ async function find(q: Query, most: number, o?: AskOptions): Promise<{ rows: Bra
   const rows = new Map<string, BrainRow>();
   for (let skip = 0; ;) {
     const limit = Math.min(PAGE, most + 1 - skip), v = answered(await ask('GET', query('/v1/find', { ...q, limit, ...(skip ? { skip } : {}) }), undefined, o));
-    if (!isObj(v) || !Array.isArray(v.found)) return signal('user-error', 'Brain did not give a list');
+    if (!isObj(v) || !Array.isArray(v.found)) return signal('user-error', 'second-brain did not give a list');
     // Something added while the pages are read moves rows to the next page: each is taken once.
     for (const r of v.found.map(rowOf)) rows.set(r.id, r);
     skip += v.found.length;
@@ -187,7 +187,7 @@ const node = async (ref: string, o?: AskOptions) => nodeOf(answered(await ask('G
 /* The key that asks: its name, the tags that hide what carries them and that it sees, and the way it was asked. */
 async function identity(o?: AskOptions) {
   const r = await ask('GET', '/v1/whoami', undefined, o), v = answered(r);
-  if (!isObj(v) || !isObj(v.key) || typeof v.key.name !== 'string' || !isObj(v.hiding)) return signal('user-error', 'Brain did not say whose key this is');
+  if (!isObj(v) || !isObj(v.key) || typeof v.key.name !== 'string' || !isObj(v.hiding)) return signal('user-error', 'second-brain did not say whose key this is');
   const unseen = words(v.does_not_see);
   return { name: v.key.name, hiding: new Set(Object.keys(v.hiding).filter(t => !unseen.includes(t))), via: r.via, noteTags: r.noteTags ?? [], value: v };
 }
@@ -197,7 +197,7 @@ function noteRefAt(b: EdBuffer) {
   const id = Notes.idAtPoint(b);
   return id ? `${NOTE_SCHEME}:${id}` : null;
 }
-/* The document with the title or name TITLE; with several, the first Brain names. */
+/* The document with the title or name TITLE; with several, the first second-brain names. */
 async function noteTitled(title: string) {
   if (!hasBrain()) return null;
   const r = await ask('GET', showPath(title));
@@ -210,18 +210,18 @@ async function noteTitled(title: string) {
 /* ---------- saving ---------- */
 /* A value as text that is the same for the same fields in any order. */
 const canon = (x: unknown): string => JSON.stringify(x ?? null, (_, v) => (isObj(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v));
-/* Brain sorts tags, and an empty text is as none. */
+/* second-brain sorts tags, and an empty text is as none. */
 const plainField = (k: string, x: unknown) => canon(k === 'tags' ? [...new Set(words(x))].sort() : k === 'text' && x === '' ? null : x);
 const same = (k: string, a: unknown, b: unknown) => plainField(k, a) === plainField(k, b);
 const brief = (x: unknown) => { const t = oneLine(typeof x === 'string' ? x : x === null || x === undefined ? 'nothing' : JSON.stringify(x)); return t.length > 60 ? t.slice(0, 60) + '…' : t; };
 const fresh = (): BrainDraft => ({ id: crypto.randomUUID(), base: 0, view: {}, lost: [] });
-/* Save NOW, all fields of draft D, as the fields that differ from those read; D.view is then what Brain has.
+/* Save NOW, all fields of draft D, as the fields that differ from those read; D.view is then what second-brain has.
    Somebody else's change to other fields is no conflict and is taken over; one to the same field is, but tags put
    on and taken off by both are joined. A change of tags stops a new text once, as it may have opened a private
-   document. A conflict moves D on to what Brain has now, so that a save after it goes on top; after any other failure
-   D is as it was. A write whose answer was lost may be sent again: Brain takes a new document's ID once, and a change
+   document. A conflict moves D on to what second-brain has now, so that a save after it goes on top; after any other failure
+   D is as it was. A write whose answer was lost may be sent again: second-brain takes a new document's ID once, and a change
    only on the state it was made from. D.lost tells our own earlier write from somebody else's, and while it is not
-   empty, what Brain has is read even when there is nothing to send. APART, with a save that took over changes, is the
+   empty, what second-brain has is read even when there is nothing to send. APART, with a save that took over changes, is the
    state for a draft that does not show them: a save from it meets them again. */
 async function put(d: BrainDraft, now: BrainFields, via?: BrainVia): Promise<BrainPut> {
   const sent = now, before = { base: d.base, view: d.view, lost: [...d.lost] };
@@ -239,14 +239,14 @@ async function put(d: BrainDraft, now: BrainFields, via?: BrainVia): Promise<Bra
     const r = nothing ? null : await ask('POST', '/v1/save', create ? { id: d.id, body: set } : { ref: d.id, base: d.base, set }, { via });
     if (r && !r.error) {
       const change = isObj(r.value) && r.value.change;
-      if (typeof change !== 'number') { d.lost.push(set); return failed({ kind: 'unknown', report: 'Brain did not say what it saved' }); }
+      if (typeof change !== 'number') { d.lost.push(set); return failed({ kind: 'unknown', report: 'second-brain did not say what it saved' }); }
       // A document made by an earlier request may have been changed since: CHANGE is then not of what was sent.
       const again = create && (r.value as BrainFields).same === true;
       Object.assign(d, { base: change, view: now, lost: again ? [...d.lost, {}] : [] });
       if (again) continue;
       return saved('saved');
     }
-    const { kind, report, unknown, more } = r?.error ?? { kind: 'conflict', report: 'Brain does not have this document any more', unknown: false };
+    const { kind, report, unknown, more } = r?.error ?? { kind: 'conflict', report: 'second-brain does not have this document any more', unknown: false };
     if (unknown) d.lost.push(set);
     if (kind !== 'conflict') return failed({ kind: unknown ? 'unknown' : kind === 'refused' ? 'refused' : 'unavailable', report });
     let body = isObj(more) && isObj(more.body) ? more.body : null, change = isObj(more) && typeof more.change === 'number' ? more.change : 0;
@@ -270,7 +270,7 @@ async function put(d: BrainDraft, now: BrainFields, via?: BrainVia): Promise<Bra
     if (clash.length || beside.includes('tags') && !same('text', now.text, newest.text)) return { kind: 'conflict', report: `Changed there meanwhile: ${said(theirs)}`, now };
     if (beside.length) also += `; changed there meanwhile: ${said(beside)}`;
   }
-  return failed({ kind: 'unavailable', report: 'Brain’s document changes too fast; save again' });
+  return failed({ kind: 'unavailable', report: 'second-brain’s document changes too fast; save again' });
 }
 /* Make a document at once and return its ID. The same request is sent again when the answer is lost. */
 async function create(body: BrainFields, via?: BrainVia): Promise<BrainDraft> {
@@ -334,7 +334,7 @@ function parse(s: string): BrainFields {
   return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined && v !== null));
 }
 
-/* ---------- Brain sessions for Scheme ---------- */
+/* ---------- second-brain sessions for Scheme ---------- */
 const tagText = (x: unknown) => { const ts = tagsOf(x); return ts.length ? `:${ts.join(':')}:` : ''; };
 /* Keep labels on one line, with brackets replaced so they cannot terminate a Markdown link. */
 const linkText = (s: string) => oneLine(s).replace(/\[/g, '(').replace(/\]/g, ')');
@@ -362,17 +362,17 @@ function generation() {
   if (key !== routeKey) { routeKey = key; routeGeneration++; }
   return routeGeneration;
 }
-const sessionOf = (x: SchemeValue) => (sessions.has(x as object) ? x as unknown as BrainSession : signal('wrong-type-argument', 'Expected a Brain session', x));
+const sessionOf = (x: SchemeValue) => (sessions.has(x as object) ? x as unknown as BrainSession : signal('wrong-type-argument', 'Expected a second-brain session', x));
 const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
 const sessionLive = (s: BrainSession) => !s.detached && frameLive(s.frame) && s.generation === generation();
 function detach(s: BrainSession) { s.detached = true; attachedSessions.delete(s); for (const stop of [...s.stops]) stop(); }
 // The host ends a session when its frame goes: its reads are rejected and their processes stopped.
 Ed.onFrameEvent(() => { for (const s of attachedSessions) if (!frameLive(s.frame)) detach(s); });
-const ended = () => new L.SchemeError('thread-cancelled', 'The Brain session has ended', []);
+const ended = () => new L.SchemeError('thread-cancelled', 'The second-brain session has ended', []);
 const validRef = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && x.length <= 300 && !/[\x00-\x1f\x7f]/.test(x);
 const rowData = (r: BrainHit): SchemeValue => [r.id, r.title, r.place, L.listOf(r.tags), r.named];
 const nodeData = (n: BrainNode): SchemeValue => [n.id, n.title, n.links.slice(0, 1000).map(l => [l.section, l.target ?? false, l.title, l.note])];
-L.D('brain-attach', '[FRAME]', 'A Brain session for FRAME, the current frame by default, or the symbol unavailable.', ([f]: SchemeValue[]) => {
+L.D('brain-attach', '[FRAME]', 'A second-brain session for FRAME, the current frame by default, or the symbol unavailable.', ([f]: SchemeValue[]) => {
   const frame = L.absent(f) ? E.frame ?? E.implicit : f as object;
   if (!frame || !frameLive(frame)) return signal('wrong-type-argument', 'Expected a live frame', f);
   if (!hasBrain()) return intern('unavailable');
@@ -414,9 +414,9 @@ L.D('%brain-debounce', 'MS CALLBACK', 'Schedule CALLBACK with background editor 
 });
 /* The node picker's minibuffer. Scheme owns the rows, labels, questions and which reply is current; PUBLISH
    installs labels only while this reader is live in its frame, and a moved highlight stays on its node's ID. What
-   Brain gave for the text that stands there is not filtered again. A row that has it only in its text is taken when
+   second-brain gave for the text that stands there is not filtered again. A row that has it only in its text is taken when
    the highlight is moved onto it. Returns #(TEXT ROW MOVED?), with ROW #f for text that names no shown row. */
-Ed.blockingEditorPrimitive('%brain-read-node', 'PROMPT INITIAL LABELS ROWS CHANGE ANNOTATE EXIT', 'Read a Brain node in the minibuffer, starting with LABELS for ROWS (internal).', async ([prompt, initial, ls, rows, change, annotate, exit]) => {
+Ed.blockingEditorPrimitive('%brain-read-node', 'PROMPT INITIAL LABELS ROWS CHANGE ANNOTATE EXIT', 'Read a second-brain node in the minibuffer, starting with LABELS for ROWS (internal).', async ([prompt, initial, ls, rows, change, annotate, exit]) => {
   const owner = E.frame, shown = new Map<string, SchemeValue>();
   let labels: string[] = [], moved = false, first = 0, answered = L.S.str(initial);
   const mini = () => (E.frame === owner && E.mini?.opts === opts && !E.mini.done ? E.mini : null);
@@ -452,9 +452,9 @@ Ed.blockingEditorPrimitive('%brain-read-node', 'PROMPT INITIAL LABELS ROWS CHANG
 });
 
 /* ---------- a document as a buffer ---------- */
-/* TEXT in the read-only brain buffer B. */
+/* TEXT in the read-only second-brain buffer B. */
 function show(b: EdBuffer, text: string) {
-  if (b.mode !== 'brain-mode') Ed.switchMajorMode(b, 'brain-mode');
+  if (b.mode !== 'second-brain-mode') Ed.switchMajorMode(b, 'second-brain-mode');
   b.readOnly = true; b.evilState = 'motion';
   if (b.text !== text) { b.text = text; b.pt = Math.min(b.pt, b.rope.length); b.modified = false; Ed.clearUndo(b); }
 }
@@ -479,7 +479,7 @@ function recordText(n: BrainNode) {
 const draftOf = (id: string) => E.buffers.find(b => b.brainNote?.id === id);
 /* A private, fileless Markdown buffer for draft D, found by its ID and not by its title. */
 function noteBuffer(d: BrainNoteDraft, contents: string, at = 0) {
-  const b = Ed.freshBuffer(`*brain note: ${oneLine(d.title) || d.id}*`);
+  const b = Ed.freshBuffer(`*second-brain note: ${oneLine(d.title) || d.id}*`);
   Ed.registerBuffer(b);
   Ed.switchMajorMode(b, 'markdown-mode');
   b.text = contents; b.pt = at; Ed.clearUndo(b); Ed.markSaved(b); b.modified = !d.base;
@@ -511,7 +511,7 @@ async function prepareNode(n: BrainNode): Promise<() => EdBuffer> {
     };
   }
   return () => {
-    const b = Ed.getBufferCreate(`*brain: ${oneLine(n.title) || n.id}*`);
+    const b = Ed.getBufferCreate(`*second-brain: ${oneLine(n.title) || n.id}*`);
     show(b, recordText(n)); b.pt = 0;
     Ed.setWindowBuffer(b); return b;
   };
@@ -534,7 +534,7 @@ async function openNoteLocation(hit: NotesLocation, id: string, served: boolean,
   return b;
 }
 
-/* A note file of this session or the notes directory goes before Brain, and a local copy after it. */
+/* A note file of this session or the notes directory goes before second-brain, and a local copy after it. */
 async function open(ref: string, active: () => boolean = brainTarget().active): Promise<EdBuffer | false> {
   const id = ref.startsWith(`${NOTE_SCHEME}:`) ? ref.slice(NOTE_SCHEME.length + 1) : null;
   if (id !== null) {
@@ -583,7 +583,7 @@ async function visitJournal([date, direction]: SchemeValue[]): Promise<SchemeVal
   const dir = ['day', 'next', 'previous'].find(s => direction === intern(s)), exact = dir === 'day';
   if (!dir || !(exact ? typeof date === 'string' : date === false)) return signal('wrong-type-argument', 'Expected a calendar date and day, or #f and previous/next');
   const day = exact ? date : cur().brainNote?.journal?.date;
-  if (!journalDay(day)) return signal('user-error', exact ? 'Not a journal date in the local time zone' : 'Visit a Brain journal entry first');
+  if (!journalDay(day)) return signal('user-error', exact ? 'Not a journal date in the local time zone' : 'Visit a second-brain journal entry first');
   requireBrain();
   const { active } = brainTarget(), choice = L.get('journal-hiding-tag'), row = await journalRow(day, dir);
   if (!active()) return false;
@@ -592,7 +592,7 @@ async function visitJournal([date, direction]: SchemeValue[]): Promise<SchemeVal
     if (display && active()) display();
     return false;
   }
-  if (!exact) return signal('user-error', `No ${dir} Brain journal entry`);
+  if (!exact) return signal('user-error', `No ${dir} second-brain journal entry`);
   let b = E.buffers.find(b => b.brainNote?.base === 0 && b.brainNote.journal?.date === day);
   if (!b) {
     const tz = Ed.host.localTimeZone ? Ed.host.localTimeZone() ?? '' : Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -624,7 +624,7 @@ function displayJournal(b: EdBuffer, hidden: boolean, readOnly: boolean) {
   const name = `*Journal ${j.date} (${hidden ? 'private' : 'open'}${j.multiple ? '; multiple entries' : ''})*`;
   if (b.name !== name) b.name = L.call('generate-new-buffer-name', [name]) as string;
   Ed.setWindowBuffer(b);
-  L.call('brain-journal-mode', [1]);
+  L.call('second-brain-journal-mode', [1]);
   b.pt = b.rope.length;
   if (b.readOnly) {
     if (E.evil) EC.setState(b, 'motion');
@@ -638,7 +638,7 @@ const visitJournalProc = L.D<SchemeProcedure>('%brain-journal-visit', 'DATE DIRE
   'Visit a journal entry (internal).', visitJournal);
 visitJournalProc.gen = function* (args) {
   if (!L.S.canSuspendHere()) return visitJournal(args) as unknown as SchemeValue; // tail result awaited by the command loop
-  return (yield new L.S.Block(visitJournal(args), 'the Brain journal')) as SchemeValue;
+  return (yield new L.S.Block(visitJournal(args), 'the second-brain journal')) as SchemeValue;
 };
 
 /* ---------- saving a document ---------- */
@@ -658,11 +658,11 @@ function writeFields(b: EdBuffer, stands: BrainFields, now: BrainFields) {
   const { head, text: s } = render(now), kept = same('text', stands.text, now.text);
   Ed.applyBufferEdits(b, [{ pos: 0, del: b.text.length - (kept ? text(stands.text).length : 0), ins: kept ? s.slice(0, head) : s, target: 0 }]);
 }
-/* What Brain has now, beside the draft B. The same text shown for the same draft already is left there. */
+/* What second-brain has now, beside the draft B. The same text shown for the same draft already is left there. */
 const comparisonDrafts = new WeakMap<EdBuffer, EdBufferHandle>();
 function showConflict(b: EdBuffer, contents: string) {
   if (Ed.windowList().some(w => comparisonDrafts.get(w.buffer)?.source === b && w.buffer.readOnly && !w.buffer.modified && w.buffer.text === contents)) return;
-  const j = b.brainNote?.journal ?? captureOwners.get(b)?.journal, label = j ? `*Journal current: ${j.date}*` : `*brain current: ${b.name}*`;
+  const j = b.brainNote?.journal ?? captureOwners.get(b)?.journal, label = j ? `*Journal current: ${j.date}*` : `*second-brain current: ${b.name}*`;
   const current = Ed.getBufferCreate(L.call('generate-new-buffer-name', [label]) as string);
   if (j) { current.brainJournalComparison = j; Ed.isolateYanks(current); }
   Ed.switchMajorMode(current, 'markdown-mode');
@@ -677,7 +677,7 @@ async function saveJournal(d: BrainDraft, j: BrainJournalDraft, body: string): P
   if (!j.requiredTags.length && j.tag !== false || d.base && !j.requiredTags.every(t => words(d.view.tags).includes(t)))
     return refuse('This journal entry is open or its hiding tags have changed; nothing was sent');
   const { hiding, via } = await identity(), bare = j.requiredTags.find(t => !hiding.has(t));
-  if (bare !== undefined) return refuse(`${bare} hides nothing for this Brain key; nothing was sent`);
+  if (bare !== undefined) return refuse(`${bare} hides nothing for this second-brain key; nothing was sent`);
   if (d.base) return put(d, { ...d.view, text: body }, via);
   if ((await find(entriesOf(j.date), PAGE, { via })).rows.some(r => r.id !== d.id)) return refuse('A journal entry now exists for this day; reopen it and merge your draft');
   return put(d, { title: j.date, tags: [...new Set(['journal', ...j.requiredTags])], journal: { date: j.date, tz: j.tz }, text: body }, via);
@@ -719,7 +719,7 @@ async function saveNote(b: EdBuffer): Promise<false> {
   }
   const outcome = [intern(r.kind), label(), 'report' in r ? r.report : r.also];
   present(() => { L.call('brain-note-save-outcome', [b, outcome]); });
-  // Whatever Scheme did with it, only a save Brain took succeeds.
+  // Whatever Scheme did with it, only a save second-brain took succeeds.
   return 'report' in r ? Ed.userErrorInFrame(frame, `${label()}: ${r.report}`) : false;
 }
 
@@ -736,16 +736,16 @@ function inheritedPrivacy(j: BrainJournalDraft) {
 /* BODY, a document made from the journal entry J, with the tags that hide J. */
 async function fromJournal(j: BrainJournalDraft, body: BrainFields): Promise<{ body: BrainFields; via: BrainVia }> {
   const required = copyTags(j), { hiding, via } = await identity(), bare = required.find(t => !hiding.has(t));
-  if (bare !== undefined) return signal('user-error', `Journal ${j.date}: ${bare} hides nothing for this Brain key; nothing was created`);
+  if (bare !== undefined) return signal('user-error', `Journal ${j.date}: ${bare} hides nothing for this second-brain key; nothing was created`);
   return { body: { ...body, tags: [...new Set([...words(body.tags), ...required])] }, via };
 }
 async function openRef([ref]: SchemeValue[]): Promise<SchemeValue> { await open(refOf(ref) ?? signal('user-error', 'No document'), brainTarget().active); return false; }
 const openProc = L.D<SchemeProcedure>('%brain-open', 'REF', 'Open the document REF as editable Markdown, or a file or an address as a record (internal).', openRef);
 openProc.gen = function* (args) {
   if (!L.S.canSuspendHere()) return openRef(args) as unknown as SchemeValue; // tail result awaited by the command loop
-  return (yield new L.S.Block(openRef(args), 'the Brain document')) as SchemeValue;
+  return (yield new L.S.Block(openRef(args), 'the second-brain document')) as SchemeValue;
 };
-Ed.blockingEditorPrimitive('%brain-note-draft', 'TITLE TEXT POINT TAGS', 'Show a new document titled TITLE with TEXT and TAGS, from a journal entry also the tags that hide it, and point at POINT in the text; Brain gets it on its first save (internal).', async ([title, contents, at, tags]) => {
+Ed.blockingEditorPrimitive('%brain-note-draft', 'TITLE TEXT POINT TAGS', 'Show a new document titled TITLE with TEXT and TAGS, from a journal entry also the tags that hide it, and point at POINT in the text; second-brain gets it on its first save (internal).', async ([title, contents, at, tags]) => {
   requireBrain();
   const { w, active } = brainTarget(), name = titleOf(title), j = Notes.journalSource(cur()), own = { title: name, tags: await noteTags(texts(tags)), text: L.S.str(contents) };
   const body = j ? (await fromJournal(j, own)).body : own;
@@ -761,18 +761,18 @@ Ed.blockingEditorPrimitive('%brain-note-create', 'TITLE TEXT TAGS', 'Make a docu
   const made = j ? await fromJournal(j, { ...body, tags: texts(tags) }) : { body: { ...body, tags: await noteTags(texts(tags)) } as BrainFields, via: undefined };
   return [(await create(made.body, made.via)).id, name];
 });
-L.D('%brain-require', '', 'An error in a frame that has no way to ask Brain (internal).', () => { requireBrain(); return false; });
+L.D('%brain-require', '', 'An error in a frame that has no way to ask second-brain (internal).', () => { requireBrain(); return false; });
 L.D('%brain-journal-privacy', '', 'In a journal entry, #(DATE PRIVACY TAGS): the hiding tags what is made from it inherits, said and listed; elsewhere #f (internal).', () => {
   const j = Notes.journalSource(cur());
   return j ? [j.date, inheritedPrivacy(j), L.listOf(copyTags(j))] : false;
 });
-L.D('%brain-note-ref', '', 'The Brain reference of the note at point, or #f (internal).', () => noteRefAt(cur()) ?? false);
-Ed.blockingEditorPrimitive('%brain-whoami', '', 'What Brain says of the key it is asked with, as text (internal).', async () => {
+L.D('%brain-note-ref', '', 'The second-brain reference of the note at point, or #f (internal).', () => noteRefAt(cur()) ?? false);
+Ed.blockingEditorPrimitive('%brain-whoami', '', 'What second-brain says of the key it is asked with, as text (internal).', async () => {
   requireBrain();
   const { value, via } = await identity();
   return `${JSON.stringify(value, null, 2)}\n\nAsked through ${via === 'edwind' ? 'edwind' : 'the second-brain program'}.\n`;
 });
-L.D('%brain-show', 'BUFFER TEXT', 'Show TEXT in BUFFER, read-only in brain-mode (internal).', ([b, s]: SchemeValue[]) => { show(Ed.toBuffer(b), L.S.str(s)); return false; });
+L.D('%brain-show', 'BUFFER TEXT', 'Show TEXT in BUFFER, read-only in second-brain-mode (internal).', ([b, s]: SchemeValue[]) => { show(Ed.toBuffer(b), L.S.str(s)); return false; });
 L.D('%brain-side-window', 'BUFFER', 'Show BUFFER in a new window on the right that q closes, keeping the selection (internal).', ([b]: SchemeValue[]) => {
   const sel = E.sel!, w = Ed.splitWindow(sel, 'right'); w.popup = true;
   Ed.setWindowBuffer(Ed.toBuffer(b), w); Ed.selectWindow(sel); return false;
@@ -802,7 +802,7 @@ interface AgendaRow { task: BrainTask; section: string; why: string | null; day:
 /* A line of the agenda: its text, the spans of it that have a face (start, end, face) and the row it shows. */
 interface AgendaLine { text: string; spans: [number, number, number][]; row?: AgendaRow }
 type AgendaView = 'week' | 'list';
-/* FROM: the day it was read; UPTO: the last change of Brain that is in it; ASKED identifies the query in `fills`. */
+/* FROM: the day it was read; UPTO: the last change of second-brain that is in it; ASKED identifies the query in `fills`. */
 interface Agenda { view: AgendaView; lines: AgendaLine[]; rows: AgendaRow[]; from: string; more: boolean; upto: number; asked: number; failed: boolean }
 interface AgendaRows { rows: AgendaRow[]; more: boolean; from: string; fromFields: SchemeValue; upto: number }
 // #f means the agenda created this popup. A rebind (even away and back) ends the return entry.
@@ -820,7 +820,7 @@ function taskOf(r: BrainRow, body = r.body): BrainTask {
   return { id: r.id, ref: words(body.names).find(n => /^task:./.test(n)) ?? r.id.replace(/-/g, '').slice(-8), title: r.title, tags: r.tags.filter(t => t !== ISSUE),
     by: r.by === 'owner' ? '' : r.by, base: r.base, view: { ...body, title: r.title, tags: words(body.tags).length ? body.tags : r.tags } };
 }
-/* The task draft D holds, as it was saved or as Brain has it. */
+/* The task draft D holds, as it was saved or as second-brain has it. */
 const taskMade = (d: BrainDraft, by = '') => taskOf({ id: d.id, title: text(d.view.title), place: 'document', at: '', tags: tagsOf(d.view.tags), base: d.base, body: d.view, by, made: '', gone: false });
 const prop = (t: BrainTask, k: string) => oneLine(text(t.view[k]));
 const stateOf = (t: BrainTask) => prop(t, 'state') || 'todo';
@@ -837,7 +837,7 @@ function changed(task: BrainTask, { add_tags, remove_tags, ...fields }: BrainFie
   return { ...task, title: text(view.title), tags: tagsOf(tags).filter(t => t !== ISSUE), view };
 }
 const mayHave = (r: { kind: string; report: string }) => (r.kind === 'unknown' ? `${r.report}; it may have been saved` : r.report);
-/* Make a change of a task against what was read of it. One Brain does not take is reported, and is not sent again. */
+/* Make a change of a task against what was read of it. One second-brain does not take is reported, and is not sent again. */
 async function change(task: BrainTask, fields: BrainFields): Promise<{ task: BrainTask; also: string }> {
   const next = changed(task, fields), d: BrainDraft = { id: task.id, base: task.base, view: task.view, lost: [] }, r = await put(d, next.view);
   return 'report' in r ? signal('user-error', mayHave(r)) : { task: taskMade(d, task.by), also: r.also };
@@ -872,7 +872,7 @@ const openTasks = async (o?: AskOptions) => {
 };
 async function lastChange(since: string | number, limit = 1) {
   const v = answered(await ask('GET', query('/v1/changes', { since, limit })));
-  if (!isObj(v) || typeof v.upto !== 'number' || !Array.isArray(v.changes)) return signal('user-error', 'Brain did not say what changed');
+  if (!isObj(v) || typeof v.upto !== 'number' || !Array.isArray(v.changes)) return signal('user-error', 'second-brain did not say what changed');
   return { upto: v.upto, more: v.more === true, rows: v.changes.map(rowOf) };
 }
 /* UPTO, the last change before the read, is asked for when it is not given. */
@@ -931,9 +931,9 @@ function anchored(lines: AgendaLine[], was: number, row: AgendaRow | undefined) 
   const at = row ? [nearest(r => placed(r) === placed(row)), nearest(r => r.task.id === row.task.id)].find(i => i >= 0) : undefined;
   return at ?? Math.min(was, lines.length - 1);
 }
-/* Ask Brain and write VIEW into the agenda buffer. Brain is asked first, so one that cannot answer leaves the
+/* Ask second-brain and write VIEW into the agenda buffer. second-brain is asked first, so one that cannot answer leaves the
    buffer as it was. With KEEP point stays on its task where the new view has it, else on its line; without, it goes
-   to today's line, or the first task. FOLLOWING: the agenda that is read again because Brain changed, up to UPTO. */
+   to today's line, or the first task. FOLLOWING: the agenda that is read again because second-brain changed, up to UPTO. */
 async function fillAgenda(view: AgendaView, keep: boolean, following?: { buffer: EdBuffer; agenda: Agenda; upto?: number }, active?: () => boolean) {
   const mine = following ? fills : ++fills;
   if (!following) explicitFills++;
@@ -949,14 +949,14 @@ async function fillAgenda(view: AgendaView, keep: boolean, following?: { buffer:
       return buffer;
     }
   }
-  const b = Ed.getBufferCreate(AGENDA), old = b.mode === 'brain-agenda-mode' ? b.agenda as Agenda | undefined : undefined;
+  const b = Ed.getBufferCreate(AGENDA), old = b.mode === 'second-brain-agenda-mode' ? b.agenda as Agenda | undefined : undefined;
   // An answer to an earlier question than the one the buffer shows is not written over it.
   if (old && mine < old.asked) return b;
   const { lines, today } = layout(view, read);
   const ws = Ed.windowList().filter(w => w.buffer === b && w !== E.sel);
   const was = (pt: number) => { const n = lineNoB(b, pt) - 1; return [n, old!.lines[n]?.row] as const; };
   const marks = keep && old ? [was(b.pt), ...ws.map(w => was(w.pt))] : null;
-  if (b.mode !== 'brain-agenda-mode') Ed.switchMajorMode(b, 'brain-agenda-mode');
+  if (b.mode !== 'second-brain-agenda-mode') Ed.switchMajorMode(b, 'second-brain-agenda-mode');
   b.readOnly = true; b.evilState = 'motion';
   b.text = lines.map(l => l.text).join('\n') + '\n';
   b.agenda = { view, lines, rows: read.rows, from: read.from, more: read.more, upto: read.upto, asked: mine, failed: false };
@@ -997,11 +997,11 @@ async function refreshAgenda(privateCopy = false): Promise<SchemeValue> {
   try { await fillAgenda((b.agenda as Agenda).view, true); Ed.scheduleRender(); return false; }
   catch (e) { return privateCopy || Ed.errorText(e); }
 }
-/* The agenda a window shows follows Brain: every few seconds it asks what changed, reads the tasks again when one of
+/* The agenda a window shows follows second-brain: every few seconds it asks what changed, reads the tasks again when one of
    them did or the day is another, and leaves the window and the minibuffer alone. */
 const POLL_MS = 5000;
 let pollTimer: ReturnType<typeof setTimeout> | undefined, polling = false;
-const agendaShown = () => { const b = Ed.getBuffer(AGENDA); return b && b.mode === 'brain-agenda-mode' && b.agenda && Ed.windowFor(b) ? b : null; };
+const agendaShown = () => { const b = Ed.getBuffer(AGENDA); return b && b.mode === 'second-brain-agenda-mode' && b.agenda && Ed.windowFor(b) ? b : null; };
 function schedulePoll() {
   if (!agendaShown()) { clearTimeout(pollTimer); pollTimer = undefined; return; }
   if (!polling && pollTimer === undefined) pollTimer = setTimeout(() => { pollTimer = undefined; void poll(); }, POLL_MS);
@@ -1020,7 +1020,7 @@ async function poll() {
     } else Object.assign(agenda, { upto, failed: false });
   } catch (e) {
     if (agendaShown() !== buffer || buffer.agenda !== agenda) return;
-    if (!agenda.failed) Ed.message(`The agenda could not follow Brain (r asks again): ${Ed.errorText(e)}`);
+    if (!agenda.failed) Ed.message(`The agenda could not follow second-brain (r asks again): ${Ed.errorText(e)}`);
     agenda.failed = true;
   } finally { polling = false; schedulePoll(); }
 }
@@ -1030,7 +1030,7 @@ async function poll() {
 }
 const prevLexSeg = H.lexSeg;
 H.lexSeg = (b, from, to, seg, budget) => {
-  if (b.mode !== 'brain-agenda-mode' || !b.agenda) return prevLexSeg ? prevLexSeg(b, from, to, seg, budget) : null;
+  if (b.mode !== 'second-brain-agenda-mode' || !b.agenda) return prevLexSeg ? prevLexSeg(b, from, to, seg, budget) : null;
   const c = b._balx as AgendaLex | undefined;
   if (c && c.ver === b.ver && c.from === from && c.to === to) return c;
   const lines = (b.agenda as Agenda).lines, text = seg as string, cls = new Uint8Array(text.length);
@@ -1056,7 +1056,7 @@ Ed.host.page.addStyle('brain-css', `
 .text .ba-tags { color: var(--dim); background: rgb(127 127 127 / 0.12); border-radius: 3px; }
 `);
 
-const agendaOf = (b: EdBuffer) => { if (b.mode !== 'brain-agenda-mode' || !b.agenda) signal('user-error', 'Not in the agenda'); return b.agenda as Agenda; };
+const agendaOf = (b: EdBuffer) => { if (b.mode !== 'second-brain-agenda-mode' || !b.agenda) signal('user-error', 'Not in the agenda'); return b.agenda as Agenda; };
 /* A row the agenda showed, for Scheme to hand back: the task as that line showed it. */
 class TaskRow implements SchemeForeign {
   readonly task: BrainTask;
@@ -1073,7 +1073,7 @@ function rowFor(x: SchemeValue): TaskRow {
   const b = cur(), l = agendaOf(b).lines[lineNoB(b, b.pt) - 1];
   return l?.row ? new TaskRow(l.row.task) : signal('user-error', 'No task on this line');
 }
-const taskIn = (x: SchemeValue) => (x instanceof TaskRow ? x.task : signal('wrong-type-argument', 'Expected a Brain task row', x));
+const taskIn = (x: SchemeValue) => (x instanceof TaskRow ? x.task : signal('wrong-type-argument', 'Expected a second-brain task row', x));
 L.D('%brain-agenda-row', '&optional TASK', 'The row of the agenda that shows TASK, a task id, or the one at point (internal).', ([x]: SchemeValue[]) =>
   rowFor(L.absent(x) ? false : x) as unknown as SchemeValue);
 L.D('%brain-task-row-data', 'ROW', 'The task ROW showed, as the agenda layout has it (internal).', ([x]: SchemeValue[]) => taskData(taskIn(x)));
@@ -1099,7 +1099,7 @@ async function newTask(fields: BrainFields, j: BrainJournalDraft | undefined): P
   return j ? fromJournal(j, body) : { body };
 }
 /* Change the task ROW showed and read the agenda again: #(TASK ALSO REFRESH-ERROR), ALSO what else changed there.
-   A change Brain does not take fails, and the agenda then shows what Brain has. */
+   A change second-brain does not take fails, and the agenda then shows what second-brain has. */
 Ed.blockingEditorPrimitive('%brain-task-change', 'ROW FIELDS', 'Change the task ROW showed with FIELDS, an alist (internal).', async ([x, f]) => {
   const task = taskIn(x), fields = changeFields(f);
   let r: Awaited<ReturnType<typeof change>>;
@@ -1109,7 +1109,7 @@ Ed.blockingEditorPrimitive('%brain-task-change', 'ROW FIELDS', 'Change the task 
 });
 Ed.blockingEditorPrimitive('%brain-agenda-show', 'VIEW', 'Show the agenda of the week (week) or every open task (list), or with #f the one brain-agenda-read-view reads (internal).',
   async ([v]) => { await showAgenda(v === false ? undefined : v === intern('list') ? 'list' : 'week'); return false; });
-Ed.blockingEditorPrimitive('%brain-agenda-redo', '', 'Ask Brain again for what the agenda shows (internal).',
+Ed.blockingEditorPrimitive('%brain-agenda-redo', '', 'Ask second-brain again for what the agenda shows (internal).',
   async () => { await fillAgenda(agendaOf(cur()).view, true); return false; });
 L.D('%brain-agenda-return', '', 'Restore the view the agenda displaced in this window and answer #t; #f when it displaced none (internal).', () => {
   agendaOf(cur());
@@ -1132,7 +1132,7 @@ function about(b: EdBuffer) {
   const sel = EC.stateOf(b) === 'visual' && b.mark !== null ? (([s, e]) => b.rope.slice(s, e).trim())(EC.visualRange(b, true)) : '';
   return [sel, ref ? brainLink(ref, ref) : ''].filter(x => x).join('\n\n');
 }
-L.D('%brain-task-about', '', 'What a task asked for here is about: the Visual selection, then a link to the identified note at point. Refuses without Brain (internal).', () => {
+L.D('%brain-task-about', '', 'What a task asked for here is about: the Visual selection, then a link to the identified note at point. Refuses without second-brain (internal).', () => {
   requireBrain();
   return about(cur());
 });
@@ -1148,13 +1148,13 @@ async function addTask([f]: SchemeValue[]): Promise<SchemeValue> {
 const addProc = L.D<SchemeProcedure>('%brain-task-add', 'FIELDS', 'Add a task with FIELDS, an alist; from a journal entry, with the tags that hide it (internal).', addTask);
 addProc.gen = function* (args) {
   if (!L.S.canSuspendHere()) return addTask(args) as unknown as SchemeValue; // tail result awaited by the command loop
-  return (yield new L.S.Block(addTask(args), 'the Brain task')) as SchemeValue;
+  return (yield new L.S.Block(addTask(args), 'the second-brain task')) as SchemeValue;
 };
 
 /* ---------- the task draft ---------- */
-/* A task is written, or one Brain has changed, in *Task*, in markdown-mode with brain-capture-mode on; Scheme lays
+/* A task is written, or one second-brain has changed, in *Task*, in markdown-mode with second-brain-capture-mode on; Scheme lays
    it out and reads it. The host keeps the tab that owns it, the windows to return to (WIN), the document it is (D)
-   and, for one Brain has, the TASK. DATA is Scheme's own; SENDING: Brain is being asked to take it; DONE: it is
+   and, for one second-brain has, the TASK. DATA is Scheme's own; SENDING: second-brain is being asked to take it; DONE: it is
    saved, and the return to the windows is still to come. */
 const CAPTURE = '*Task*';
 interface Capture {
@@ -1163,7 +1163,7 @@ interface Capture {
 }
 const captureOwners = new WeakMap<EdBuffer, Capture>();
 let captureBuffer: WeakRef<EdBuffer> | undefined;
-Ed.defineMinorMode({ name: 'brain-capture-mode', lighter: ' Capture', pretty: 'Task capture', doc: 'The keys of a buffer a task is written in (brain-task-capture, brain-task-edit): C-c C-c adds the task to brain, or saves what was changed of one it has, and C-c C-k drops it; C-c C-t sets its state, C-c , its priority, C-c C-s and C-c C-d when it is scheduled and due, C-c C-q its tags. The state is brain-capture-enabled.' });
+Ed.defineMinorMode({ name: 'second-brain-capture-mode', lighter: ' Capture', pretty: 'Task capture', doc: 'The keys of a buffer a task is written in (second-brain-task-capture, second-brain-task-edit): C-c C-c adds the task to second-brain, or saves what was changed of one it has, and C-c C-k drops it; C-c C-t sets its state, C-c , its priority, C-c C-s and C-c C-d when it is scheduled and due, C-c C-q its tags. The state is second-brain-capture-enabled.' });
 function capturing(required: true): EdBuffer;
 function capturing(required: false): EdBuffer | undefined;
 function capturing(required = true): EdBuffer | undefined {
@@ -1206,7 +1206,7 @@ function ownDraft() {
   return { b, c, w, active, current: captureRevision(b, c) };
 }
 const DRAFT = TEXT * 256, HEAD = '---\ntitle: ';
-Ed.blockingEditorPrimitive('%brain-task-fields', 'ROW', 'The task ROW showed, as Brain has it now: #(FIELDS TEXT ROW), FIELDS an alist of its fields\' texts and ROW the task to change (internal).', async ([x]) => {
+Ed.blockingEditorPrimitive('%brain-task-fields', 'ROW', 'The task ROW showed, as second-brain has it now: #(FIELDS TEXT ROW), FIELDS an alist of its fields\' texts and ROW the task to change (internal).', async ([x]) => {
   const n = await node(taskIn(x).id), t = taskOf(n), body = text(n.body.text).trimEnd().replace(/^(?:[ \t]*\n)+/, ''); // as brain-task--body reads it
   if (n.gone || !n.tags.includes(ISSUE)) return signal('user-error', `${t.ref} is no task any more`);
   const fields: [string, string][] = [['title', oneLine(t.title)], ['tags', t.tags.join(' ')],
@@ -1227,14 +1227,14 @@ L.D('%brain-task-draft', 'TEXT POINT ROW DATA', 'Show *Task* in a window below w
   if (journal) Ed.isolateYanks(b);
   Ed.registerBuffer(b);
   Ed.switchMajorMode(b, 'markdown-mode');
-  Ed.makeLocal(b, 'brain-capture-enabled'); b.locals!.set('brain-capture-enabled', true);
+  Ed.makeLocal(b, 'second-brain-capture-enabled'); b.locals!.set('second-brain-capture-enabled', true);
   Ed.popToBuffer(b, true);
   b.pt = typeof at === 'number' && Number.isInteger(at) && at >= 1 && at <= s.length + 1 ? at - 1 : Math.min(HEAD.length, s.length);
   if (E.evil && !t && EC.stateOf(b) !== 'insert') EC.enterInsert(b, 1, false);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   return false;
 });
-L.D('%brain-task-draft-state', '', 'The task draft, or #f: #(BUFFER REF PRIVACY DATA DONE CURRENT LOST). REF names the task being changed, #f for a new one; PRIVACY what a copy from a journal inherits, or #f; DONE the outcome of its save when the return to the windows is still to come, CURRENT whether the draft is as it was saved; LOST whether Brain may have a save whose answer was lost (internal).', () => {
+L.D('%brain-task-draft-state', '', 'The task draft, or #f: #(BUFFER REF PRIVACY DATA DONE CURRENT LOST). REF names the task being changed, #f for a new one; PRIVACY what a copy from a journal inherits, or #f; DONE the outcome of its save when the return to the windows is still to come, CURRENT whether the draft is as it was saved; LOST whether second-brain may have a save whose answer was lost (internal).', () => {
   const b = capturing(false), c = b && captureOwners.get(b);
   return b && c ? [b, c.task?.ref ?? false, c.journal ? inheritedPrivacy(c.journal) : false, c.data, c.done?.outcome ?? false, !!c.done?.current(), c.d.lost.length > 0] : false;
 });
@@ -1255,7 +1255,7 @@ L.D('%brain-task-draft-leave', '', 'Leave the selected task draft for the window
 Ed.blockingEditorPrimitive('%brain-task-draft-save', 'FIELDS', 'Save the selected task draft with FIELDS, an alist: add it, or change its task, then return to the windows it was written from and read the agenda again. Once saved, FIELDS is ignored and only the return is tried again. #(KIND TASK REPORT STAY REFRESH), as brain-task-draft-outcome takes it (internal).', async ([f]) => {
   const { b, c, active, current } = ownDraft(), j = c.journal, d = c.d, was = { ...d };
   if (c.done) return c.done.current() ? leave(b, c, c.done.current) : [...c.done.outcome, true, false];
-  if (!current()) return signal('user-error', 'The task draft no longer belongs to Brain');
+  if (!current()) return signal('user-error', 'The task draft no longer belongs to second-brain');
   const fields = changeFields(f, !c.task);
   let r: BrainPut;
   c.sending = b.saving = true;

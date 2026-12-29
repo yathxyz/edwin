@@ -407,7 +407,7 @@ fn run(
         let mut command = platform::command(&program);
         command.args(args);
         if agent {
-            command.env("BRAIN_AGENT", "1"); // brain then acts as an agent, not with the owner's sign-in
+            command.env("BRAIN_AGENT", "1"); // second-brain then acts as an agent, not with the owner's sign-in
         }
         run_command(Ok(command), input, Stdin::CloseAfterInput, &remaining, state)
     }

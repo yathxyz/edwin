@@ -525,7 +525,7 @@ test('modal mounts edit lines, pairs and Markdown lists', { timeout: 30000 }, as
   for (const link of ['[a](id:20260101-000000)', '[a](brain:20260101-000000)', '[[Some note]]']) {
     await mount('evil', 'markdown', link);
     await press('l', 'l', 'Enter');
-    await until(() => evaluate(`/Brain links do not open|No page opener/.test(document.querySelector('#root').textContent)`), `the answer to ${link}`);
+    await until(() => evaluate(`/second-brain links do not open|No page opener/.test(document.querySelector('#root').textContent)`), `the answer to ${link}`);
   }
   assert.deepEqual(await evaluate('[reached, module.exports]'), [[], 'the page']);
   assert.deepEqual(exceptions, []);

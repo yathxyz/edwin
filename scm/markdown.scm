@@ -80,7 +80,7 @@ innermost quote. Before an item's marker, and elsewhere, a plain newline."
 ;;;; Links and references
 
 (define (markdown-default-wiki-follow target)
-  "Switch to an open page named TARGET, or resolve the title or alias in local notes or Brain."
+  "Switch to an open page named TARGET, or resolve the title or alias in local notes or second-brain."
   (let ((b (markdown-find-page target)))
     (if b (switch-to-buffer b) (%markdown-open-note-title target))))
 
@@ -189,8 +189,8 @@ a URL or [label](target) as a Markdown link."
 (define-key markdown-mode-map "C-x n w" 'widen)
 (define-key markdown-mode-map "C-c C-x C-b" 'markdown-toggle-checkbox)
 (define-key markdown-mode-map "C-c C-l" 'markdown-insert-link)
-(define-key markdown-mode-map "C-c n l" 'brain-backlinks)
-(define-key markdown-mode-map "C-c n i" 'brain-node-insert)
+(define-key markdown-mode-map "C-c n l" 'second-brain-backlinks)
+(define-key markdown-mode-map "C-c n i" 'second-brain-node-insert)
 (define-key markdown-mode-map "C-c C-t" 'markdown-todo-cycle)
 (define-key markdown-mode-map "C-c C-w" 'wiki-copy-ref)
 (define-key markdown-mode-map "C-c C-f" 'wiki-follow)

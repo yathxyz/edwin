@@ -299,7 +299,7 @@ the edited documents have been sent on the same connection. A fence or
 excerpt cannot authorize a server command.
 An independent `workspace/applyEdit` request never acquires that consent.
 
-### Brain journal
+### second-brain journal
 
 `(%brain-journal-visit DATE 'day)` resolves the date expression (for example
 `"today"` or `"2026-03-01"`) in the local zone before the lookup. A skipped

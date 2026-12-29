@@ -147,7 +147,7 @@ L.D('%preview-file-annotation', 'FILE BACKEND', 'Return the listed file’s SSH 
   });
 
 L.D('%request-brain-rows', 'QUERY DELAY-MS RECEIVE',
-  'After DELAY-MS, request Brain rows matching QUERY (empty for recent rows) and call RECEIVE with a vector of #(ID KIND TITLE ANNOTATION). Return a procedure that cancels delivery.',
+  'After DELAY-MS, request second-brain rows matching QUERY (empty for recent rows) and call RECEIVE with a vector of #(ID KIND TITLE ANNOTATION). Return a procedure that cancels delivery.',
   ([query, delayMs, receive]: SchemeValue[]): SchemeProcedure => {
     const brain = globalThis.EdBrainPicker, frame = readerFrame(), mini = frame.mini;
     const text = L.S.str(query), delay = L.S.num(delayMs), deliver = L.toFn(receive);
@@ -183,7 +183,7 @@ L.D('%visit-listed-file', 'FILE BACKEND', 'Visit a listed file in the background
   return Ed.visitInBackground(file as string);
 });
 
-const openBrainChoice = L.D<SchemeProcedure>('%open-brain-choice', 'ID', 'Open the Brain record ID and return its buffer or #f.',
+const openBrainChoice = L.D<SchemeProcedure>('%open-brain-choice', 'ID', 'Open the second-brain record ID and return its buffer or #f.',
   () => L.signal('cannot-block', '%open-brain-choice: this caller cannot wait; use a suspending evaluation'));
 openBrainChoice.gen = function* ([id]) {
   if (!L.S.canSuspendHere()) return openBrainChoice([]);

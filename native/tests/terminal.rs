@@ -1558,7 +1558,7 @@ fn command_catalog_keeps_editor_commands_visible_in_standalone() {
     let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
     for name in [
         "find-file", "ai-agent", "ai-chat-use-external", "ai-chat-export-to-agent", "ai-chat-import-pi",
-        "pi-send", "pi-steer", "pi-abort", "pi-model", "pi-forget", "brain-status",
+        "pi-send", "pi-steer", "pi-abort", "pi-model", "pi-forget", "second-brain-status",
         "notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild",
         "markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes",
         "recover-unsaved-edits", "buffer-history", "undo-writer", "model-usage",
@@ -3722,11 +3722,11 @@ fn brain_program_gets_literal_argv_and_utf8_stdin() {
         "brain-argv",
         r#"(set! brain-program "./fixture brain")
 (define-command (test-write-whoami)
-  (with-current-buffer "*brain whoami*" (write-region #f #f "whoami.out")))
+  (with-current-buffer "*second-brain whoami*" (write-region #f #f "whoami.out")))
 (define-command (test-add-task)
   (set! brain-program '("./fixture brain" "fixed words" "--fixed"))
-  (brain-task-add "-title with spaces" "\n  café 🦉\nline two\r\n\n"))
-(define-key global-map "C-x B" 'brain-whoami)
+  (second-brain-task-add "-title with spaces" "\n  café 🦉\nline two\r\n\n"))
+(define-key global-map "C-x B" 'second-brain-whoami)
 (define-key global-map "C-x W" 'test-write-whoami)
 (define-key global-map "C-x T" 'test-add-task)
 "#,
@@ -3757,8 +3757,8 @@ fn brain_program_failures_say_what_went_wrong() {
   (set! brain-program (if (string=? mode "missing")
                          "./missing brain" (list "./fixture brain" mode)))
   (if (member mode '("missing" "refused"))
-      (brain-task-add "fixture task")
-      (brain-whoami)))
+      (second-brain-task-add "fixture task")
+      (second-brain-whoami)))
 (set-command-cooperative! 'test-brain-error)
 (define-key global-map "C-x B" 'test-brain-error)
 "#,
@@ -3852,7 +3852,7 @@ impl BrainFixtureGroup {
             }
             assert!(
                 Instant::now() < end && t.status.is_none(),
-                "Brain fixture did not start both processes; screen tail: {:?}",
+                "second-brain fixture did not start both processes; screen tail: {:?}",
                 tail(&t.out)
             );
             t.pump(20);
@@ -3881,7 +3881,7 @@ fn brain_timeout_reaps_the_program_and_kills_its_helper() {
         "brain-timeout-group",
         r#"(set! brain-program '("./fixture brain" "slow"))
 (set! brain-timeout 2)
-(define-command (test-add-task) (brain-task-add "fixture task"))
+(define-command (test-add-task) (second-brain-task-add "fixture task"))
 (define-key global-map "C-x B" 'test-add-task)
 "#,
     );
@@ -3905,7 +3905,7 @@ fn editor_exit_kills_the_brain_program_and_its_helper() {
     let d = brain_fixture(
         "brain-exit-group",
         r#"(set! brain-program '("./fixture brain" "slow"))
-(define-key global-map "C-x B" 'brain-whoami)
+(define-key global-map "C-x B" 'second-brain-whoami)
 "#,
     );
     let group = BrainFixtureGroup(d.clone());
@@ -3925,7 +3925,7 @@ fn a_new_brain_search_retires_the_superseded_search() {
     let d = brain_fixture(
         "brain-superseded-search",
         r#"(set! brain-program "./fixture brain")
-(define-key global-map "C-x B" 'brain-node-find)
+(define-key global-map "C-x B" 'second-brain-node-find)
 "#,
     );
     let group = BrainFixtureGroup(d.clone());

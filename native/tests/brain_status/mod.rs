@@ -26,7 +26,7 @@ fn window_keys_work_from_the_agenda() {
 "#).unwrap();
     let mut t = Pty::spawn(&dir, &["-nw"], &[]);
     t.ready().resize(101, 30);
-    t.keys_until("\x1bxbrain-agenda\r", b"all open tasks");
+    t.keys_until("\x1bxsecond-brain-agenda\r", b"all open tasks");
     t.keys_until("a", b"days from");
     let out = dir.join("window.out");
     let mut check = |keys: &str, window: &str| {
@@ -76,10 +76,10 @@ fn setup(name: &str) -> PathBuf {
   (evil-exit-emacs-state))
 (define-command (fixture-mark) (set-mark (point)))
 (define-command (fixture-back)
-  (switch-to-buffer "*Brain Status*")
-  (message "Back at Brain status"))
+  (switch-to-buffer "*second-brain status*")
+  (message "Back at second-brain status"))
 (define-command (fixture-at-dashboard)
-  (unless (string=? (buffer-name) "*Brain Status*") (error "Not on the dashboard"))
+  (unless (string=? (buffer-name) "*second-brain status*") (error "Not on the dashboard"))
   (message "Dashboard selected"))
 (define-command (fixture-buffer-info)
   (let ((names (map buffer-name (buffer-list))) (dirty (buffer-modified-p)))
@@ -87,9 +87,9 @@ fn setup(name: &str) -> PathBuf {
       (lambda (b) (with-current-buffer b (write-region #f #f "info.out"))))))
 (define-command (fixture-kill) (kill-buffer (current-buffer)))
 (define-command (fixture-dump-conflict)
-  (let ((name (string-append "*brain current: " (buffer-name) "*")))
+  (let ((name (string-append "*second-brain current: " (buffer-name) "*")))
     (with-current-buffer name (write-region #f #f "conflict.out"))))
-(define-key global-map "C-x B" 'brain-status)
+(define-key global-map "C-x B" 'second-brain-status)
 (define-key global-map "C-x P" 'fixture-goto)
 (define-key global-map "C-x W" 'fixture-dump)
 (define-key global-map "C-x D" 'fixture-dates)
@@ -111,7 +111,7 @@ fn fixture(name: &str) -> (PathBuf, Pty) {
     let dir = setup(name);
     let mut t = Pty::spawn(&dir, &["-nw"], &[]);
     t.ready().resize(118, 32);
-    t.keys("\x1bxbrain-status\r");
+    t.keys("\x1bxsecond-brain-status\r");
     t.wait_for(0, b"Overdue agenda task");
     (dir, t)
 }
@@ -147,7 +147,7 @@ fn writes(dir: &Path) -> usize {
     calls(dir, "POST /v1/save")
 }
 
-/// Somebody else asks Brain; its answer.
+/// Somebody else asks second-brain; its answer.
 fn elsewhere(dir: &Path, method: &str, path: &str, body: &str) -> String {
     let mut child = Command::new("node").args(["brain.mjs", "request", method, path]).current_dir(dir).env("SOMEBODY_ELSE", "1")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -188,14 +188,14 @@ fn palette_and_start_screen_share_brain_with_the_dashboard() {
     let path = brain_path(&dir);
     let mut t = Pty::spawn(&dir, &["-nw"], &[("PATH", path.to_str().unwrap())]);
     t.ready().resize(118, 32);
-    t.wait_for(0, b"Today's Brain agenda");
+    t.wait_for(0, b"Today's second-brain agenda");
     t.wait_for(0, b"A task for today");
 
     action(&mut t, "  n:Recent note", b"Original note body");
     action(&mut t, "\x07", b"Quit");
     action(&mut t, "  t:Alpha", b"Original task body");
     action(&mut t, "\x07", b"Quit");
-    action(&mut t, "  c:brain-status\r", "Brain · edwin".as_bytes());
+    action(&mut t, "  c:second-brain-status\r", "second-brain · edwin".as_bytes());
     t.wait_for(0, b"Overdue agenda task");
 }
 
@@ -208,7 +208,7 @@ fn standalone_capture_and_minibuffer_add_use_brain_on_path() {
     t.ready().resize(118, 32);
     action(&mut t, "v$ o", b"C-c C-c adds the task");
     action(&mut t, "Captured from standalone\x03\x03", b" added :default-tag:");
-    action(&mut t, "\x1bxbrain-task-add\r", b"Task: ");
+    action(&mut t, "\x1bxsecond-brain-task-add\r", b"Task: ");
     action(&mut t, "Added from standalone\r", b" added :default-tag:");
     let log = read(dir.join("calls"));
     let made: Vec<_> = log.lines().filter(|l| l.starts_with("POST ")).map(|l| l.split_once(r#""body":"#).unwrap().1).collect();
@@ -248,10 +248,10 @@ fn standalone_journal_checks_clearance_and_writes_private_text_only_on_stdin() {
     {
         let mut t = Pty::spawn(&dir, &["-nw"], &calendar);
         t.ready().keys_until("\x18U", b"1969-12-31");
-        action(&mut t, "\x18V", b"hides nothing for this Brain key");
+        action(&mut t, "\x18V", b"hides nothing for this second-brain key");
         assert_eq!(writes(&dir), 0);
         fs::remove_file(dir.join("hides-nothing")).unwrap();
-        action(&mut t, "\x18\x13", b"Saved in Brain: journal 1969-12-31");
+        action(&mut t, "\x18\x13", b"Saved in second-brain: journal 1969-12-31");
         let log = read(dir.join("calls"));
         let made = log.lines().find(|l| l.starts_with("POST ")).unwrap();
         assert!(made.ends_with(r#""body":{"title":"1969-12-31","tags":["journal","prv"],"journal":{"date":"1969-12-31","tz":"America/Los_Angeles"},"text":"- Private café\nSecond line.\n"}}"#), "{made}");
@@ -269,7 +269,7 @@ fn actions_confirm_requests_and_rollback_without_blocking_terminal_input() {
     let status = read(dir.join("status.out"));
     assert!(status.contains("task:20261201-151207  NEXT  Alpha next task  :old:"), "{status}");
     assert!(status.contains("00000003  NEXT  Beta next task"), "{status}");
-    let done = b"Saved 1/1 Brain item(s)";
+    let done = b"Saved 1/1 second-brain item(s)";
     // The nine documents of the fixture are its changes 1 to 9, Alpha the fourth; each save here is the next.
     let mut base = 4;
     let mut then = |t: &mut Pty, keys: &str, set: &str| {
@@ -303,7 +303,7 @@ fn actions_confirm_requests_and_rollback_without_blocking_terminal_input() {
 
     action(&mut t, "b", b"Original task body");
     t.keys("G0iChanged: \x1b[27u");
-    action(&mut t, "\x18\x13", b"Saved in Brain: Renamed task");
+    action(&mut t, "\x18\x13", b"Saved in second-brain: Renamed task");
     saved(&dir, ALPHA, 16, r#"{"text":"Changed: Original task body"}"#);
     action(&mut t, "\x18B\x18T", b"Dashboard selected");
     go(&mut t, "Renamed task");
@@ -315,7 +315,7 @@ fn actions_confirm_requests_and_rollback_without_blocking_terminal_input() {
     go(&mut t, "Renamed task");
     action(&mut t, "x", done);
     assert_eq!(calls(&dir, &format!(r#"{{"ref":"{ALPHA}","base":19,"set":{{"state":"done","resolved":""#)), 1);
-    action(&mut t, "u", b"Undid 1/1 Brain item(s)");
+    action(&mut t, "u", b"Undid 1/1 second-brain item(s)");
     saved(&dir, ALPHA, 20, r#"{"state":"next","resolved":null}"#);
 
     go(&mut t, "Renamed task");
@@ -339,7 +339,7 @@ fn actions_confirm_requests_and_rollback_without_blocking_terminal_input() {
     go(&mut t, "Recent note");
     action(&mut t, "b", b"Original note body");
     t.keys("G0iEdited: \x1b[27u");
-    action(&mut t, "\x18\x13", b"Saved in Brain: Recent note");
+    action(&mut t, "\x18\x13", b"Saved in second-brain: Recent note");
     saved(&dir, NOTE, 9, r#"{"text":"Edited: Original note body"}"#);
     action(&mut t, "\x18B\x18T", b"Dashboard selected");
     // a and n write in the task draft and a note's draft; their saves add.
@@ -347,8 +347,8 @@ fn actions_confirm_requests_and_rollback_without_blocking_terminal_input() {
     t.keys("-new task\x1b[27u");
     action(&mut t, "\x03\x03", b" added");
     assert_eq!(calls(&dir, r#""title":"-new task""#), 1);
-    action(&mut t, "nNew note\r", b"brain note: New note");
-    action(&mut t, "\x18\x13", b"Saved in Brain: New note");
+    action(&mut t, "nNew note\r", b"*second-brain note: New note");
+    action(&mut t, "\x18\x13", b"Saved in second-brain: New note");
     let log = read(dir.join("calls"));
     let made = log.lines().find(|l| l.contains(r#""title":"New note""#)).unwrap();
     assert!(made.contains(r#""hidden""#), "{made}");
@@ -358,10 +358,10 @@ fn actions_confirm_requests_and_rollback_without_blocking_terminal_input() {
 
 #[test]
 fn refresh_keeps_point_and_folds_and_both_keymaps_apply_to_regions() {
-    let (dir, mut t) = fixture("brain-status-refresh");
+    let (dir, mut t) = fixture("second-brain-status-refresh");
     dump(&mut t);
     let text = read(dir.join("status.out"));
-    assert!(text.starts_with("Brain · edwin"));
+    assert!(text.starts_with("second-brain · edwin"));
     assert!(text.find("Latest done task").unwrap() < text.find("Earlier done task").unwrap());
 
     go(&mut t, "Waiting (1)");
@@ -369,7 +369,7 @@ fn refresh_keeps_point_and_folds_and_both_keymaps_apply_to_regions() {
     go(&mut t, "Beta next task");
     change(&dir, BETA, r#"{"priority":"A"}"#);
     change(&dir, NOTE, r#"{"title":"New from refresh"}"#);
-    action(&mut t, "?", b"Brain status keys");
+    action(&mut t, "?", b"second-brain status keys");
     action(&mut t, "g", b"New from refresh");
     dump(&mut t);
     assert!(read(dir.join("row.out")).contains("Beta next task"));
@@ -378,20 +378,20 @@ fn refresh_keeps_point_and_folds_and_both_keymaps_apply_to_regions() {
     assert!(text.find("Beta next task").unwrap() < text.find("Alpha next task").unwrap());
 
     // In read-only Motion state, j is still a motion; a Visual range updates both tasks.
-    action(&mut t, "Vjpc", b"Saved 2/2 Brain item(s)");
+    action(&mut t, "Vjpc", b"Saved 2/2 second-brain item(s)");
     saved(&dir, BETA, 10, r#"{"priority":"C"}"#);
     saved(&dir, ALPHA, 4, r#"{"priority":"C"}"#);
-    action(&mut t, "u", b"Undid 2/2 Brain item(s)");
+    action(&mut t, "u", b"Undid 2/2 second-brain item(s)");
     saved(&dir, BETA, 12, r#"{"priority":"A"}"#);
     saved(&dir, ALPHA, 13, r#"{"priority":null}"#);
 
     // Explicit Normal state keeps g g, rather than firing status refresh twice.
     t.keys("\x18Ngg");
     dump(&mut t);
-    assert!(read(dir.join("row.out")).starts_with("Brain · edwin"));
+    assert!(read(dir.join("row.out")).starts_with("second-brain · edwin"));
     t.keys("\x18M\x1bxevil-mode\r");
     go(&mut t, "Beta next task");
-    action(&mut t, "\x18K\x0e\x05pb", b"Saved 2/2 Brain item(s)");
+    action(&mut t, "\x18K\x0e\x05pb", b"Saved 2/2 second-brain item(s)");
     saved(&dir, BETA, 14, r#"{"priority":"B"}"#);
     saved(&dir, ALPHA, 15, r#"{"priority":"B"}"#);
     go(&mut t, "Waiting (1)");
@@ -435,7 +435,7 @@ fn a_save_over_another_text_stops_once_and_shows_both() {
     assert!(document(&dir, ALPHA).contains(r#""text":"Remote body version""#));
     action(&mut t, "\x18I", b"Wrote info.out");
     assert!(read(dir.join("info.out")).starts_with("dirty\n"));
-    action(&mut t, "\x18\x13", b"Saved in Brain: Alpha next task");
+    action(&mut t, "\x18\x13", b"Saved in second-brain: Alpha next task");
     assert!(document(&dir, ALPHA).contains(r#""text":"Local: Original task body""#));
     action(&mut t, "\x18\x13", b"(No changes need to be saved)");
     assert_eq!(writes(&dir), 2);
@@ -445,13 +445,13 @@ fn a_save_over_another_text_stops_once_and_shows_both() {
 fn batch_undo_checks_each_task_immediately_before_its_own_write() {
     let (dir, mut t) = fixture("brain-undo-race");
     go(&mut t, "Alpha next task");
-    action(&mut t, "Vjpa", b"Saved 2/2 Brain item(s)");
+    action(&mut t, "Vjpa", b"Saved 2/2 second-brain item(s)");
     mark(&dir, "hold-write");
     t.keys("u");
     wait_file(&mut t, &dir, "held-write");
     change(&dir, BETA, r#"{"priority":"C"}"#);
     mark(&dir, "release-write");
-    t.wait_for(0, b"Undid 1/2 Brain item(s)");
+    t.wait_for(0, b"Undid 1/2 second-brain item(s)");
     saved(&dir, ALPHA, 10, r#"{"priority":null}"#);
     assert!(document(&dir, BETA).contains(r#""priority":"C""#));
     action(&mut t, "g", b"[#C]  Beta next task");
@@ -473,10 +473,10 @@ fn dirty_and_saving_drafts_block_kill_and_terminal_exit() {
         // Being saved, an exit waits for the save; C-g gives the editor back and the write goes on: it
         // neither exits nor closes until the write has settled.
         t.keys("\x18\x03");
-        action(&mut t, "\x07", b"Brain save in progress; not exiting");
-        action(&mut t, "\x18Y", b"Brain save in progress; not killing buffer");
+        action(&mut t, "\x07", b"second-brain save in progress; not exiting");
+        action(&mut t, "\x18Y", b"second-brain save in progress; not killing buffer");
         mark(&dir, "release-write");
-        t.wait_for(0, format!("Saved in Brain: {row}").as_bytes());
+        t.wait_for(0, format!("Saved in second-brain: {row}").as_bytes());
         assert!(document(&dir, id).contains(&format!(r#""text":"Unsaved: {shown}""#)));
         t.keys("\x18Y\x18\x03");
         assert_eq!(t.exit(), 0);
@@ -491,7 +491,7 @@ fn reopened_dashboard_waits_for_the_existing_write() {
     replace_title(&mut t, "Alpha next task", "Delayed title", "[saving…]".as_bytes());
     wait_file(&mut t, &dir, "held-write");
     t.keys("\x18Y\x18B");
-    action(&mut t, "x", b"A Brain status write is already running");
+    action(&mut t, "x", b"A second-brain status write is already running");
     let from = t.out.len();
     mark(&dir, "release-write");
     t.wait_for(from, b"Delayed title");
@@ -514,10 +514,10 @@ fn refreshed_title_neither_rewrites_unchanged_prefill_nor_rebases_a_typed_title(
         mark(&dir, "release-open");
         t.wait_for(from, b"Remote renamed task");
         if changed_input {
-            // Sent against the title the prompt showed, so Brain refuses it.
+            // Sent against the title the prompt showed, so second-brain refuses it.
             action(&mut t, " extra\r", b"Changed there meanwhile: title is now");
         } else {
-            action(&mut t, "\r", b"No Brain changes");
+            action(&mut t, "\r", b"No second-brain changes");
         }
         assert_eq!(writes(&dir), usize::from(changed_input));
         assert!(document(&dir, ALPHA).contains(r#""title":"Remote renamed task""#));
@@ -540,7 +540,7 @@ fn refreshed_range_with_a_new_task_requires_reselection() {
     action(&mut t, "x", b"reselect tasks before writing");
     assert_eq!(writes(&dir), 0);
     go(&mut t, "An inserted task");
-    action(&mut t, "Vx", b"Saved 1/1 Brain item(s)");
+    action(&mut t, "Vx", b"Saved 1/1 second-brain item(s)");
     assert_eq!(calls(&dir, &format!(r#"{{"ref":"{inserted}","base":10,"set":{{"state":"done""#)), 1);
 }
 
@@ -556,14 +556,14 @@ fn overlapping_body_opens_and_both_note_paths_reuse_the_live_draft() {
     t.keys("G0iLocal: ").esc();
     // Drain the draft's edit redraw before we release the old request: it must see the
     // dashboard selected, and only the subsequent reopen can redraw the edited body.
-    action(&mut t, "\x18R", b"Back at Brain status");
+    action(&mut t, "\x18R", b"Back at second-brain status");
     let from = t.out.len();
     mark(&dir, "release-show");
     t.wait_for(from, b"Local: Newer task body");
     action(&mut t, "\x18I", b"Wrote info.out");
     let info = read(dir.join("info.out"));
     assert!(info.starts_with("dirty\n"), "{info}");
-    assert_eq!(info.lines().filter(|l| l.contains("brain note: Alpha next task")).count(), 1);
+    assert_eq!(info.lines().filter(|l| l.contains("*second-brain note: Alpha next task")).count(), 1);
 
     t.keys("\x18R");
     go(&mut t, "Recent note");
@@ -571,7 +571,7 @@ fn overlapping_body_opens_and_both_note_paths_reuse_the_live_draft() {
     t.keys("G0iNote draft: ").esc();
     // The edit and the reopen draw the same text. Consume the intervening
     // dashboard redraw so the wait after `b` cannot accept the edit's frame.
-    action(&mut t, "\x18R", b"Back at Brain status");
+    action(&mut t, "\x18R", b"Back at second-brain status");
     go(&mut t, "Recent note");
     action(&mut t, "b", b"Note draft: Original note body");
     action(&mut t, "\x18I", b"Wrote info.out");
@@ -591,7 +591,7 @@ fn a_change_whose_answer_is_lost_is_not_sent_again_and_an_add_makes_one_task() {
     let text = read(dir.join("status.out"));
     assert!(text.contains("Unconfirmed edit") && !text.contains("[saving"));
     assert_eq!(writes(&dir), 1);
-    // Brain takes the ID of a new task once: sent again, it is still one.
+    // second-brain takes the ID of a new task once: sent again, it is still one.
     mark(&dir, "lose-write");
     action(&mut t, "a", b"C-c C-c adds");
     t.keys("Unconfirmed task\x1b[27u");
@@ -633,7 +633,7 @@ fn task_region_skips_notes_and_section_headers() {
     let (dir, mut t) = fixture("brain-mixed-region");
     go(&mut t, "Waiting task body");
     // Down over a heading, three notes and a heading to the latest done task.
-    action(&mut t, "V6jpa", b"Saved 2/2 Brain item(s)");
+    action(&mut t, "V6jpa", b"Saved 2/2 second-brain item(s)");
     for n in [4, 6] {
         assert_eq!(calls(&dir, &format!(r#""ref":"00000000-0000-4000-8000-00000000000{n}""#)), 1);
     }

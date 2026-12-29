@@ -245,7 +245,7 @@ fn review_brain(t: &mut Pty, provider: &Provider, prompt: &str) {
     t.keys_until(&format!("{prompt}\r"), b"M-x ai-review-tool");
     let from = t.out.len();
     t.keys_until("\x1bxai-review-tool\r", b"Approve this exact AI operation?");
-    t.wait_for(from, b"Separate Brain recipient:");
+    t.wait_for(from, b"Separate second-brain recipient:");
     t.wait_for(from, provider.origin.trim().as_bytes());
     t.wait_for(from, b"fixture-actor-original");
 }
@@ -255,7 +255,7 @@ fn brain_tool_result(t: &mut Pty, provider: &Provider, round: usize, tool: &str,
     assert_eq!(requests.len(), 2 * round + 1, "model continued before Brain approval");
     let tools = chat_request(requests.last().unwrap())["tools"].as_array().unwrap();
     assert_eq!(tools.iter().map(|tool| tool["function"]["name"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["brain-search", "brain-add"]);
+        ["second-brain-search", "second-brain-add"]);
     t.keys(if approve { "yes\r" } else { "no\r" });
     let requests = provider.wait_for_requests(t, 2 * round + 2);
     let messages = chat_request(requests.last().unwrap())["messages"].as_array().unwrap();
@@ -279,12 +279,12 @@ fn standalone_ai_brain_requires_review_and_pins_the_recipient() {
 
     review_brain(&mut t, &provider, "Decline reviewed Brain");
     assert_eq!(provider.brain_requests().len(), 1);
-    assert!(brain_tool_result(&mut t, &provider, 0, "brain-search", false).contains("Tool review was not approved"));
+    assert!(brain_tool_result(&mut t, &provider, 0, "second-brain-search", false).contains("Tool review was not approved"));
     assert_eq!(provider.brain_requests().len(), 1);
 
     review_brain(&mut t, &provider, "Search reviewed Brain");
     assert_eq!(provider.brain_requests().len(), 2);
-    assert_eq!(brain_tool_result(&mut t, &provider, 1, "brain-search", true),
+    assert_eq!(brain_tool_result(&mut t, &provider, 1, "second-brain-search", true),
         format!("Brain fixture title\n{}\nThird\nFourth\nFifth", "x".repeat(200)));
     let requests = provider.brain_requests();
     assert_eq!(requests.len(), 4);
@@ -297,7 +297,7 @@ fn standalone_ai_brain_requires_review_and_pins_the_recipient() {
     assert_eq!(provider.brain_requests().len(), 5);
     let actor = provider.home.join("brain-actor");
     std::fs::write(&actor, "fixture-actor-replacement\n").unwrap();
-    assert!(brain_tool_result(&mut t, &provider, 2, "brain-search", true).contains("Tool target changed before execution"));
+    assert!(brain_tool_result(&mut t, &provider, 2, "second-brain-search", true).contains("Tool target changed before execution"));
     assert_eq!(provider.brain_requests().len(), 6);
     assert_eq!(provider.brain_requests()[5]["path"], "/v1/whoami");
     std::fs::write(actor, "fixture-actor-original\n").unwrap();
@@ -306,13 +306,13 @@ fn standalone_ai_brain_requires_review_and_pins_the_recipient() {
     assert_eq!(provider.brain_requests().len(), 7);
     let key = provider.home.join("credentials/brain-key");
     std::fs::write(&key, "synthetic-key-replacement\n").unwrap();
-    assert!(brain_tool_result(&mut t, &provider, 3, "brain-search", true).contains("Tool target changed before execution"));
+    assert!(brain_tool_result(&mut t, &provider, 3, "second-brain-search", true).contains("Tool target changed before execution"));
     assert_eq!(provider.brain_requests().len(), 7);
     std::fs::write(key, "synthetic-brain-fixture\n").unwrap();
 
     review_brain(&mut t, &provider, "Store in reviewed Brain");
     assert_eq!(provider.brain_requests().len(), 8);
-    assert_eq!(brain_tool_result(&mut t, &provider, 4, "brain-add", true), "Memory note created.");
+    assert_eq!(brain_tool_result(&mut t, &provider, 4, "second-brain-add", true), "Memory note created.");
     let requests = provider.brain_requests();
     assert_eq!(requests.len(), 10);
     assert_eq!(requests[8]["path"], "/v1/whoami");
@@ -326,7 +326,7 @@ fn standalone_ai_brain_requires_review_and_pins_the_recipient() {
 
     review_brain(&mut t, &provider, "Redirect reviewed Brain");
     assert_eq!(provider.brain_requests().len(), 11);
-    assert!(brain_tool_result(&mut t, &provider, 5, "brain-search", true).contains("Tool execution failed"));
+    assert!(brain_tool_result(&mut t, &provider, 5, "second-brain-search", true).contains("Tool execution failed"));
     let requests = provider.brain_requests();
     assert_eq!(requests.len(), 13, "the native transport must not follow Brain redirects");
     assert_eq!(requests[12]["query"], json!({ "words": ["redirect-fixture"], "limit": ["5"] }));

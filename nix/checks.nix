@@ -931,7 +931,7 @@ lib.mapAttrs (name: check:
     "path-picker.test.mts"
   ];
 
-  # The second brain (server/brain.mts, src/brain.ts): an Edwin on the program and one on a real edwind (brain-attached), against a stand-in for it.
+  # second-brain (server/brain.mts, src/brain.ts): an Edwin on the program and one on a real edwind (brain-attached), against a stand-in for it.
   # brain-server is the relay alone: the few requests it passes on, its key, and what is said when no answer came.
   edit-brain = suite "brain" [ "brain-server.test.mts" "brain-attached.test.mts" "brain-documents.test.mts" "brain-tasks.test.mts" "brain-journal.test.mts" "brain-status.test.mts" ];
   # The commands and what they draw, in the other evaluator.
@@ -1378,7 +1378,7 @@ lib.mapAttrs (name: check:
         ];
         brainRefusals = [
           [ "services.edwind.brain: url and keyFile are set together." ]
-          [ "services.edwind.credentials: brain-key is brain's when services.edwind.brain.url is set." ]
+          [ "services.edwind.credentials: brain-key is second-brain's when services.edwind.brain.url is set." ]
         ];
         hubPreventRestart = 73;
         readOnly = [

@@ -110,8 +110,8 @@ for (const mode of ['direct', 'gen'] as const) test(`temporary window configurat
     kept.dedicated = true; refuses(() => restore(saved), { kind: 'dedicated-window' });
   });
 
-  const agenda = () => Ed.callWithEditorIO(L.intern('brain-agenda'), ['a']), quit = () => call('brain-agenda-quit');
-  const finish = () => Ed.callWithEditorIO(L.intern('brain-capture-finalize'), []);
+  const agenda = () => Ed.callWithEditorIO(L.intern('second-brain-agenda'), ['a']), quit = () => call('second-brain-agenda-quit');
+  const finish = () => Ed.callWithEditorIO(L.intern('second-brain-capture-finalize'), []);
   function brain(t: TestContext, delay?: Promise<void>, reading?: () => void) {
     let writes = 0;
     t.mock.method(Ed.sync, 'call', async ({ cmd, args: [{ method, path, body }] }: { cmd: string; args: [{ method: string; path: string; body?: { id: string } }] }) => {
@@ -126,7 +126,7 @@ for (const mode of ['direct', 'gen'] as const) test(`temporary window configurat
     t.after(() => { const b = Ed.getBuffer('*Task*'); if (b) call('kill-buffer', b); });
     return () => writes;
   }
-  function draft() { call('brain-task-capture'); E.current.text = '---\ntitle: Once\n---\n'; return E.current; }
+  function draft() { call('second-brain-task-capture'); E.current.text = '---\ntitle: Once\n---\n'; return E.current; }
 
   await t.test('a successful task is not added twice when its saved view is dead', async t => {
     frame(t, 'dead return'); const writes = brain(t), dead = E.current;
@@ -173,19 +173,19 @@ for (const mode of ['direct', 'gen'] as const) test(`temporary window configurat
     assert.ok(E.sel === side); assert.equal(E.current.name, 'replacement');
   });
 
-  await t.test('Brain capture keeps the editable draft on refusal and drops it only after returning to the owner', async t => {
+  await t.test('second-brain capture keeps the editable draft on refusal and drops it only after returning to the owner', async t => {
     const f = frame(t, 'before writing'), w = E.sel, origin = E.current;
     origin.pt = 8;
-    call('brain-task-capture');
+    call('second-brain-task-capture');
     const draft = E.current; assert.equal(draft.name, '*Task*');
     const text = draft.text;
     frame(t, 'not the writer');
     const elsewhere = state();
-    await assert.rejects(Ed.callWithEditorIO(L.intern('brain-capture-kill'), []), /another frame or tab/i);
+    await assert.rejects(Ed.callWithEditorIO(L.intern('second-brain-capture-kill'), []), /another frame or tab/i);
     assert.deepEqual(state(), elsewhere);
     assert.equal(Ed.getBuffer('*Task*'), draft); assert.equal(draft.text, text);
     Ed.selectFrame(f);
-    Ed.feedKey('<cmd:brain-capture-kill>', true, f); await Ed.whenIdle();
+    Ed.feedKey('<cmd:second-brain-capture-kill>', true, f); await Ed.whenIdle();
     assert.match(E.prompt, /discard.*task draft/i);
     assert.equal(E.current, draft);
     Ed.feedKey('y', true, f); await Ed.whenIdle();

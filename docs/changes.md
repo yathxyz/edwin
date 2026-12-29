@@ -1,5 +1,17 @@
 # Edwin release highlights
 
+## 0.39.1
+
+**The name is second-brain**
+
+- Commands that began with `brain-` begin with `second-brain-` now: `M-x second-brain-node-find`, `M-x second-brain-status` and all
+  others, and the modes and their keymaps too (`second-brain-agenda-mode`, `second-brain-agenda-mode-map`). **The old names are gone:** a
+  key of your own that names one, or advice or a hook on one, needs the new name.
+- Messages, prompts, names of windows, the start screen and the help say second-brain. The AI's memory tools are called
+  `second-brain-search` and `second-brain-add`.
+- Keys stay as they are, and so do settings: `brain-program`, `brain-timeout`, `brain-note-tags`, `brain-task-tags`, `brain` in
+  `edit.json` and in `edwin-start-screen-sections`, `services.edwind.brain` and `BRAIN_AGENT`. `(ai-brain-tools)` keeps its name too.
+
 ## 0.39.0
 
 **Brain**

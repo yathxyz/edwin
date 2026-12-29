@@ -85,7 +85,7 @@ function build() {
     ]);
     else if (entry === intern('brain') && brain === undefined) {
       brain = view.sections.length;
-      rows = [line(''), line('Brain agenda unavailable.')];
+      rows = [line(''), line('second-brain agenda unavailable.')];
     } else if (entry === intern('keys')) rows = section('Keys', keyRows(b));
     else if (entry === intern('changes') && release >= 0) {
       const highlights: Row[] = [];
@@ -111,8 +111,8 @@ function build() {
       if (!agenda || Ed.getBuffer(NAME) !== b || b.mode !== MODE || screens.get(b) !== view) return;
       const task = (t: BrainStartTask) => numbered(view, 'task', t.id, t.title);
       view.sections[index] = [
-        ...section("Today's Brain agenda", agenda.today.map(task), '(nothing scheduled)'),
-        ...section('Next Brain tasks', agenda.next.map(task), '(none)'),
+        ...section("Today's second-brain agenda", agenda.today.map(task), '(nothing scheduled)'),
+        ...section('Next second-brain tasks', agenda.next.map(task), '(none)'),
       ];
       paint(b, view);
     }).catch(() => { /* An optional CLI never interrupts startup. */ });

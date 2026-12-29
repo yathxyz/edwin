@@ -112,7 +112,7 @@ or changed target means no run. Log the decision; return call ID, outcome, value
 or denial reason, and sources.
 `M-x ai-review-tool` opens the same review in standalone and attached Edwin,
 on the initiating frame. Write and execute are live approvals even with `allow`.
-See [the worked tool and Brain examples](ai-tools.md).
+See [the worked tool and second-brain examples](ai-tools.md).
 
 ### Context
 
@@ -344,11 +344,11 @@ Set `ai-chat-external-driver` to a configured `ai-agent-client`, then use
 original typed prompts. Peer permissions use `M-x ai-review-tool`. Peer operations are
 never dispatched to Edwin's tools, files or terminal.
 
-### g. An assistant with opt-in Brain memory
+### g. An assistant with opt-in second-brain memory
 
 edwind never launches local processes (R4.45). Its Step 4 example uses the
-connection to Brain that edwind has, not `ai-program`. Both fixed operations show
-the Brain recipient and exact inputs through `ai-review-tool`. A timer has no
+connection to second-brain that edwind has, not `ai-program`. Both fixed operations show
+the second-brain recipient and exact inputs through `ai-review-tool`. A timer has no
 live initiating frame and cannot authorize service access.
 
 ```scheme
@@ -432,7 +432,7 @@ export includes only messages actually entered at an interactive chat prompt.
    Ship a plain chat on the new path before moving tool-enabled presets.
 4. Ship the sole dispatcher, approval, and the Scheme loop; move local tools and
    compatible presets across together. Then add child sessions, versioned
-   procedures and the `brain` example. Keep old-format transcripts readable.
+   procedures and the second-brain example. Keep old-format transcripts readable.
    `ai-agent` uses the shared preset catalog and scoped tools;
    legacy provider-owned loops keep their existing commands and transcripts.
 5. Ship the completion source and ghost destination, manual first. Add partial

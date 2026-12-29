@@ -49,7 +49,7 @@ To serve Edwin to other machines, use `services.edwind.front` behind an authenti
 
 ## Native coverage
 
-Local file editing, Dired, disk diff and revert, undo, project search, SSH files, compilation, language servers, native modules, editor jobs, Markdown editing and reviewed Babel, Brain CLI commands, model chat, inline completion, and reviewed `ai-agent` turns do not need edwind. `room` reports local buffer sizes, `list-threads` reports the local evaluator and worker pool, the inspector pages through large values, and a cooperative Scheme evaluation can use `future-wait`.
+Local file editing, Dired, disk diff and revert, undo, project search, SSH files, compilation, language servers, native modules, editor jobs, Markdown editing and reviewed Babel, second-brain CLI commands, model chat, inline completion, and reviewed `ai-agent` turns do not need edwind. `room` reports local buffer sizes, `list-threads` reports the local evaluator and worker pool, the inspector pages through large values, and a cooperative Scheme evaluation can use `future-wait`.
 
 SSH visits, disk checks, and reverts work on hosts whose Python lacks extended-attribute APIs. SSH saves, exports, and recovery writes need those APIs to verify permissions; Edwin refuses to write when it cannot verify them.
 
@@ -197,7 +197,7 @@ frames, both unconfigured and with a steered loopback fake hub, and allows only
 `list-clients` as an attached-only `M-x` name. A command in the catalog is not
 proof that its backend works locally. Browser/embed capability policies are separate.
 
-## Brain
+## second-brain
 
 Documents, tasks and the journal all go through `brain-program` (`second-brain` by default), which has the address in
 `SECOND_BRAIN_URL` and your key in the file `SECOND_BRAIN_OWNER_KEY_FILE` names. A program that an AI tool starts has
@@ -206,10 +206,10 @@ agenda is shown, Edwin asks about every five seconds whether something changed. 
 agenda that could not be read again keeps its lines; a change made from one goes on top of what the line showed, so one
 that somebody else made meanwhile is never overwritten unseen.
 
-The opt-in [`ai-brain-tools`](ai-tools.md#enable-brain-explicitly) don't use that client. They ask the service
+The opt-in [`ai-brain-tools`](ai-tools.md#enable-second-brain-explicitly) don't use that client. They ask the service
 directly, without following redirects, with a key of their own from `brain` in `edit.json`: `brain.url` (HTTPS, or
 HTTP on loopback), `brain.credential` (a file name under `CREDENTIALS_DIRECTORY`) and optional `brain.noteTags`.
-Each query or note is reviewed separately; reads return at most five titles and keep their Brain-memory provenance.
+Each query or note is reviewed separately; reads return at most five titles and keep their second-brain-memory provenance.
 
 ## Remaining gaps
 

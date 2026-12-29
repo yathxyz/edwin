@@ -33,13 +33,13 @@ def reply(body, call_id, gate):
         yield event({"role": "assistant", "content": "Tool round completed."})
     elif body.get("tools"):
         yield event({"role": "assistant"})
-        if "brain-search" in names:
+        if "second-brain-search" in names:
             prompt = last["content"]
             if prompt == "Store in reviewed Brain":
-                name = "brain-add"
+                name = "second-brain-add"
                 args = {"title": "--force fixture note", "body": "first fixture line\nsecond $literal\n"}
             else:
-                name = "brain-search"
+                name = "second-brain-search"
                 args = {"query": {
                     "Cancel reviewed Brain": "wait-fixture",
                     "Redirect reviewed Brain": "redirect-fixture",

@@ -325,7 +325,7 @@ test('a configured native project can be outside the host working directory', as
   } finally { Ed.host.files = before; scheme('(set! project-root #f)'); }
 });
 
-test('Brain previews are actual content and late previews cannot follow selection or exit', async () => {
+test('second-brain previews are actual content and late previews cannot follow selection or exit', async () => {
   const n = Promise.withResolvers<string>(), t = Promise.withResolvers<string>();
   const requested: string[] = [], opened: string[] = [];
   const main = show('palette-brain-origin', 'origin', 3), origin = E.sel;
@@ -363,7 +363,7 @@ test('Brain previews are actual content and late previews cannot follow selectio
   });
 });
 
-test('late Brain search cannot replace a newer match, and TAB keeps the supplemental choice', { timeout: 5000 }, async () => {
+test('late second-brain search cannot replace a newer match, and TAB keeps the supplemental choice', { timeout: 5000 }, async () => {
   const old = Promise.withResolvers<BrainRow[]>(), fresh = Promise.withResolvers<BrainRow[]>();
   const askedOld = Promise.withResolvers<void>(), askedFresh = Promise.withResolvers<void>();
   const main = show('palette-supplemental-origin', 'origin'), origin = E.sel, opened: string[] = [];
@@ -372,10 +372,10 @@ test('late Brain search cannot replace a newer match, and TAB keeps the suppleme
     if (q === 'fresh query') { askedFresh.resolve(); return fresh.promise; }
     return [];
   }, preview: async () => 'supplemental preview', prepareOpen: async id => () => {
-    assert.deepEqual(Ed.windowList(), [origin], 'preview split was removed before Brain open');
+    assert.deepEqual(Ed.windowList(), [origin], 'preview split was removed before second-brain open');
     assert.equal(E.win, main);
     opened.push(id);
-    return Ed.getBufferCreate('opened Brain result');
+    return Ed.getBufferCreate('opened second-brain result');
   } }, async () => {
     await keys('SPC SPC');
     await type('n:older query');
@@ -394,7 +394,7 @@ test('late Brain search cannot replace a newer match, and TAB keeps the suppleme
     assert.deepEqual(candidates(), [chosen]);
     await keys('RET');
     assert.deepEqual(opened, ['fresh']);
-    assert.equal(E.win.name, 'opened Brain result');
+    assert.equal(E.win.name, 'opened second-brain result');
     assert.deepEqual(Ed.windowList(), [origin]);
   });
 });
@@ -578,7 +578,7 @@ test('switching project opens the new tab’s file picker once and reuses that t
   }
 });
 
-test('a worker-ranked Brain refresh keeps the highlighted command on RET', { timeout: 5000 }, async () => {
+test('a worker-ranked second-brain refresh keeps the highlighted command on RET', { timeout: 5000 }, async () => {
   show('palette-rank-origin', '');
   const brain = Promise.withResolvers<BrainRow[]>(), refreshStarted = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>();
   const pool = Reflect.get(globalThis, 'EdPool') as { rankAsync(list: FuzzyList, opts: FuzzyQuery): Promise<FuzzyRanks> | null };

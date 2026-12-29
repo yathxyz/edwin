@@ -2386,7 +2386,7 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
     if (name === 'debugger-abort-command' && !receipt.kind) { abortDisplay(b.id as string, receipt, true); return false; }
     if (sync.welcome?.caps.boundDebugger !== true) return signal('user-error', 'Update edwind to act on this debugger pause');
   }
-  if (name === 'babel-tangle' && b.brainNote) L.signal('user-error', 'This brain note visits no file to tangle relative to');
+  if (name === 'babel-tangle' && b.brainNote) L.signal('user-error', 'This second-brain note visits no file to tangle relative to');
   const frame = E.frame, ctx = receipt ? { point: event!.commandPoint! + 1, debugStop: receipt,
     ...(threadKey && { ver: b.sver }) } : ctxNow(b);
   const exporting = name === 'babel-tangle';

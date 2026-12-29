@@ -6,7 +6,7 @@
 ;;; name -> value, which the index reads once at install and ships to its parser worker.
 ;;;
 ;; Board task keywords (KEYWORD DONE? ALIAS-OF) are local to Markdown notes and the notes index. They do
-;; not create or change tasks in Brain's agenda. Change them with notes-set-task-keywords!; DOING and NOW
+;; not create or change tasks in second-brain's agenda. Change them with notes-set-task-keywords!; DOING and NOW
 ;; sort with NEXT, and LATER sorts with TODO.
 (define notes-task-keyword-table
   '(("TODO" #f #f) ("NEXT" #f #f) ("WAITING" #f #f) ("HOLD" #f #f) ("SOMEDAY" #f #f)
@@ -37,7 +37,7 @@
   "\\[\\[([^\\[\\]\\n|]+?)(?:\\|([^\\[\\]\\n]*))?\\]\\]")
 ;; ((address)): a block reference by address (`Name#^anchor`, `Name › Heading`, or a bare `^anchor`).
 (define notes-block-ref-regexp "\\(\\(([^()\\n]+?)\\)\\)")
-;; Markdown inline links [label](target); the parser keeps URLs, note files and Brain links, not images.
+;; Markdown inline links [label](target); the parser keeps URLs, note files and second-brain links, not images.
 ;; An escaped [ starts no link and a target holds no "](": a long line of either is then read once, not once for each.
 (define notes-inline-link-regexp "(?<!!|(?<!\\\\)(?:\\\\\\\\)*\\\\)\\[((?:\\\\.|[^\\\\\\[\\]\\n])*\\\\?)\\]\\(((?:[^\\])\\s]|\\](?!\\())+)\\)")
 ;; A block anchor: `^name` at the end of a line.

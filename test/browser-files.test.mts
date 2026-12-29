@@ -512,7 +512,7 @@ for (const fallback of [false, true]) test(`private checked saves keep recovery 
     assert.equal(await read(), draft + ' more');
   });
 
-test('browser crash recovery excludes Brain journal drafts and editable conflict comparisons', { timeout: 30000, skip: !web }, async t => {
+test('browser crash recovery excludes second-brain journal drafts and editable conflict comparisons', { timeout: 30000, skip: !web }, async t => {
   const { evaluate } = await editor(t);
   const records = await evaluate(`(async () => {
     const day = '2031-12-10', id = '9142d95c-20a8-452b-bc5a-d7292a70ed36';

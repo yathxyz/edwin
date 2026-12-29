@@ -63,7 +63,7 @@ let
     ++ lib.optional (cfg.brain.keyFile != null) "${brainCredential}:${toString cfg.brain.keyFile}"
     ++ lib.optional (cfg.agentHub != null) "${agentHubCredential}:${toString cfg.agentHub.tokenFile}"
     ++ lib.mapAttrsToList (name: c: "${name}:${c.file}") cfg.credentials;
-  # edwind's key to brain is not among the credentials Scheme can name.
+  # edwind's key to second-brain is not among the credentials Scheme can name.
   brainCredential = "brain-key";
   agentHubCredential = "agent-hub-token";
 
@@ -295,7 +295,7 @@ in
         default = null;
         example = "http://10.100.0.2:7676";
         description = ''
-          Where the second brain listens. Plain http is sent only to an address of this host. Edwin's frames find,
+          Where second-brain listens. Plain http is sent only to an address of this host. Edwin's frames find,
           open and save documents there through edwind, with the key in `keyFile`.
         '';
       };
@@ -303,7 +303,7 @@ in
         type = types.nullOr types.path;
         default = null;
         description = ''
-          Root-readable file holding edwind's key to brain. Every process that can open edwind's socket can read
+          Root-readable file holding edwind's key to second-brain. Every process that can open edwind's socket can read
           what this key sees and save documents as it.
         '';
       };
@@ -311,7 +311,7 @@ in
         type = types.listOf types.str;
         default = [ ];
         example = [ "prv" ];
-        description = "The tags of a new note, beside its own. With none that hides, every key of brain can read it.";
+        description = "The tags of a new note, beside its own. With none that hides, every key of second-brain can read it.";
       };
     };
 
@@ -402,7 +402,7 @@ in
         }
         {
           assertion = cfg.brain.url == null || !(cfg.credentials ? ${brainCredential});
-          message = "services.edwind.credentials: ${brainCredential} is brain's when services.edwind.brain.url is set.";
+          message = "services.edwind.credentials: ${brainCredential} is second-brain's when services.edwind.brain.url is set.";
         }
         {
           assertion = (cfg.brain.url == null) == (cfg.brain.keyFile == null);

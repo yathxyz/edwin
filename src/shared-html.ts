@@ -44,8 +44,8 @@ ${js('widgets-parser')}
 function loadEmbedCore(globalThis, modal) {
   const document = undefined; // Do not install Markdown's page-wide pointer handler.
   const module = undefined; // Do not export OT into a page's CommonJS module.
-  // Brain links name this; never reach the surrounding page's.
-  const Brain = { noteTitled: () => null, open() { globalThis.L.signal('user-error', 'Brain links do not open in Edwin embeds'); } };
+  // second-brain links name this; never reach the surrounding page's.
+  const Brain = { noteTitled: () => null, open() { globalThis.L.signal('user-error', 'second-brain links do not open in Edwin embeds'); } };
 ${files(['runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'ot', 'editor-core', 'multiple-cursors'])}
   // A few older core call sites use bare names rather than globalThis properties.
   const { Ed, EdFileCodec, EdFuzzy, EdHistory, EdUndoTree } = globalThis;

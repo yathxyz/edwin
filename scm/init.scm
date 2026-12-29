@@ -111,7 +111,7 @@
 ;; SPC, then the group letter, as in init-evil.el; pause after SPC to see
 ;; what comes next.  Edwin adds groups of its own where they do not
 ;; collide: w windows, t toggles, b buffers, f files, h help, m eval.
-;; Brain, Markdown and gptel commands come from their shipped modules.  Normal and Visual state only, as
+;; second-brain, Markdown and gptel commands come from their shipped modules.  Normal and Visual state only, as
 ;; general.el's :states; after an operator SPC is a motion again (d SPC).
 (evil-define-key '(normal visual) 'global
   ;; files and buffers
@@ -148,18 +148,18 @@
   "SPC g L" 'gptel-menu
   "SPC g a" 'gptel                   ; agent-shell on the desktop
   "SPC c c" 'compile
-  ;; notes: the nodes of brain and the dailies (n r), brain's agenda (m a), a new task (o)
-  "SPC n r f" 'brain-node-find
-  "SPC n r i" 'brain-node-insert
-  "SPC n r b" 'brain-backlinks
+  ;; notes: the documents of second-brain and the dailies (n r), its agenda (m a), a new task (o)
+  "SPC n r f" 'second-brain-node-find
+  "SPC n r i" 'second-brain-node-insert
+  "SPC n r b" 'second-brain-backlinks
   "SPC n r d t" 'dailies-goto-today
   "SPC n r d d" 'dailies-goto-date
   "SPC n r d y" 'dailies-goto-yesterday
   "SPC n r d m" 'dailies-goto-tomorrow
   "SPC n j j" 'journal-today
   "SPC m I" 'note-id-get-create
-  "SPC m a" 'brain-agenda
-  "SPC o"   'brain-task-capture
+  "SPC m a" 'second-brain-agenda
+  "SPC o"   'second-brain-task-capture
   ;; eval
   "SPC m e e" 'eval-last-sexp
   "SPC m e d" 'eval-defun
@@ -221,7 +221,7 @@
 ;; Buffers that start in Motion state (help, the buffer list, the agenda)
 ;; share the same leader keys through their own maps.
 (for-each (lambda (mode) (evil-define-key 'motion mode "SPC" (lookup-key evil-normal-state-map "SPC")))
-          '(special-mode brain-agenda-mode brain-mode brain-journal-mode dired-mode git-status-mode git-log-mode
+          '(special-mode second-brain-agenda-mode second-brain-mode second-brain-journal-mode dired-mode git-status-mode git-log-mode
             git-revision-mode git-blame-mode jj-log-mode jj-change-mode))
 
 ;; M-s g: grep (rg, grep-command) in the buffer's directory into *grep*, as

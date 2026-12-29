@@ -1,4 +1,4 @@
-/* Local Markdown notes and calendar input shared by Brain commands. */
+/* Local Markdown notes and calendar input shared by second-brain commands. */
 type NotesLocation = { buffer: EdBuffer; pos: number } | { path: string; line: number };
 interface NotesApi {
   keyOf(prompt: string, keys: string[]): Promise<string>;

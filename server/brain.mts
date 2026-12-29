@@ -1,4 +1,4 @@
-// The second brain as edwind talks to it. A frame builds the requests and reads the answers (src/brain.ts); edwind
+// second-brain as edwind talks to it. A frame builds the requests and reads the answers (src/brain.ts); edwind
 // holds the key, so no frame ever does, and passes on the few requests a frame needs.
 //   brain-request {method, path, body?} -> {code, answer}: the HTTP status, whatever it is, and the JSON that came
 //                                          with it. GET /v1/find, /v1/changes, /v1/whoami and /v1/show/REF, and
@@ -23,7 +23,7 @@ const TIMEOUT_MS = 15 * 1000;
 /* The service holds a request for changes at most this long. */
 const MAX_WAIT_S = 60;
 const ANSWER_BYTES = 4 * 1024 * 1024;
-const LATE = 'brain did not answer in time';
+const LATE = 'second-brain did not answer in time';
 
 export interface BrainAnswer { code: number; answer: unknown }
 export class BrainError extends Error {
@@ -76,18 +76,18 @@ function send(base: URL, key: string, r: Route, signal: AbortSignal): Promise<Br
     res.on('data', (d: Buffer) => {
       size += d.length;
       if (size <= ANSWER_BYTES) chunks.push(d);
-      else { fail('brain\'s answer is longer than 4 MiB'); req.destroy(); }
+      else { fail('second-brain\'s answer is longer than 4 MiB'); req.destroy(); }
     });
     res.on('end', () => {
       const code = res.statusCode!;
       try { resolve({ code, answer: JSON.parse(Buffer.concat(chunks).toString(), (_, v) => (typeof v === 'string' ? v.replaceAll(key, '[redacted]') : v)) }); }
-      catch { fail(`brain answered HTTP ${code} without JSON`); }
+      catch { fail(`second-brain answered HTTP ${code} without JSON`); }
     });
-    res.on('error', e => fail(late.aborted ? LATE : `brain's answer broke off: ${e.message}`));
+    res.on('error', e => fail(late.aborted ? LATE : `second-brain's answer broke off: ${e.message}`));
   });
   req.on('finish', () => { sent = true; });
   req.on('error', (e: NodeJS.ErrnoException) => fail(late.aborted ? LATE : local && e.code === 'EADDRNOTAVAIL'
-    ? `plain http only to this host, and ${host} is not an address of it` : `brain cannot be reached: ${e.message}`));
+    ? `plain http only to this host, and ${host} is not an address of it` : `second-brain cannot be reached: ${e.message}`));
   req.end(r.body);
   return promise;
 }
@@ -105,8 +105,8 @@ export class BrainClient {
   /* The answer to REQUEST, or a BrainError. */
   async ask(request: unknown, signal: AbortSignal): Promise<BrainAnswer> {
     const r = routeOf(request);
-    if (!r) throw new BrainError('brain-refused', 'edwind does not pass this request on to brain');
-    if (!this.credential) throw new BrainError('brain-unavailable', 'This edwind has no brain (brain is not set in edit.json)');
+    if (!r) throw new BrainError('brain-refused', 'edwind does not pass this request on to second-brain');
+    if (!this.credential) throw new BrainError('brain-unavailable', 'This edwind has no second-brain (brain is not set in edit.json)');
     const key = readSecret(this.credential), t = Date.now();
     if (!key || !/^[!-~]+$/.test(key)) throw new BrainError('brain-unavailable', `the credential ${this.credential.name} is not readable`);
     try {
@@ -125,11 +125,11 @@ let client: BrainClient | null = null;
 
 // The AI tools' requests. The credential is named here for the recheck and never becomes tool data.
 export const planAiMemory = brainMemoryPlan(() => {
-  if (!client?.credential) throw new Error('No Brain is configured in edwind');
+  if (!client?.credential) throw new Error('No second-brain is configured in edwind');
   return { recipient: client.base.href.replace(/\/$/, ''), credential: client.credential.name, tags: client.noteTags };
 }, async (_target, path, body, signal) => {
   const { code, answer } = await client!.ask({ method: body ? 'POST' : 'GET', path, body }, signal as AbortSignal);
-  if (code < 200 || code >= 300) throw new Error('Brain did not complete the request');
+  if (code < 200 || code >= 300) throw new Error('second-brain did not complete the request');
   return answer;
 });
 

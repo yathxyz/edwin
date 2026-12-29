@@ -8689,29 +8689,29 @@ model in terminal and window frames.
   `edwin-typecheck`. display.ts does not load in edwind's server, so `edit-lockdown` and `edit-security` were not
   needed.
 
-## The second brain through edwind (done)
+## second-brain through edwind (done)
 
 Asked 2026-12-28: the owner's old `brain` service is replaced by `second-brain` (its contract is that
 repository's API.md). A frame builds the requests and reads the answers; edwind holds the key and passes on the
-few requests a frame needs. This step replaces the projector (edwind no longer tells brain what the note files
+few requests a frame needs. This step replaces the projector (edwind no longer tells second-brain what the note files
 hold, and there is no `projector.json`), the commands for cards and reviews, and the commands for nodes, the
 agenda, tasks, held notes and the journal, with the feed that pushed `tasks` to a frame.
 
-- **`brain-request {method, path, body?}` (`server/brain.mts`)** answers `{code, answer}`: brain's HTTP status,
+- **`brain-request {method, path, body?}` (`server/brain.mts`)** answers `{code, answer}`: second-brain's HTTP status,
   whatever it is, and the JSON that came with it. `GET` is taken on `/v1/find`, `/v1/changes`, `/v1/whoami` and
   `/v1/show/REF`, `POST` on `/v1/save`. Everything else is the condition `brain-refused`, and nothing is sent. A path
   is taken only as URL itself would write it, so `..`, an encoded `..`, another host and a fragment are refused;
   `REF` is one segment, encoded with `encodeURIComponent`.
 - **`brain-note-tags`** answers the configured `noteTags`, the tags a new note starts with.
-- **No answer** is the condition `brain-unavailable`: no brain configured, a key that cannot be read, no connection,
+- **No answer** is the condition `brain-unavailable`: no second-brain configured, a key that cannot be read, no connection,
   an answer over 4 MiB or one that is not JSON, and no answer in 15 s. It has `unknownOutcome: true` when a save
   was sent whole: it may have been made. Save again with the same `id`.
-- **Following changes** is a request too: `/v1/changes?since=N&wait=50` waits at brain, for at most 60 s, and
+- **Following changes** is a request too: `/v1/changes?since=N&wait=50` waits at second-brain, for at most 60 s, and
   edwind gives it 10 s more. It holds up no other call of its client, and it ends when the client disconnects.
 - **One key.** `edit.json` has `brain: {url, credential, noteTags}` and no other field; in NixOS
   `services.edwind.brain.{url, keyFile, noteTags}`, with the credential `brain-key`. It is a LoadCredential file read
   for each request, not among the credentials Scheme can name, and edwind takes it out of any answer. Every
-  process that can open edwind's socket acts at brain with what this key may see and do, so give edwind a key of
+  process that can open edwind's socket acts at second-brain with what this key may see and do, so give edwind a key of
   its own. Plain http goes only to this host: loopback, or an address the request can be bound to leave from.
 - **The log** has the kind of request, the status and the time; never the key, a query, a title or a text.
 - **Memory tools of the AI** (`server/ai-brain-memory.mts`) use the same key and are the same in standalone Edwin,
@@ -8721,10 +8721,10 @@ agenda, tasks, held notes and the journal, with the feed that pushed `tasks` to 
 Checked by `test/brain-server.test.mts` and `test/ai-tools.test.mts`, against made-up services, and by the
 `edwind-module` and `edwin-daemon-models` checks for the settings.
 
-## Documents of Brain (done)
+## Documents of second-brain (done)
 
 Asked 2026-12-28 with the move to `second-brain`; it replaces what was built on 2026-11-10 for the old service: nodes, tasks,
-held notes, the journal and the local command line. Brain has no kinds. Everything is a document of free fields with tags, a
+held notes, the journal and the local command line. second-brain has no kinds. Everything is a document of free fields with tags, a
 task is one tagged `issue`, a journal entry one tagged `journal`.
 
 - **One client (`src/brain.ts`).** It builds a request as method, path and body, and reads `{code, answer}`. On a desktop the
@@ -8741,11 +8741,11 @@ task is one tagged `issue`, a journal entry one tagged `journal`.
   no plain word, number or list of words is written as JSON, so that what is not touched is never changed. A save sends the
   fields that differ from what was read, with the number of the version read (`base`). What others changed in other
   fields is taken over and said; tags changed on both sides are joined. A field changed on both sides is a conflict: nothing is
-  saved, the other window shows Brain's version, and the next save puts this one over it. A new text is not sent at once into a
+  saved, the other window shows second-brain's version, and the next save puts this one over it. A new text is not sent at once into a
   document whose tags somebody else changed: it may be open to others now.
 - **A lost answer.** A new document has its ID before it is sent. After a save without an answer the next one first reads what
-  Brain has, so nothing is made or changed twice.
-- **Not to be edited:** a file, an address, a document that was taken away. They open in `brain-mode`, read only; a file
+  second-brain has, so nothing is made or changed twice.
+- **Not to be edited:** a file, an address, a document that was taken away. They open in `second-brain-mode`, read only; a file
   without text says why.
 - **Links** are `[words](id:ID)`. A link of the old service, `[words](brain:REF)`, still opens, and
   `[words](brain:markdown-id:NOTE-ID)` looks for the note file with that ID first. In a document a wiki link `[[Title]]` opens
@@ -8757,9 +8757,9 @@ task is one tagged `issue`, a journal entry one tagged `journal`.
   `journal` and `journal-hiding-tag`, and only when that tag hides for this key. An entry that is open to others is read-only, and
   one that lost its hiding tag is not written to. Its text stays out of kill history, clipboard and queries.
 
-Not in it: note files are no longer sent to Brain; new notes are documents and no files.
+Not in it: note files are no longer sent to second-brain; new notes are documents and no files.
 
-## Tasks of Brain (done)
+## Tasks of second-brain (done)
 
 - **The agenda (`SPC m a`).** `a` is the week from today: what is overdue, what is due or scheduled on each day, then the next
   actions without a date. `t` is every open task by state, up to 2,000. While the agenda is shown, Edwin asks every 5 s whether
@@ -8767,17 +8767,17 @@ Not in it: note files are no longer sent to Brain; new notes are documents and n
   change until it was read.
 - **Keys**, each on the task at point: `RET` changes it in a draft, `o` opens its document with all its fields, `t` state, `x`
   done, `s` scheduled, `d` due, `p` priority, `e` title, `:` tags, `a` a new task, `r` reads again, `q` leaves. Each has a command that
-  takes the value and, optionally, the task (`brain-task-state`, `-done`, `-schedule`, `-due`, `-priority`, `-title`, `-tag`); `#f` is no
+  takes the value and, optionally, the task (`second-brain-task-state`, `-done`, `-schedule`, `-due`, `-priority`, `-title`, `-tag`); `#f` is no
   date or no priority.
 - **A change goes on top of what the line showed.** The same field changed by somebody else stops it. Done and cancelled also write
   `resolved`, the time; opening the task again takes it away. A change without an answer is not sent again: the
-  agenda is read and shows whether Brain has it.
+  agenda is read and shows whether second-brain has it.
 - **The draft (`SPC o`, `RET`).** `*Task*`, in Markdown: `title`, `state` and the other fields that have a value, a line each, then the
   text. `C-c C-c` saves, `C-c C-k` drops it after a question; `C-c C-t`, `C-c ,`, `C-c C-s`, `C-c C-d` and `C-c C-q` write a
   field's line. A line that is no field, a field twice or a value that is none is said with its line. A new task has the tag `issue` and those of
   `brain-task-tags`, a Visual selection as its text, and a link to the document at point.
-- **`brain-task-add TITLE [BODY]`** adds a task from Scheme.
-- **The dashboard (`brain-status`)** changes tasks the same way, for a region too, and can undo a change as long as nobody
+- **`second-brain-task-add TITLE [BODY]`** adds a task from Scheme.
+- **The dashboard (`second-brain-status`)** changes tasks the same way, for a region too, and can undo a change as long as nobody
   changed the same field since.
 
 Lost with the old service: tasks that repeat (`recur`).

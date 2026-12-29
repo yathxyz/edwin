@@ -1,4 +1,4 @@
-;;; Documents of Brain: the picker, links and backlinks. The host keeps the way Brain is asked and opens documents;
+;;; Documents of second-brain: the picker, links and backlinks. The host keeps the way second-brain is asked and opens documents;
 ;;; a session's queries come back as plain rows with their route generation and request serial.
 
 ;; Rows: titles #(ID TITLE PLACE TAGS NAMED?), NAMED? #f for one that has what was typed only in its text; a node
@@ -6,7 +6,7 @@
 (define brain--limit 50)
 (define brain--debounce-ms 120)
 (define brain--follow-ms 200)
-(define brain--backlinks "*brain-backlinks*")
+(define brain--backlinks "*second-brain-backlinks*")
 
 ;; A label on one line: a line break or a control character would break a candidate or a heading, and one
 ;; that turns the direction of text would draw a line as another.
@@ -33,7 +33,7 @@
   (let ((session (brain-attach)))
     (dynamic-wind (lambda () #f) (lambda () (f session)) (lambda () (brain-detach session)))))
 
-;; The picker's labels in Brain's order, as (LABEL . ROW): its title. Where two rows share a title they take their
+;; The picker's labels in second-brain's order, as (LABEL . ROW): its title. Where two rows share a title they take their
 ;; tags, and where those are shared too, the end of their ID.
 (define (brain--counts labels)
   (let ((n (make-string-hash-table)))
@@ -68,9 +68,9 @@
     (find (lambda (r) (string=? (string-downcase (vector-ref r 1)) t)) rows)))
 (define brain--task-ref (regexp "^task:(?:\\d{8}-\\d{6}|\\d+)$"))
 
-;; Read a node as (REF . TITLE), REF #f for a new title. Brain is asked once typing rests; only the reply to
+;; Read a node as (REF . TITLE), REF #f for a new title. second-brain is asked once typing rests; only the reply to
 ;; the latest question on the session's route is shown. RET takes a highlight moved onto a row, a typed task
-;; reference, a row of the reply for what was typed, or else asks Brain afresh for the typed title.
+;; reference, a row of the reply for what was typed, or else asks second-brain afresh for the typed title.
 (define (brain--pick session prompt initial)
   (let* ((shown (brain--label-rows (brain--titles session initial))) (answered initial) (typed initial) (timer #f) (pending #f))
     (define (current?) (or (string=? typed answered) (assoc typed shown)))
@@ -116,15 +116,15 @@
           (else (let ((hit (brain--named (brain--titles session name) name)))
                   (if hit (cons (vector-ref hit 0) (vector-ref hit 1)) (cons #f name)))))))
 
-(define-command (brain-node-find ref #!optional title)
-  "Open the document REF in Brain as editable Markdown; a file or an address opens as a record. With REF #f, start a new document titled TITLE from one of note-capture-templates; Brain gets it on its first save."
+(define-command (second-brain-node-find ref #!optional title)
+  "Open the document REF in second-brain as editable Markdown; a file or an address opens as a record. With REF #f, start a new document titled TITLE from one of note-capture-templates; second-brain gets it on its first save."
   (interactive (let ((choice (brain--call-with-session (lambda (s) (brain--pick s "Document: " ""))))) (list (car choice) (cdr choice))))
   (if (and (string? ref) (not (string-null? (string-trim ref))))
       (%brain-open ref)
       (let ((new (notes--capture title)))
         (%brain-note-draft title (vector-ref new 0) (vector-ref new 1) (vector-ref new 2)))))
 
-(define-command (brain-node-insert ref #!optional title beg end description)
+(define-command (second-brain-node-insert ref #!optional title beg end description)
   "Insert a Markdown link to the document REF. With REF #f, make one titled TITLE at once: from one of note-capture-templates, or, linking from a journal entry, with DESCRIPTION as its text and the tags that hide the entry. With BEG and END, replace that range and use DESCRIPTION as the label."
   (interactive
    (begin
@@ -147,9 +147,9 @@
         (when (integer? beg) (delete-region beg end) (goto-char beg))
         (insert text))))
   #f)
-(put 'brain-node-insert 'input-at-origin 'snapshot)
+(put 'second-brain-node-insert 'input-at-origin 'snapshot)
 
-;; The backlinks window: what Brain says links to the note at point, beside it, following point.
+;; The backlinks window: what second-brain says links to the note at point, beside it, following point.
 (define brain--backlinks-session #f)
 (define brain--wanted #f)
 (define brain--follow-timer #f)
@@ -176,7 +176,7 @@
                               ((string-prefix? "id:" target) (brain-link title (substring target 3 (string-length target))))
                               (else target))
                    (if (string-null? note) "" (string-append " · " note)))))
-;; A note Brain does not know is said in the window: point moving through it must not raise an error each step.
+;; A note second-brain does not know is said in the window: point moving through it must not raise an error each step.
 (define (brain--backlinks-text session ref refused-only?)
   (guard (e ((or (not refused-only?) (eq? (error-kind e) 'brain-refused))
              (string-append "# " (brain--one-line ref) "\n\n" (error-message e) "\n")))
@@ -190,8 +190,8 @@
   (when brain--follow-timer (brain--follow-timer) (set! brain--follow-timer #f))
   (when brain--backlinks-session (brain-detach brain--backlinks-session) (set! brain--backlinks-session #f)))
 
-(define-command (brain-backlinks)
-  "Show what links to the note at point, as brain has it, in a side window that follows point, or hide that window: RET there opens a link, q closes it (SPC n r b, C-c n l)."
+(define-command (second-brain-backlinks)
+  "Show what links to the note at point, as second-brain has it, in a side window that follows point, or hide that window: RET there opens a link, q closes it (SPC n r b, C-c n l)."
   (interactive)
   (let* ((rb (get-buffer brain--backlinks)) (w (and rb (get-buffer-window rb))))
     (if w
@@ -231,8 +231,8 @@
                            (%brain-show rb text)))))))))))))
 (add-hook! 'post-command-hook brain--follow)
 
-(define-command (brain-follow)
-  "Open the link at point, or the first link of the line (RET in a brain buffer). From the backlinks window it opens in the window beside it."
+(define-command (second-brain-follow)
+  "Open the link at point, or the first link of the line (RET in a second-brain buffer). From the backlinks window it opens in the window beside it."
   (interactive)
   (let ((target (%brain-line-link)))
     (unless target (user-error "No link on this line"))
@@ -241,5 +241,5 @@
     (%markdown-open-link target)))
 
 (for-each (lambda (c) (put c 'evil-repeat 'abort) (set-command-cooperative! c))
-          '(brain-node-find brain-node-insert brain-backlinks brain-follow))
+          '(second-brain-node-find second-brain-node-insert second-brain-backlinks second-brain-follow))
 (provide 'brain-nodes)
