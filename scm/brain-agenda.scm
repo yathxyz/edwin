@@ -589,7 +589,7 @@
     ("t" second-brain-status-state "Change state") ("p" second-brain-status-priority "Set priority") ("d" second-brain-status-due "Set or clear due date")
     ("s" second-brain-status-schedule "Set or clear scheduled date") (":" second-brain-status-tag "Add or remove tags") ("e" second-brain-status-title "Edit title")
     ("b" second-brain-status-open "Edit item") ("a" second-brain-status-add-task "Add task") ("n" second-brain-status-add-note "Add note")
-    ("u" second-brain-status-undo "Undo last second-brain change") ("RET" second-brain-status-open "Open item") ("o" second-brain-status-follow "Follow outgoing link")
+    ("u" second-brain-status-undo "Undo last change") ("RET" second-brain-status-open "Open item") ("o" second-brain-status-follow "Follow outgoing link")
     ("l" second-brain-status-backlinks "Show backlinks") ("q" second-brain-status-quit "Quit window") ("?" second-brain-status-help "Show this menu")))
 (define-command (second-brain-status-help)
   "Show the dashboard's keys below it, and run the one pressed next (?)."
