@@ -166,11 +166,11 @@ test('SPC g r proposes a rewrite of the selection, which is applied only after i
     b.pt = line;
     await keys('v e e SPC g r');
     await until(() => E.mini, 'the instruction prompt');
-    await keys('S h o r t e r RET');
+    await keys('M u c h SPC s h o r t e r RET');
     const log = messages().length;
     await until(() => messages().slice(log).includes('AI rewrite ready'), 'the proposal');
     assert.deepEqual(lastModelMessages, [{ role: 'user', content: 'old wording' }]);
-    assert.match(JSON.stringify(lastSystem), /Shorter/);
+    assert.match(JSON.stringify(lastSystem), /Much shorter/);
     assert.equal(b.text, 'keep this\nold wording\nrest\n');
     await keys('ESC');
     Ed.feedKey('<cmd:ai-review-rewrite>');
@@ -184,6 +184,17 @@ test('SPC g r proposes a rewrite of the selection, which is applied only after i
     if (answer === 'yes') await until(() => b.text === 'keep this\nHello\nrest\n', 'the rewrite');
     else assert.equal(b.text, 'keep this\nold wording\nrest\n', 'a declined rewrite writes nothing');
   }
+  b.pt = b.text.indexOf('Hello');
+  await keys('v e SPC g r');
+  await until(() => E.mini, 'the instruction prompt');
+  await owner.form('(with-current-buffer "rewrite-keys.txt" (goto-char 1) (insert "By another client\\n") #t)');
+  await until(() => b.text.startsWith('By another'), 'the edit of another client');
+  const sent = requests;
+  await keys('L o n g e r RET');
+  await until(() => Ed.jobs.list().some((j: { name: string; state: string }) => j.name.startsWith('Rewrite') && j.state === 'failed'), 'the failure');
+  assert.equal(requests, sent, 'nothing is sent once the buffer has changed');
+  assert.equal(b.text, 'By another client\nkeep this\nHello\nrest\n');
+  await keys('ESC');
   owner.close();
   const scratch = Ed.getBufferCreate('*own*');
   scratch.text = 'some words'; scratch.pt = 0; Ed.setWindowBuffer(scratch); E.current = scratch;

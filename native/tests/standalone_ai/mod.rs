@@ -232,21 +232,24 @@ fn standalone_ai_rewrite_replaces_the_selection_only_after_review() {
     t.ready();
     for (round, answer) in ["no", "yes"].into_iter().enumerate() {
         t.keys("ggjv$h").keys_until(" gr", b"Rewrite how:");
-        t.keys_until("Shorter\r", b"AI rewrite ready");
+        t.keys_until("Much shorter\r", b"AI rewrite ready");
         let requests = provider.requests();
         assert_eq!(requests.len(), round + 1);
         let messages = chat_request(&requests[round])["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
-        assert!(messages[0]["content"].as_str().unwrap().ends_with("Shorter"));
+        assert!(messages[0]["content"].as_str().unwrap().ends_with("Much shorter"));
         assert_eq!(messages[1], json!({ "role": "user", "content": "old wording" }));
-        t.esc().keys_until("\x1bxai-review-rewrite\r", b"chat-tail-marker");
+        let review = t.out.len();
+        t.esc().keys_until("\x1bxai-review-rewrite\r", b"Apply this AI rewrite?");
+        t.wait_for(review, b"- old wording");
+        t.wait_for(review, b"+ chat-head-marker");
         t.keys(&format!("{answer}\r"));
         if answer == "no" {
             t.keys_until("\x18\x13", b"No changes need to be saved");
             assert_eq!(read(&file), text);
         } else {
             t.keys_until("\x18\x13", b"Wrote rewrite.txt");
-            assert_eq!(read(&file), "keep this\nchat-head-marker chat-tail-marker\n");
+            assert_eq!(read(&file), "keep this\nchat-head-marker second-answer-marker\n");
         }
     }
     t.keys("\x18\x03");

@@ -62,8 +62,9 @@
 
 (define-command (ai-chat-rewrite snap instruction)
   "Have the model rewrite the region. Accept or decline the result with M-x ai-review-rewrite."
+  ;; The text is taken before the prompt: another client may edit the buffer while it is open.
   (interactive (let ((snap (microagent--selection)))
-                 (list snap (read-string "Rewrite how: "))))
+                 (list snap (completing-read "Rewrite how: " '()))))
   (:where 'server)
   (microagent--rewrite snap instruction)
   #f)
