@@ -55,6 +55,6 @@ try {
     }
     send(step.value);
   }
-  process.exit();
+  if (!closed.signal.aborted) process.exit();
 } catch { process.exitCode = 1; }
 finally { lines.close(); }

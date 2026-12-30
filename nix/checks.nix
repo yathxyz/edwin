@@ -940,7 +940,7 @@ lib.mapAttrs (name: check:
     touch $out
   '';
 
-  edit-agent = suite "agent" [ "ai-tools.test.mts" "microagent.test.mts" "pi-provider.test.mts" ];
+  edit-agent = suite "agent" [ "ai-tools.test.mts" "microagent.test.mts" "pi-provider.test.mts" "pi-accounts.test.mts" ];
   edit-ai-completion = suite "ai-completion" [ "ai-completion.test.mts" ];
   edit-ai-boundaries = suite "ai-boundaries" [ "ai-boundaries.test.mts" ];
 
