@@ -2201,6 +2201,7 @@ interface EdApi {
   frameRender(): void;
   windowState(w: EdWindow): EdWindowState;
   scrollStart(w: EdWindow, b: EdBuffer, ptLine: number, rows: number, selected: boolean): number;
+  headerLine(w: EdWindow): string;
   modelineFields(w: EdWindow, st: EdWindowState, ptLine: number): EdModelineFields;
   miniView(): EdMiniView;
   echoView(look: EdLook): { text: string; which: boolean };
@@ -3148,7 +3149,7 @@ type EdDisplayEvent =
 /* What is at a cell of a model frame. */
 type EdDisplayHit =
   | { area: 'text'; window: EdWindow; pos: number }
-  | { area: 'modeline'; window: EdWindow }
+  | { area: 'modeline' | 'header-line'; window: EdWindow }
   | { area: 'tab'; tab: EdTab; window?: undefined }
   | { area: 'divider' | 'echo' | 'tab-bar'; window?: undefined }
   | null;

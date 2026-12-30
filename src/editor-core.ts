@@ -1518,6 +1518,7 @@ const FRAME_CSS = `
 .edwin-frame .ln.pulse { animation: edwin-pulse 0.45s ease-out; }
 @keyframes edwin-pulse { from { background: var(--ed-pulse); } to { background: transparent; } }
 .edwin-frame .text.centered .ln { max-width: calc(var(--center-cols, 100) * 1ch); margin-inline: auto; }
+.edwin-frame .header-line { flex-shrink: 0; padding: 2px 10px 2px 12px; background: var(--ed-ml-inactive); color: var(--ed-dim); font-size: 13px; line-height: 1.5; white-space: pre; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--ed-rule); }
 .edwin-frame .modeline { display: flex; gap: 0 2ch; flex-wrap: wrap; align-items: center; padding: 2px 10px 2px 2px; background: var(--ed-ml-bg); color: var(--ed-fg); font-size: 13px; line-height: 1.5; white-space: pre; font-variant-numeric: tabular-nums; border-top: 1px solid var(--ed-rule); }
 .edwin-frame .ml-tag { font-family: var(--ed-font-ui); font-weight: 600; font-size: 12px; letter-spacing: 0.08em; padding: 0 8px; border-radius: 3px; background: var(--accent, #3548cf); color: var(--panel, #ffffff); margin-left: 2px; }
 .edwin-frame .ml-tag[data-state="insert"] { background: var(--syn-type, #006800); }
@@ -9036,6 +9037,7 @@ function ensureWindowDom(view = E.root!) {
   };
   const build = (node: EdWindowNode): HTMLElement => {
     if (node instanceof Window) {
+      const header = headerLine(node);
       if (!node.el) {
         node.el = doc.createElement('div'); node.el.className = 'win'; node.el.dataset.wid = node.id as unknown as string;
         node.view = doc.createElement('div'); node.view.className = 'text'; node.view.setAttribute('role', 'textbox'); node.view.setAttribute('aria-multiline', 'true');
@@ -9045,6 +9047,13 @@ function ensureWindowDom(view = E.root!) {
         (node.view as EcView)._win = node;
         if (!node.previewOnly) hooks.wireWindow?.(node);
       }
+      const first = node.el.firstElementChild as EcTextEl, line = first === node.view ? null : first;
+      if (header) {
+        const el = line ?? doc.createElement('div') as EcTextEl;
+        el.className = 'header-line';
+        putText(el, header);
+        if (!line) { node.el.prepend(el); sizeChanged(); }
+      } else if (line) { line.remove(); sizeChanged(); }
       return node.el;
     }
     if (!node.el) { node.el = doc.createElement('div'); }
@@ -9079,6 +9088,23 @@ function ensureWindowDom(view = E.root!) {
 }
 /* The rows of W that show whole. */
 function windowRows(w: EdWindow) { if (!w.view) return w.rows || 24; const m = metrics(w); return Math.max(1, Math.floor((m.ch0 - m.padT) / m.lh)); }
+L.defvar('header-line-format', false, 'What the line above the text of a window shows: a text, a procedure that gives one, or #f for no such line. set! it for one buffer, set-default for all. The procedure is called in the buffer each time the window is drawn, so it has to be quick and cannot wait.');
+localize('header-line-format').auto = true;
+/* The text of that line for window W, '' for none. When the procedure fails, the error stands there. */
+function headerLine(w: EdWindow) {
+  const b = w.buffer, format = localValue(b, 'header-line-format');
+  if (!truthy(format) || w.previewLayout || globalThis.EdSideDiff?.active(w)) return '';
+  let text = format;
+  if (typeof format !== 'string') {
+    const current = E.current, pt = b.pt;
+    E.current = b;
+    if (w !== E.sel) b.pt = Math.min(w.pt, b.rope.length);
+    try { text = L.apply(L.toFn(format)); }
+    catch (e) { text = 'header-line-format: ' + errorText(e); }
+    finally { b.pt = pt; E.current = current; }
+  }
+  return typeof text === 'string' ? drawn(text.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ')) : '';
+}
 /* What window W shows this redisplay, for the page and for display.ts alike: whether it is the selected window
    of the frame being drawn, its point, Evil's look, and the options its text is rendered with. */
 function windowState(w: EdWindow): EcWindowState {
@@ -9538,6 +9564,7 @@ function frameKey(f: EdFrame) {
     k += `|${w.id}:${b.id}:${b.ver}:${b.modified}:${b.readOnly}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
     if (b._foldVer) k += ':f' + b._foldVer;
     if (b.textFaceTick) k += ':t' + b.textFaceTick;
+    k += ':h' + headerLine(w);
     const primary = cursorApi?.primaryRegion(w), cursors = cursorApi?.overlays(w);
     if (primary === null) k += ':p';
     else if (primary) k += `:p${primary.pt},${primary.mark},${primary.markActive},${primary.visual}`;
@@ -9748,7 +9775,7 @@ globalThis.Ed = {
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
-  posFromPoint, windowAt, lineHeight, nextReplayedKey, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, quitLeavesWindow, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  posFromPoint, windowAt, lineHeight, nextReplayedKey, whenIdle, frameRender, windowState, scrollStart, headerLine, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, quitLeavesWindow, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; }, get inCommand() { return E.cmdSeq === commandStep; },
   onForegroundQuit, takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;

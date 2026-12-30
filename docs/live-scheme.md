@@ -123,6 +123,21 @@ format repeated metadata once, broadcast uniform columns and install text and fa
 edit. Slow local metadata scans give the event loop a turn between batches. These measurements
 are not a bound on a cold or remote filesystem.
 
+## A line above the text
+
+`header-line-format` is the line above the text of a window: a text, a procedure that gives one, or
+`#f` for no such line. `set!` it for one buffer, `set-default` for all of them.
+
+```scheme
+(add-hook! 'text-mode-hook
+  (lambda ()
+    (set! header-line-format
+      (lambda () (string-append (buffer-name) "  line " (number->string (line-number-at-pos)))))))
+```
+
+The procedure is called in the buffer, at the window's point, each time the window is drawn, so it has
+to be quick and cannot wait for anything. An error in it is shown in the line.
+
 ## Reading and editing text without moving point
 
 `(buffer-find-string literal from to)` searches the accessible current buffer for

@@ -19,7 +19,7 @@
               painted into the cells, so a terminal can use its own cursor (and its shape) there
      ghosts   [{x, y}], the cursors of the windows that do not have the keyboard
      presence [{x, y, label, color}], other writers' cursors (their cells are tinted too)
-     windows  [{id, x, y, w, h, selected, buffer, start, lastLine}], h counting the modeline row
+     windows  [{id, x, y, w, h, selected, buffer, start, lastLine}]: the text and, last in h, the modeline; a header line is above y
    Faces are data here too: FACES gives each class the renderer emits (renderBuffer's runs, Markdown mode
    classes, the modeline and echo parts) a spec in palette tokens, and PALETTE gives the tokens the values of
    index.html in its light and dark themes. A token set with set-face-color! (host.page vars) wins, as it
@@ -43,9 +43,10 @@ type DispEchoGlyph = Omit<EdGlyph, 'cur'> & { cur?: boolean };
    Controls have a separate hit map; they are not text and cannot be selected or copied. */
 interface DispRow { y: number; pos: Int32Array; end: number; endX: number; widgets?: DispWidgetHit[] }
 interface DispWidgetHit { widget: EdWidgetView; from: number; to: number; track?: { x: number; i: number; w: number } }
-/* A window's rectangle and the buffer/view state its cell-to-position map was drawn from. */
+/* A window's text and modeline, below its header line if it has one, and the buffer/view state its cell-to-position
+   map was drawn from. */
 interface DispRect {
-  win: EdWindow; x: number; y: number; w: number; h: number;
+  win: EdWindow; x: number; y: number; w: number; h: number; header: string;
   b: EdBuffer; version: number; folds?: number; start: number; horizontal?: number;
   restrictionStart?: number; restrictionEnd?: number;
   map: DispRow[]; scroll?: EdDisplayScroll;
@@ -131,6 +132,7 @@ const FACES: Record<string, DispFaceSpec> = {
   ln: { fg: 'gutter' }, 'ln.cl': { fg: 'fg', w: 500, bg: 'hl', p: 2 }, rule: { fg: 'rule' },
   'inline-image-note': { fg: 'dim' },
   'inline-ghost': { fg: 'dim' }, 'writing-mark': { u: 'rb1' },
+  'header-line': { fg: 'ml-dim', bg: 'ml-inactive', p: 0 },
   modeline: { fg: 'ml-fg', bg: 'ml-bg', p: 0 }, 'modeline.inactive': { fg: 'ml-dim', bg: 'ml-inactive', p: 0.5 },
   'ml-tag': { fg: 's-fg', bg: 's-normal', w: 600 },
   'ml-tag.insert': { bg: 's-insert', p: 2 }, 'ml-tag.visual': { bg: 's-visual', p: 2 }, 'ml-tag.replace': { bg: 's-replace', p: 2 },
@@ -688,8 +690,8 @@ function drawTabStrip(g: Grid, items: EdTabItem[]) {
 }
 function windowRect(win: EdWindow, x: number, y: number, w: number, h: number): DispRect {
   win.previewLayout?.(w);
-  const b = win.buffer;
-  return { win, x, y, w, h, b, version: b.ver, folds: b._foldVer, start: win.start, horizontal: win._hs,
+  const b = win.buffer, header = h > 2 ? Ed.headerLine(win) : '', top = Number(!!header);
+  return { win, x, y: y + top, w, h: h - top, header, b, version: b.ver, folds: b._foldVer, start: win.start, horizontal: win._hs,
     restrictionStart: b.restriction?.s, restrictionEnd: b.restriction?.e, map: [] };
 }
 /* The cells NODE needs in direction DIR: a column, or a text row and a modeline, for each window, and the dividers. */
@@ -857,7 +859,7 @@ function textRoom(w: EdWindow): { cols: number; rows: number } {
   let width = size.cols, height = size.rows - 1;
   const rect = drawn?.cols === width && drawn.root === root ? drawn.rects.find(r => r.win === w) : undefined;
   if (rect) ({ w: width, h: height } = rect);
-  else if (root) layout(root, 0, 0, width, height, (win, _x, _y, cols, rows) => { if (win === w) { width = cols; height = rows; } });
+  else if (root) layout(root, 0, 0, width, height, (win, x, y, cols, rows) => { if (win === w) ({ w: width, h: height } = windowRect(w, x, y, cols, rows)); });
   return { cols: Math.max(1, textWidth(width, st)), rows: Math.max(0, height - 1) };
 }
 
@@ -1029,11 +1031,15 @@ function drawMotion(g: Grid, r: DispRect, f: EdFrame) {
   }
 }
 
-/* Draw window R (a rectangle from layout) into G; ST is its windowState. Fills R.map (each text row's buffer
+/* Draw window R (from windowRect) into G; ST is its windowState. Fills R.map (each text row's buffer
    positions, for posAt) and returns where its cursor went. */
 function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: EdFrame, images: EdInlineImagePlacement[],
                     drawings: EdDrawingPlacement[], jobs?: EdJobWindowActivity): { x: number; y: number } | null {
   const w = r.win, { b, selected, numbers, nowrap, centered, pt } = st;
+  if (r.header) {
+    g.fill(r.x, r.y - 1, r.w, 'header-line');
+    g.text(r.x + 1, r.y - 1, r.header, 'header-line', r.x + r.w - 1);
+  }
   // Lay out the underlying glyphs (including the cursor and its wrap/scroll anchor).
   // Paint labels into their cells afterwards, without affecting word breaks or hit testing.
   const labels = E.avy?.win === w ? E.avy.labels : null;
@@ -1476,17 +1482,18 @@ H.renderModel = f => {
 /* Splits can change in place, even if the hit window is still under the same root. */
 function sameWindowGeometry(f: EdFrame, lay: DispLayout, r: DispRect): boolean {
   const winY = lay.tabs.length ? 1 : 0, winH = lay.echoY - winY, view = Ed.displayRoot(f)!;
-  const full = r.x === 0 && r.y === winY && r.w === lay.cols && r.h === winH;
+  const top = r.y - Number(!!r.header), h = r.h + r.y - top;
+  const full = r.x === 0 && top === winY && r.w === lay.cols && h === winH;
   if (view === r.win) return full;
   let same = false;
   const fits = layout(view, 0, winY, lay.cols, winH, (w, x, y, width, height) => {
-    if (w === r.win) same = x === r.x && y === r.y && width === r.w && height === r.h;
+    if (w === r.win) same = x === r.x && y === top && width === r.w && height === h;
   });
   return fits ? same : full && r.win === f.sel;
 }
 
 /* What is at cell X, Y of model frame F as last drawn: {area: 'text', window, pos} (pos the buffer position
-   under the cell, or the end of the row past its text), {area: 'modeline', window}, {area: 'tab', tab},
+   under the cell, or the end of the row past its text), {area: 'modeline' or 'header-line', window}, {area: 'tab', tab},
    {area: 'tab-bar'}, {area: 'divider'}, {area: 'echo'}, or null outside the frame or on a synthetic control. */
 function posAt(f: EdFrame, x: number, y: number): EdDisplayHit {
   const hit = hitAt(f, x, y);
@@ -1502,14 +1509,14 @@ function hitAt(f: EdFrame, x: number, y: number): DispHit {
     return hit ? { area: 'tab', tab: hit.tab } : { area: 'tab-bar' };
   }
   for (const r of lay.rects) {
-    if (x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h) continue;
-    const w = r.win, modeline = y === r.y + r.h - 1;
+    if (x < r.x || x >= r.x + r.w || y < r.y - Number(!!r.header) || y >= r.y + r.h) continue;
+    const w = r.win, area = y < r.y ? 'header-line' : y === r.y + r.h - 1 ? 'modeline' : 'text';
     if (w.previewOnly) return null;
     // A cell in the old model must not address a different buffer, revision or viewport.
-    if (!modeline && (w.buffer !== r.b || r.b.ver !== r.version || r.b._foldVer !== r.folds || w.start !== r.start ||
+    if (area === 'text' && (w.buffer !== r.b || r.b.ver !== r.version || r.b._foldVer !== r.folds || w.start !== r.start ||
       w._hs !== r.horizontal || r.b.restriction?.s !== r.restrictionStart || r.b.restriction?.e !== r.restrictionEnd)) return null;
     if (!sameWindowGeometry(f, lay, r)) return null;
-    if (modeline) return { area: 'modeline', window: w };
+    if (area !== 'text') return { area, window: w };
     const row = r.map.find(m => m.y === y);
     if (!row) return { area: 'text', window: w, pos: r.b.rope.length };
     const control = row.widgets?.find(hit => x >= hit.from && x < hit.to);

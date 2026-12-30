@@ -385,6 +385,82 @@ test('splits: side by side windows have a divider, stacked ones share the height
   Ed.deleteOtherWindows();
 });
 
+test('header-line-format puts a line above the text of the windows of its buffer', async () => {
+  const text = Array.from({ length: 40 }, (_, i) => 'line' + i).join('\n');
+  const b = await show('head.txt', 'text-mode', text);
+  try {
+    ev('(evil-normal-state) (define (head-text) (string-append "Line " (number->string (line-number-at-pos)) " of " (buffer-name))) (set! header-line-format \'head-text)');
+    let m = draw();
+    assert.equal(row(m, 0).trimEnd(), ' Line 1 of head.txt');
+    assert.equal(row(m, 1).trimEnd(), 'line0');
+    assert.equal(faceAt(m, 40, 0).bg, D.PALETTE[m.theme]['ml-inactive']);
+    assert.deepEqual([m.windows[0].y, m.windows[0].h, m.cursor!.y], [1, 14, 1], 'the window handed out is its text and mode line');
+    assert.deepEqual(D.textRoom(E.sel), { cols: 60, rows: 13 });
+    assert.deepEqual([0, 1, 13, 14, 15].map(y => D.posAt(frame, 3, y).area), ['header-line', 'text', 'text', 'modeline', 'echo']);
+    assert.equal(D.posAt(frame, 2, 1).pos, 2);
+
+    b.pt = b.text.indexOf('line12');
+    m = draw();
+    assert.deepEqual([row(m, 0).trimEnd(), row(m, 13).trimEnd(), m.cursor!.y, E.sel.start], [' Line 13 of head.txt', 'line12', 13, 0], 'point on the last row of text');
+    b.pt = b.text.indexOf('line13');
+    m = draw();
+    assert.deepEqual([row(m, 13).trimEnd(), m.cursor!.y], ['line13', 13], 'point below it scrolls by one line');
+    D.input(frame, { type: 'mouse', action: 'wheel', x: 3, y: 0, dy: 1 });
+    m = draw();
+    assert.equal(row(m, 1).trimEnd(), 'line4', 'the wheel turns over the header line too');
+    D.input(frame, { type: 'mouse', action: 'down', x: 4, y: 1, button: 0 });
+    assert.equal(b.pt, b.text.indexOf('line4') + 4);
+
+    ev('(split-window-below)');
+    const other = Ed.windowList()[1];
+    other.pt = 0; other.start = 0;
+    m = draw();
+    assert.deepEqual(m.windows.map(w => [w.y, w.h]), [[1, 6], [8, 7]]);
+    assert.equal(row(m, 7).trimEnd(), ' Line 1 of head.txt', 'each window has its own, read at its own point');
+    assert.equal(row(m, 8).trimEnd(), 'line0');
+    D.input(frame, { type: 'mouse', action: 'down', x: 4, y: 7, button: 0 });
+    assert.equal(E.sel, other, 'a click there selects the window');
+    Ed.setWindowBuffer(Ed.getBufferCreate('plain.txt'));
+    assert.deepEqual(draw().windows.map(w => [w.y, w.h]), [[1, 6], [7, 8]], 'another buffer has none');
+    Ed.deleteOtherWindows(); Ed.setWindowBuffer(b); E.current = b;
+
+    size = { cols: 60, rows: 3 };
+    m = draw();
+    assert.equal(row(m, 0).trimEnd(), 'line0', 'a window of two rows keeps them for the text and the mode line');
+    size = { cols: 60, rows: 16 };
+
+    ev('(set! head-text (lambda () (car 5)))');
+    assert.match(row(draw(), 0), /^ header-line-format: .*car/, 'an error is shown in the line');
+    ev('(set! header-line-format "a\\nb\\x1b;c")');
+    assert.equal(row(draw(), 0).trimEnd(), ' a b c');
+    ev('(set! header-line-format #f)');
+    assert.equal(row(draw(), 0).trimEnd(), 'line0');
+    ev('(set-default \'header-line-format "for all") (kill-local-variable \'header-line-format)');
+    assert.equal(row(draw(), 0).trimEnd(), ' for all');
+  } finally { size = { cols: 60, rows: 16 }; ev('(set-default \'header-line-format #f)'); Ed.deleteOtherWindows(); }
+});
+
+test('a frame that is not selected is drawn again when its header line changes', async () => {
+  await show('head2.txt', 'text-mode', 'text');
+  let drawn: Model | null = null, draws = 0;
+  const second = Ed.makeFrame(null, { backend: { size: () => size, draw: (m: Model) => { drawn = m; draws++; }, bell() {}, repaint() {} } });
+  try {
+    Ed.selectFrame(second);
+    const b = await show('head3.txt', 'text-mode', 'other');
+    ev('(define head-count 1) (set! header-line-format (lambda () (number->string head-count)))');
+    Ed.selectFrame(frame);
+    draw(); draw();
+    assert.equal(row(drawn!, 0).trimEnd(), ' 1');
+    const n = draws;
+    draw();
+    assert.equal(draws, n);
+    ev('(set! head-count 2)');
+    draw();
+    assert.deepEqual([draws, row(drawn!, 0).trimEnd()], [n + 1, ' 2']);
+    assert.equal(b.text, 'other');
+  } finally { Ed.deleteFrame(second); }
+});
+
 test('Scheme folds and the outline keys operate on the same display ranges', async () => {
   const b = await show('*Scheme folds*', 'fundamental-mode', 'H1\none\nH2\ntwo\nend', 0);
   const visible = () => rows(draw()).slice(0, 3).map(s => s.trimEnd());
@@ -1228,14 +1304,14 @@ test('every text colour can be read on every background it is drawn on, in both 
   ];
   /* Not text of the buffer, or drawn for less than half a second. motion-HUE-1 and -2 are the water and what a sign fades
      into: a light going out, never the only thing that says something. */
-  const PARTS = /^(motion-\w+-[12]$|default|cl|pulse|ln|rule|rg|lz|im|pm|px|snipe|cursor-secondary|avy|modeline|ml-|job-mark|echo|prompt|cc|flash|cand|ca\b|wk|corfu|diff-|markdown-hr)/;
+  const PARTS = /^(motion-\w+-[12]$|default|cl|pulse|ln|rule|rg|lz|im|pm|px|snipe|cursor-secondary|avy|header-line|modeline|ml-|job-mark|echo|prompt|cc|flash|cand|ca\b|wk|corfu|diff-|markdown-hr)/;
   const text = Object.keys(D.FACES).filter(k => !PARTS.test(k)).map(k => k.replace('.', ' '));
   const PAIRS: [string, number][] = [
     ...['', ' inactive'].flatMap(i => ['modeline', ...['state', 'name', 'pos', 'mode', 'extra', 'sync', 'cmd', 'job', 'job-label'].map(p => 'modeline ml-' + p)].map(k => [k + i, 4.5] as [string, number])),
     ...['', ' insert', ' visual', ' replace', ' operator', ' motion', ' emacs'].map(s => ['modeline ml-tag' + s, 4.5] as [string, number]),
     ...['prompt', 'cc', 'flash', 'cand', 'cand cand-m', 'cand ca', 'cand sel', 'cand cand-m sel', 'cand ca sel', 'wkp', 'wk-key'].map(p => ['echo ' + p, 4.5] as [string, number]),
     ...['', ' cand-m', ' ca', ' sel', ' cand-m sel', ' ca sel'].map(p => ['corfu cand' + p, 4.5] as [string, number]),
-    ['avy', 4.5], ['ln', 3], ['ln cl', 4.5],
+    ['header-line', 4.5], ['avy', 4.5], ['ln', 3], ['ln cl', 4.5],
   ];
   const weak: string[] = [];
   for (const theme of ['light', 'dark'] as const) {
@@ -1282,7 +1358,7 @@ test('FACES mirror the page and mode stylesheets, including unified and side-by-
     '#frame .inline-image-note': 'inline-image-note', '#frame .writing-mark': 'writing-mark',
     '.cursor-secondary': 'cursor-secondary',
     '.win.selected .ln.cl': 'cl', '.ln.pulse': 'pulse', '.text.numbers .ln::before': 'ln', '.text.numbers .ln.cl::before': 'ln.cl',
-    '.modeline': 'modeline', '.win:not(.selected) .modeline': 'modeline.inactive', '.ml-tag': 'ml-tag',
+    '.header-line': 'header-line', '.modeline': 'modeline', '.win:not(.selected) .modeline': 'modeline.inactive', '.ml-tag': 'ml-tag',
     '.ml-tag[data-state="insert"]': 'ml-tag.insert', '.ml-tag[data-state="visual"]': 'ml-tag.visual', '.ml-tag[data-state="replace"]': 'ml-tag.replace',
     '.ml-tag[data-state="operator"]': 'ml-tag.operator', '.ml-tag[data-state="motion"]': 'ml-tag.motion', '.ml-tag[data-state="emacs"]': 'ml-tag.emacs',
     '.ml-state': 'ml-state', '.ml-name': 'ml-name', '.win:not(.selected) .ml-name': 'ml-name.inactive', '.ml-pos': 'ml-pos', '.ml-mode': 'ml-mode',
