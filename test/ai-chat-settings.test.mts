@@ -355,12 +355,16 @@ test('the answers of a file are answers again when it is opened, where that is w
   const b = await open('kept.md', 'Ask');
   ai.frame('(begin (setq-local ai-chat-save-state #t) (setq-local ai-chat-temperature 0.4))');
   await send();
+  const file = path.join(ai.dir.dirs.notes, 'kept.md'), kept = 'Ask\n\nA reply.\n<!-- ai:state answers="6-14" temperature="0.4" -->\n';
+  await keys('ESC C-x C-s');
+  await until(() => fs.readFileSync(file, 'utf8') === kept, 'the saved file');
   ai.frame('(ai-chat--save-state)');
-  assert.equal(b.text, 'Ask\n\nA reply.\n<!-- ai:state answers="6-14" temperature="0.4" -->\n');
-  ai.frame('(ai-chat--save-state)');
-  assert.equal(b.text, 'Ask\n\nA reply.\n<!-- ai:state answers="6-14" temperature="0.4" -->\n', 'saving again changes nothing');
-  await show(b.text, 'markdown-mode');
-  await send('(ai-chat--restore-state) (goto-char 14) (insert "\\n\\nMore")');
+  assert.equal(b.text, kept, 'saving again changes nothing');
+  fs.writeFileSync(path.join(ai.dir.dirs.notes, 'opened.md'), kept);
+  await ai.Ed.visit('opened.md');
+  await until(() => ai.E.current.id === 'opened.md' && ai.E.current.text === kept, 'the opened file');
+  await ai.Ed.whenIdle();
+  await send('(goto-char 14) (insert "\\n\\nMore")');
   assert.deepEqual([turns(), sent().temperature], [[['user', 'Ask'], ['assistant', 'A reply.'], ['user', 'More']], 0.4]);
 });
 
