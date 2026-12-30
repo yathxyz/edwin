@@ -1,107 +1,73 @@
-# Scoped AI tools in Edwin
+# Tools for a model
 
-A tool is a Scheme procedure with a name, a schema and an effect tier. When a
-tool that writes is proposed, run `M-x ai-review-tool` on the initiating frame.
-Review the exact arguments and buffer diff, then type `yes` to apply one
-attributed edit, or `no` to decline. Nothing saves the file. `M-x list-jobs`
-shows progress (`c` cancels). For editable Markdown turns, attach tools to a
-[Microagent preset](microagent.md).
-
-## Paste a tool into `M-x scheme-repl`
-
-Change the endpoint and model to match your loopback backend. This example has no
-file, process, or network tool; the only transport is the selected model.
+A tool is a Scheme procedure a model may ask for. Make it in the `init.scm` of the
+editor owner: your own in standalone Edwin, edwind's for an attached frame. In a
+shared init put it in `(on-server …)`, or guard it with `(featurep 'models)`.
 
 ```scheme
-(begin
-  (define local-tools-model
-    (ai-backend "Local tools" 'openai-chat
-      "http://127.0.0.1:8080/v1/chat/completions" "chat-model" #f '()))
-  (define local-tool-chat (ai-session "Counting" #f #f))
-  (define count-words
-    (ai-tool 'count_words "Count whitespace-separated words in text."
-      '((text . string)) 'read
-      (lambda (args scope cancel)
-        (let ((text (string-trim (assq-ref args 'text))))
-          (if (string-null? text) 0 (length (regexp-split (regexp "\\s+") text)))))))
-  (define (allow-local-read tool args scope) '(allow))
-  (define (ask-with-tools session text tools)
-    (ai-start "Tools"
-      (lambda (cancel)
-        (ai-run-turn session (ai-message 'user text) tools local-tools-model '()
-          allow-local-read (ai-destination 'value #f) cancel))
-      session))
-  (define local-tool-job
-    (ask-with-tools local-tool-chat "Use count_words on: pairs hold two values"
-      (list count-words)))
-  #f)
+(ai-make-tool 'count_words
+  :description "Count the words in a text."
+  :args '((text . string))
+  :tier 'read
+  :run (lambda (text) (length (string-split (string-trim text) " "))))
 ```
 
-`ai-run-turn` collects one round, appends it,
-dispatches valid calls, appends their results, and asks again within its budget.
-It never retries an effect. Only complete call/result groups can reach the next
-request, and tool traffic in this path is loopback-only. A persisted result whose
-live provenance is unavailable after replay keeps its call ID but not its payload
-on the wire. `ai-fork!` links to the parent head without copying history, tools,
-resources, active procedures, or persistence; launch the child on its own queue.
+- `:args` is an alist of argument and type (`string`, `integer`, `number`, `boolean`,
+  `array`, `object`), all required, or a JSON Schema written as an alist.
+- `:run` gets the arguments in that order, `#f` for an optional one the model left
+  out. The model reads the string it returns, or other data written as Scheme.
+- `:tier` is `read`, `write` or `execute` (the default).
 
-`ai-before-tool-hook` can replace validated arguments or return `(deny reason)`;
-`ai-after-tool-hook` observes the result, including denial. Hooks and resolvers get
-the tool itself: `ai-tool-name` gives its name as a string, `ai-tool-tier` its tier
-as a symbol. `ai-dispatch!` accepts
-an authentic, unspent call and its advertised tool version, not an alist from a
-model reply pasted into Scheme. A resolver returns `(allow)`, `(ask reason)`, or
-`(deny reason)`. Write and execute effects always need live approval, even if the
-resolver says `allow`. A trusted tool's optional preparation callback must only
-prepare a preview and target recheck, not perform the effect.
+A request offers tools by name: `(ai-send messages '() '(count_words) procedure)`, or
+the `tools` of a [Microagent preset](microagent.md). They work with every chat
+provider. The model can only call what the request offered. It may ask for tools
+`ai-tool-round-limit` times in one request (20; set it on the editor owner).
 
-No tool evaluates Scheme from a model. Register only tools whose code and scope
-you trust.
+## The question before a tool runs
 
-## Enable second-brain explicitly
+Before a write or execute tool runs, the frame that sent the request says which tool
+waits. `M-x ai-review-tool` shows the call with its arguments, and the diff of a
+buffer change. Type `yes` to run it, `all` to run it and every further call of this
+request, or `no`; the model is told so and goes on. Cancelling the request
+closes the question. `confirm-tools` in the [settings](ai-requests.md) changes
+when Edwin asks.
 
-In standalone desktop Edwin, set `brain` in `edit.json`: `{"url": "https://brain.example", "credential":
-"brain-key", "noteTags": []}`. The credential is the name of a file under `CREDENTIALS_DIRECTORY` with the key of
-your agents: these tools never use your own sign-in. An attached frame uses the `brain` of its edwind, which has the same
-fields. A saved note gets the tag `note` and those in `noteTags`.
-Paste this after the example above. It adds **search only**. Every search shows the
-separate second-brain recipient, the key's name and what it can see, and the query in `ai-review-tool`. To also offer to save
-memory notes, replace
-`(list (car (ai-brain-tools)))` with `(ai-brain-tools)`; each note needs its own
-approval. Do not offer these tools to an unattended timer: no frame means no
-service request.
+## Tools that come with Edwin
 
-```scheme
-(begin
-  (define memory-tool-chat (ai-session "second-brain memory" #f #f))
-  (define-command (ask-local-memory text)
-    (interactive "sMemory question: ") (:where 'server)
-    (ask-with-tools memory-tool-chat text (list (car (ai-brain-tools))))
-    #f)
-  #f)
-```
+No request offers them by itself.
 
-## Review a procedure, not code
+| Name | Tier | |
+| --- | --- | --- |
+| `list_buffers`, `read_buffer` | read | The buffers named in `resources`, and no others. |
+| `edit_buffer`, `insert_text` | write | Change such a buffer. Nothing is saved. |
+| `second-brain-search` | execute | Search up to five titles. |
+| `second-brain-add` | write | Save a note. |
 
-A procedure is data, e.g. the following candidate chains one reviewed tool step.
-Evaluate the form, then run `M-x ai-review-tool` to review the full definition and
-reachable tool versions. After approval, run it from another `ai-start` on the
-same session with `(ai-procedure-run! procedure-chat 'count-four (list count-words)
-allow-local-read cancel)`. `ai-procedure-revoke!` appends a revocation and restores
-the previous approved version, if any. `(field result N)` refers to an earlier
-step's result, with one-based indexing. Replaying a journal does not run anything
-and does not make an obsolete tool version valid.
+A buffer tool never touches a file with secrets (`.env`, keys, credential files) or
+one the `file-rules` of the backend keep from it.
+
+The second-brain tools exist when `brain` is set in `edit.json`:
+`{"url": "https://brain.example", "credential": "brain-key", "noteTags": []}`. The
+credential is the name of a file under `CREDENTIALS_DIRECTORY` with the key of your
+agents; your own sign-in is never used. The question shows the recipient, the name
+of the key, what it can see, and the query or note. A saved note gets the tag `note`
+and those in `noteTags`.
+
+## Hooks
+
+Both are lists of procedures on the editor owner.
+
+`ai-chat-pre-tool-call-functions` get the name, the arguments (an alist) and the tier
+before the question. `#f` lets the call be, an alist replaces its arguments and
+`(deny "reason")` refuses it.
+
+`ai-chat-post-tool-call-functions` get the name, the arguments, the outcome (`ok`,
+`denied` or `error`) and the text. A string replaces what the model reads.
 
 ```scheme
-(begin
-  (define procedure-chat (ai-session "Procedures" #f #f))
-  (define count-proposal
-    (ai-procedure-propose! procedure-chat
-      (list '(name . count-four) '(version . 1)
-        (cons 'steps (list
-          (list '(tool . count_words) (cons 'version (ai-tool-version count-words))
-                '(arguments (text literal "pairs hold two values"))))))))
-  (define review-job (ai-start "Review count-four" (lambda (cancel)
-    (ai-procedure-activate! procedure-chat count-proposal (list count-words) cancel)) procedure-chat))
-  #f)
+(define (no-long-notes name args tier)
+  (and (eq? name 'second-brain-add)
+       (> (string-length (assq-ref args 'body)) 1000)
+       '(deny "Keep the note under 1000 characters")))
+(add-hook! 'ai-chat-pre-tool-call-functions 'no-long-notes)
 ```

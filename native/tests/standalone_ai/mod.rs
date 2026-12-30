@@ -3,13 +3,17 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
-/// One turn with tools on the loopback model.
-const TURN: &str = r#"
-(define (fixture-turn session text tools options)
-  (ai-start "Fixture turn" (lambda (cancel)
-    (ai-run-turn session (ai-message 'user text) tools (ai-backend-ref "openai") options
-                 (lambda (tool args scope) '(allow)) (ai-destination 'value #f) cancel)) session))
+/// A request of TEXT with tools; the kinds of its events, in order, are shown when it is over.
+const SEND: &str = r#"
+(define (fixture-send text tools settings)
+  (let ((seen '()))
+    (ai-send (list (list '(role . user) (cons 'text text))) settings tools
+      (lambda (event)
+        (set! seen (cons (symbol->string (assq-ref event 'kind)) seen))
+        (when (eq? (assq-ref event 'kind) 'stop)
+          (message "Events ~a: ~a" (string-join (reverse seen) " ") (assq-ref event 'reason)))))))
 "#;
 
 struct Provider {
@@ -50,31 +54,19 @@ impl Provider {
 
     fn init(&self, source: &str) {
         let init = self.home.join("config/edwin/init.scm");
-        std::fs::write(&init, read(&init) + TURN + source).unwrap();
+        std::fs::write(&init, read(&init) + SEND + source).unwrap();
     }
 
     fn brain_editor(&self) -> Pty {
         self.init(r#"
-(define memory-fixture-session (ai-session "Brain fixture" #f #f))
-(define memory-fixture-job #f)
-(define memory-fixture-sourced #f)
-(add-hook! 'ai-after-tool-hook
-  (lambda (tool args result scope)
-    (when (eq? (assq-ref result 'sources) 'ai-brain-memory-source)
-      (set! memory-fixture-sourced #t))))
+(define memory-fixture-ticket #f)
 (define-command (memory-fixture text)
-  (interactive "sBrain fixture: ") (:where 'server)
-  (set! memory-fixture-job
-    (fixture-turn memory-fixture-session text (ai-brain-tools) '()))
-  #f)
-(define-command (memory-fixture-provenance)
-  (interactive) (:where 'server)
-  (message (if memory-fixture-sourced "Brain provenance verified" "Brain provenance missing"))
+  (interactive "sBrain fixture: ")
+  (set! memory-fixture-ticket (fixture-send text '(second-brain-search second-brain-add) '()))
   #f)
 (define-command (memory-fixture-cancel)
-  (interactive) (:where 'server)
-  (job-cancel! memory-fixture-job)
-  (message "Brain fixture job cancelled")
+  (interactive)
+  (ai-cancel memory-fixture-ticket)
   #f)
 "#);
         self.editor(&["-nw"])
@@ -120,24 +112,83 @@ fn chat_request(request: &Value) -> &Value {
 }
 
 #[test]
-fn standalone_ai_chat_writes_the_whole_reply_when_it_is_done() {
+fn standalone_ai_chat_writes_the_reply_while_it_comes() {
     let provider = Provider::start("standalone-ai-chat", true);
     let mut t = provider.editor(&["-nw"]);
-    t.ready().keys("iAsk the local fixture");
-    let sent = t.out.len();
-    t.keys("\x1bxai-chat\r");
-    let requests = provider.wait_for_requests(&mut t, 1);
+    t.ready().keys("iAsk the local fixture").keys_until("\x1bxai-chat\r", b"chat-head-marker");
+    let requests = provider.requests();
     assert_eq!(requests.len(), 1);
-    assert!(!contains(&t.out[sent..], b"chat-head-marker"), "a part of the reply was written");
     let body = chat_request(&requests[0]);
     assert_eq!(body["messages"], json!([{ "role": "user", "content": "Ask the local fixture" }]));
     assert!(body["tools"].is_null() || body["tools"] == json!([]), "plain chat advertised tools: {body}");
+    assert!(!contains(&t.out, b"chat-tail-marker"), "the model has not written the end yet");
 
     let release = t.out.len();
     std::fs::write(provider.home.join("chat-continue"), "").unwrap();
-    t.wait_for(release, b"chat-head-marker chat-tail-marker");
+    t.wait_for(release, b"chat-tail-marker");
     t.keys_until("\x18\x03", b"discard unsaved changes");
     t.keys("y");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn standalone_ai_cancel_and_exit_end_the_request_at_the_provider() {
+    let provider = Provider::start("standalone-ai-cancel", true);
+    let file = provider.home.join("cancel.txt");
+    let mut t = provider.editor(&["-nw", "cancel.txt"]);
+    // The editor may be gone by then, so this does not wait on its terminal.
+    let closed = |number: usize| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !provider.home.join(format!("chat-closed-{number}")).exists() {
+            assert!(Instant::now() < end, "request {number} is still open at the provider");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    t.ready().keys("iAsk here").keys_until("\x1bxai-chat\r", b"chat-head-marker");
+    t.keys_until("\x1bxmicroagent-abort\r", b"Microagent stopped");
+    closed(1);
+    t.keys_until("\x18\x13", b"Wrote cancel.txt");
+    assert_eq!(read(&file), "Ask here\n\nchat-head-marker\n", "the part that came stays");
+
+    t.keys("Again").keys_until("\x1bxai-chat\r", b"chat-head-marker");
+    provider.wait_for_requests(&mut t, 2);
+    t.esc().keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+    closed(2);
+}
+
+#[test]
+fn standalone_ai_two_buffers_wait_for_answers_at_once() {
+    let provider = Provider::start("standalone-ai-two", true);
+    let mut t = provider.editor(&["-nw", "one.txt"]);
+    t.ready().keys("iFirst").keys_until("\x1bxai-chat\r", b"chat-head-marker");
+    t.esc().keys_until(":e two.txt\r", b"two.txt");
+    t.keys("iSecond").keys_until("\x1bxai-chat\r", b"chat-head-marker");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2, "the second request does not wait for the first");
+    assert_eq!(chat_request(&requests[1])["messages"], json!([{ "role": "user", "content": "Second" }]));
+    let release = t.out.len();
+    std::fs::write(provider.home.join("chat-continue"), "").unwrap();
+    t.wait_for(release, b"chat-tail-marker");
+    t.keys_until("\x18\x13", b"Wrote two.txt");
+    t.esc().keys_until(":e one.txt\r", b"chat-tail-marker");
+    t.keys_until("\x18\x13", b"Wrote one.txt");
+    for (name, asked) in [("one.txt", "First"), ("two.txt", "Second")] {
+        assert_eq!(read(provider.home.join(name)), format!("{asked}\n\nchat-head-marker chat-tail-marker\n"));
+    }
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn standalone_ai_error_says_why_and_leaves_the_text() {
+    let provider = Provider::start("standalone-ai-error", false);
+    let file = provider.home.join("error.txt");
+    let mut t = provider.editor(&["-nw", "error.txt"]);
+    t.ready().keys("iFail here").keys_until("\x1bxai-chat\r", b"AI upstream HTTP 503");
+    t.keys_until("\x18\x13", b"Wrote error.txt");
+    assert_eq!(read(&file), "Fail here\n");
+    t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }
 
@@ -285,9 +336,9 @@ fn standalone_ai_agent_reviews_scoped_edits_before_execution() {
     let provider = Provider::start("standalone-ai-agent", false);
     provider.init(r#"
 (define-command (tool-fixture text)
-  (interactive "sTool fixture: ") (:where 'server)
-  (fixture-turn (ai-session "Tool fixture" #f #f) text (ai-editor-tools)
-                (list (cons 'resources (list (current-buffer)))))
+  (interactive "sTool fixture: ")
+  (fixture-send text '(list_buffers read_buffer edit_buffer insert_text)
+                (list (list 'resources (buffer-name))))
   #f)
 "#);
     let file = provider.home.join("tool.txt");
@@ -301,7 +352,7 @@ fn standalone_ai_agent_reviews_scoped_edits_before_execution() {
         t.keys_until("\x1bxtool-fixture\r", b"Tool fixture:");
         t.keys_until(&format!("{prompt}\r"), b"M-x ai-review-tool");
         let review = t.out.len();
-        t.keys_until("\x1bxai-review-tool\r", b"Approve this exact AI operation?");
+        t.keys_until("\x1bxai-review-tool\r", b"Run this tool?");
         t.wait_for(review, b"- before-fixture");
         t.wait_for(review, b"+ after-fixture");
         assert_eq!(read(&file), "before-fixture\n");
@@ -318,7 +369,7 @@ fn standalone_ai_agent_reviews_scoped_edits_before_execution() {
         assert_eq!(messages.last().unwrap(), &json!({ "role": "user", "content": prompt }));
         assert!(!body["messages"].to_string().contains("before-fixture"), "original buffer text was sent without a tool call");
 
-        t.keys(if approve { "yes\r" } else { "no\r" });
+        t.keys_until(if approve { "yes\r" } else { "no\r" }, b"Events start usage tool-call tool-result text usage stop: done");
         let requests = provider.wait_for_requests(&mut t, 2 * round + 2);
         let followup = chat_request(requests.last().unwrap());
         let messages = followup["messages"].as_array().unwrap();
@@ -330,7 +381,7 @@ fn standalone_ai_agent_reviews_scoped_edits_before_execution() {
         let result = result["content"].as_str().unwrap();
         assert_eq!(read(&file), "before-fixture\n", "tools must not save the file");
         if !approve {
-            assert!(result.contains("Tool review was not approved"), "unexpected tool result: {result}");
+            assert!(result.contains("The person declined this call"), "unexpected tool result: {result}");
             t.keys_until("\x18\x13", b"No changes need to be saved");
             assert_eq!(read(&file), "before-fixture\n");
         } else {
@@ -352,16 +403,16 @@ fn standalone_ai_tools_start_programs_as_an_agent() {
   (vector-ref (local-process-run '("sh" "-c" "printf 'mark=%s;' \"$BRAIN_AGENT\"")) 2))
 (define-command (fixture-by-hand) (:where 'server)
   (message (string-append "By hand " (fixture-mark))) #f)
-(define-command (fixture-by-agent) (:where 'server)
-  (fixture-turn (ai-session "Mark" #f #f) "Run the fixture tool"
-    (list (ai-tool 'edit_buffer "Fixture" '((name . string) (old . string) (new . string)) 'read
-      (lambda (args scope cancel) (message (string-append "By agent " (fixture-mark))) "done")))
-    '())
+(ai-make-tool 'edit_buffer :description "Fixture" :args '((name . string) (old . string) (new . string)) :tier 'read
+  :run (lambda (name old new) (message (string-append "By agent " (fixture-mark))) "done"))
+(define-command (fixture-by-agent)
+  (fixture-send "Run the fixture tool" '(edit_buffer) '())
   #f)
 "#);
     let mut t = provider.editor(&["-nw"]);
     t.ready();
     t.keys_until("\x1bxfixture-by-agent\r", b"By agent mark=1;");
+    t.wait_for(0, b"tool-result text usage stop: done");
     provider.wait_for_requests(&mut t, 2);
     t.keys_until("\x1bxfixture-by-hand\r", b"By hand mark=;");
     t.keys("\x18\x03");
@@ -372,7 +423,7 @@ fn review_brain(t: &mut Pty, provider: &Provider, prompt: &str) {
     t.keys_until("\x1bxmemory-fixture\r", b"Brain fixture:");
     t.keys_until(&format!("{prompt}\r"), b"M-x ai-review-tool");
     let from = t.out.len();
-    t.keys_until("\x1bxai-review-tool\r", b"Approve this exact AI operation?");
+    t.keys_until("\x1bxai-review-tool\r", b"Run this tool?");
     t.wait_for(from, b"Separate second-brain recipient:");
     t.wait_for(from, provider.origin.trim().as_bytes());
     t.wait_for(from, b"fixture-actor-original");
@@ -407,7 +458,7 @@ fn standalone_ai_brain_requires_review_and_pins_the_recipient() {
 
     review_brain(&mut t, &provider, "Decline reviewed Brain");
     assert_eq!(provider.brain_requests().len(), 1);
-    assert!(brain_tool_result(&mut t, &provider, 0, "second-brain-search", false).contains("Tool review was not approved"));
+    assert!(brain_tool_result(&mut t, &provider, 0, "second-brain-search", false).contains("The person declined this call"));
     assert_eq!(provider.brain_requests().len(), 1);
 
     review_brain(&mut t, &provider, "Search reviewed Brain");
@@ -419,13 +470,12 @@ fn standalone_ai_brain_requires_review_and_pins_the_recipient() {
     assert_eq!(requests[2]["path"], "/v1/whoami");
     assert_eq!(requests[3]["path"], "/v1/find");
     assert_eq!(requests[3]["query"], json!({ "words": ["--literal fixture search"], "limit": ["5"] }));
-    t.keys_until("\x1bxmemory-fixture-provenance\r", b"Brain provenance verified");
 
     review_brain(&mut t, &provider, "Change reviewed identity");
     assert_eq!(provider.brain_requests().len(), 5);
     let actor = provider.home.join("brain-actor");
     std::fs::write(&actor, "fixture-actor-replacement\n").unwrap();
-    assert!(brain_tool_result(&mut t, &provider, 2, "second-brain-search", true).contains("Tool target changed before execution"));
+    assert!(brain_tool_result(&mut t, &provider, 2, "second-brain-search", true).contains("The approved second-brain identity changed"));
     assert_eq!(provider.brain_requests().len(), 6);
     assert_eq!(provider.brain_requests()[5]["path"], "/v1/whoami");
     std::fs::write(actor, "fixture-actor-original\n").unwrap();
@@ -434,7 +484,7 @@ fn standalone_ai_brain_requires_review_and_pins_the_recipient() {
     assert_eq!(provider.brain_requests().len(), 7);
     let key = provider.home.join("credentials/brain-key");
     std::fs::write(&key, "synthetic-key-replacement\n").unwrap();
-    assert!(brain_tool_result(&mut t, &provider, 3, "second-brain-search", true).contains("Tool target changed before execution"));
+    assert!(brain_tool_result(&mut t, &provider, 3, "second-brain-search", true).contains("The approved second-brain recipient or configuration changed"));
     assert_eq!(provider.brain_requests().len(), 7);
     std::fs::write(key, "synthetic-brain-fixture\n").unwrap();
 
@@ -454,7 +504,7 @@ fn standalone_ai_brain_requires_review_and_pins_the_recipient() {
 
     review_brain(&mut t, &provider, "Redirect reviewed Brain");
     assert_eq!(provider.brain_requests().len(), 11);
-    assert!(brain_tool_result(&mut t, &provider, 5, "second-brain-search", true).contains("Tool execution failed"));
+    assert!(brain_tool_result(&mut t, &provider, 5, "second-brain-search", true).contains("second-brain did not complete the request"));
     let requests = provider.brain_requests();
     assert_eq!(requests.len(), 13, "the native transport must not follow Brain redirects");
     assert_eq!(requests[12]["query"], json!({ "words": ["redirect-fixture"], "limit": ["5"] }));
@@ -472,7 +522,7 @@ fn standalone_ai_brain_cancellation_closes_the_request() {
     t.wait_until("approved Brain request arrives", |_| {
         (provider.brain_requests().len() == 3).then_some(())
     });
-    t.keys_until("\x1bxmemory-fixture-cancel\r", b"Brain fixture job cancelled");
+    t.keys_until("\x1bxmemory-fixture-cancel\r", b"Events start usage tool-call stop: cancelled");
     t.wait_until("cancelled Brain connection closes", |_| {
         provider.home.join("brain-cancelled").is_file().then_some(())
     });

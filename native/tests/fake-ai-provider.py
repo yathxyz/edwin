@@ -3,9 +3,11 @@
 
 import argparse
 import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from time import monotonic, sleep
+from select import select
+from threading import Lock
+from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -14,7 +16,7 @@ def sse(value):
     return f"data: {data}\n\n".encode()
 
 
-def reply(body, call_id, gate):
+def reply(body, call_id, wait):
     def event(delta, reason=None):
         return sse(
             {
@@ -63,12 +65,7 @@ def reply(body, call_id, gate):
         return
     else:
         yield event({"role": "assistant", "content": "chat-head-marker"})
-        if gate is not None:
-            deadline = monotonic() + 30
-            while not gate.exists():
-                if monotonic() >= deadline:
-                    raise TimeoutError(f"waiting for {gate}")
-                sleep(0.01)
+        wait()
         yield event({"content": " second-answer-marker" if len(body["messages"]) > 1 else " chat-tail-marker"})
     yield event({}, "stop")
     yield sse("[DONE]")
@@ -93,9 +90,20 @@ def main():
     brain_credential = "synthetic-brain-fixture"
     brain_trace = home / "brain-requests.jsonl"
     count = 0
+    lock = Lock()
 
     class Provider(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def wait(self):
+            """Hold the answer until the gate opens; an editor that hangs up meanwhile leaves HOME/chat-closed-N."""
+            deadline = monotonic() + 30
+            while gate is not None and not gate.exists():
+                if monotonic() >= deadline:
+                    raise TimeoutError(f"waiting for {gate}")
+                if select([self.connection], [], [], 0.01)[0]:
+                    (home / f"chat-closed-{self.number}").touch()
+                    raise ConnectionResetError
 
         def brain(self, path, body=None, query=None):
             if self.headers.get("Authorization") != "Bearer " + brain_credential:
@@ -159,11 +167,15 @@ def main():
                 self.send_error(400, "Expected a bounded JSON request")
                 return
             body = json.loads(self.rfile.read(length))
-            count += 1
-            with trace.open("a", encoding="utf-8") as log:
+            with lock, trace.open("a", encoding="utf-8") as log:
+                count += 1
+                self.number = count
                 log.write(json.dumps({"path": self.path, "body": body}) + "\n")
+            if self.path == "/v1/chat/completions" and body["messages"][-1]["content"] == "Fail here":
+                self.send_error(503)
+                return
             chunks = (
-                reply(body, f"call_fixture_{count}", gate)
+                reply(body, f"call_fixture_{self.number}", self.wait)
                 if self.path == "/v1/chat/completions"
                 else infill()
             )
@@ -183,7 +195,7 @@ def main():
         def log_message(self, *_args):
             pass  # The JSONL trace records requests for the assertions.
 
-    with HTTPServer(("127.0.0.1", 0), Provider) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         origin = f"http://127.0.0.1:{server.server_port}"
         config = home / "config" / "edwin"
         config.mkdir(parents=True, exist_ok=True)

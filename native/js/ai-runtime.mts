@@ -4,7 +4,7 @@ import { brainConfig, brainMemoryPlan } from '../../server/ai-brain-memory.mts';
 import type { BrainConfig } from '../../server/ai-brain-memory.mts';
 import { piRound, piCatalog, piFileName, connectPi } from './pi-provider.mts';
 import { byteLength } from '../../server/ai-owner.mts';
-import type { AiBuffer, AiClient, AiFrame, AiModels, AiOwner, AiThread, AiThreadOptions } from '../../server/ai-owner.mts';
+import type { AiBuffer, AiClient, AiModels, AiOwner, AiThread, AiThreadOptions } from '../../server/ai-owner.mts';
 import { piLoginChoices, Gate, INFILL_DEADLINE_MS, isChatBackend, isLoopbackHost, MAX_CONCURRENT, ProviderModels } from '../../server/ai-models.mts';
 import type { ModelHttpResponse, ModelURL } from '../../server/ai-models.mts';
 import { driveModelRoundG, modelSlotG } from '../../server/ai-model-slot.mts';
@@ -272,30 +272,27 @@ function install() {
   const commands = new Map<string, Parameters<AiOwner['defineCommand']>[1]>();
   const handlers = new Map<string, Parameters<AiOwner['onMessage']>[1]>();
   const disconnects: Array<Parameters<AiOwner['onDisconnect']>[0]> = [];
-  const fileBuffers = new WeakMap<EdBuffer, AiBuffer>(), byId = new Map<string, EdBuffer>();
+  const fileBuffers = new WeakMap<EdBuffer, AiBuffer>();
   const clients = new WeakMap<EdFrame, AiClient>();
-  const frames = new WeakMap<AiClient, AiFrame>();
+  const closing = new WeakMap<AiClient, Set<() => void>>();
   const fileBuffer = (b: EdBuffer) => !!b.file && absolute(b.file) && !Ed.hooks.remoteFiles?.isPath(b.file) && !b.shared;
   function ofEd(b: EdBuffer): AiBuffer | null {
     if (!fileBuffer(b)) return null;
     let ref = fileBuffers.get(b);
     if (!ref) {
       ref = { id: String(b.id), ed: b, get file() { return b.file; }, get ver() { return b.ver; }, get readOnly() { return b.readOnly; } };
-      fileBuffers.set(b, ref); byId.set(ref.id, b);
+      fileBuffers.set(b, ref);
     }
     return ref;
   }
-  const live = (id: string) => {
-    const b = byId.get(id);
-    return b && E.buffers.includes(b) ? b : null;
-  };
+  const live = (id: string) => E.buffers.find(b => String(b.id) === id) ?? null;
   function clientFor(frame: EdFrame | null): AiClient | null {
     if (!frame || !E.frames.includes(frame)) return null;
     const existing = clients.get(frame);
     if (existing) return existing;
     const listeners = new Set<() => void>();
     const client: AiClient = {
-      kind: 'frame', device: 'standalone', get closed() { return !E.frames.includes(frame); },
+      kind: 'frame', get closed() { return !E.frames.includes(frame); },
       buffers: { has: ref => live(ref.id) === ref.ed && ofEd(ref.ed) === ref },
       send(message: WireMessage) {
         if (client.closed) return;
@@ -309,8 +306,7 @@ function install() {
       },
     };
     clients.set(frame, client);
-    frames.set(client, { id: frame.id, get closed() { return client.closed; }, client,
-      onClose(fn) { listeners.add(fn); return () => { listeners.delete(fn); }; } });
+    closing.set(client, listeners);
     const off = Ed.onFrameEvent(ev => {
       if (ev.frame !== frame || !client.closed) return;
       off();
@@ -323,24 +319,25 @@ function install() {
 
   let current: AiThread | null = null;
   function spawn(body: (thread: AiThread) => SchemeGen, opts: AiThreadOptions, command = false): AiThread {
-    const client = opts.client ?? null, frame = client ? frames.get(client)! : null;
+    const client = opts.client ?? null, listeners = client && closing.get(client);
     const writer = opts.by?.kind === 'agent' ? `agent:${opts.by.agent}` : null;
     const ts = new S.ThreadState(opts.name ?? 'AI');
     ts.canSuspend = true;
     let buffer = opts.buffer ?? E.current, done = false, pending: { error: SchemeValue } | undefined;
     let cancelWait: ((value: { error: SchemeValue }) => void) | undefined;
     const result = Promise.withResolvers<SchemeValue>();
-    const thread: AiThread = {
-      client, frame, rid: null, ts, done: result.promise, ask: null,
-      kill() { return thread.interrupt(new Aborted()); },
-      interrupt(error) {
-        if (done || ts.unwinding) return false;
-        Ed.cancelLifecycleTask(ts);
-        if (cancelWait) cancelWait({ error }); else pending = { error };
-        return true;
-      },
+    const interrupt = (error: SchemeValue) => {
+      if (done || ts.unwinding) return false;
+      Ed.cancelLifecycleTask(ts);
+      if (cancelWait) cancelWait({ error }); else pending = { error };
+      return true;
     };
-    const retire = frame?.onClose(() => thread.interrupt(new S.SchemeError('quit', 'The calling editor frame closed', [])));
+    const thread: AiThread = {
+      client, rid: null, done: result.promise,
+      kill: () => interrupt(new Aborted()),
+    };
+    const closed = () => { interrupt(new S.SchemeError('quit', 'The calling editor frame closed', [])); };
+    listeners?.add(closed);
     void result.promise.catch(() => {});
     void (async () => {
       await Promise.resolve();
@@ -382,7 +379,7 @@ function install() {
           cancelWait = undefined;
         }
       } catch (e) { result.reject(e); }
-      finally { done = true; Ed.finishLifecycleTask(ts); retire?.(); }
+      finally { done = true; Ed.finishLifecycleTask(ts); listeners?.delete(closed); }
     })();
     return thread;
   }
@@ -409,17 +406,7 @@ function install() {
           if (N.sameFile(file, H.join(credentialDir, name))) throw fail('Protected AI source');
       },
     },
-    buffers: {
-      ofEd, live: id => { const b = live(id); return b ? ofEd(b) : null; },
-      onKilled(fn) {
-        const prev = Ed.hooks.bufferKilled;
-        Ed.hooks.bufferKilled = b => {
-          prev?.(b);
-          byId.delete(String(b.id));
-          fn(b);
-        };
-      },
-    },
+    buffers: { ofEd, live: id => { const b = live(id); return b ? ofEd(b) : null; } },
     defineCommand: (name, fn) => { commands.set(name, fn); },
     onMessage: (name, fn) => { handlers.set(name, fn); },
     onDisconnect: fn => { disconnects.push(fn); }, conditionOf,

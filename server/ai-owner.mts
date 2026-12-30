@@ -11,23 +11,14 @@ export type AiBuffer = { id: string; ed: EdBuffer; file: string | null; ver: num
 export interface AiClient {
   kind: string | null;
   closed: boolean;
-  device: string | null;
   buffers: { has(buffer: AiBuffer): boolean };
   send(message: WireMessage): unknown;
 }
-export interface AiFrame {
-  id: number;
-  closed: boolean;
-  client: AiClient;
-  onClose(fn: () => void): () => void;
-}
 export interface AiThread {
   client: AiClient | null;
-  frame: AiFrame | null;
   rid: string | null;
   done: Promise<SchemeValue>;
   kill(): unknown;
-  interrupt(condition: SchemeValue): unknown;
 }
 export type AiThreadOptions = Pick<ThreadOptions, 'name' | 'buffer' | 'by' | 'debugOnError'> & { client?: AiClient };
 export type FileIdentity = { file: string; key: string };
@@ -53,7 +44,6 @@ export interface AiOwner {
   buffers: {
     ofEd(buffer: EdBuffer): AiBuffer | undefined | null;
     live(id: string): AiBuffer | undefined | null;
-    onKilled(listener: (buffer: EdBuffer) => void): void;
   };
   defineCommand(name: string, call: (client: AiClient, args: unknown[], ctx: CallCtx, buffer: string | undefined) => CallResult | Promise<CallResult>): void;
   onMessage(name: string, handle: (client: AiClient, message: WireMessage) => void): void;

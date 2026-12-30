@@ -32,14 +32,13 @@ manual selection. No shell key commands, automatic login, token rotation,
 Claude subscription access or Antigravity access. Pi credentials are
 unavailable to web sampling.
 
-## Allow a Pi profile to read a draft
+## Keep files from a backend
 
-Scratch needs no file rules. An ordinary saved file can be used with a
-discovered Pi profile by reviewing the exact prompt with `M-x ai-review-disclosure`.
-The approval applies once. For additional file context or to restrict a
-project, register a named backend using a discovered profile. For example, in the owner's `M-x scheme-repl`, replace
-the project with its absolute canonical directory and use a model supported
-by your Pi provider.
+Sending a prompt needs no file rules: what you can see and send, goes to the recipient the echo area names.
+The rules are about files that [buffer tools](ai-tools.md) and [inline completion](ai-completion.md) read by themselves.
+Files with secrets are always refused. A `deny` pattern refuses more; once there is an `allow` pattern, only files
+that match one are read. `*` and `?` match within a part of the path, `**` across parts. For example, in the owner's
+`M-x scheme-repl`, with a model your Pi provider supports:
 
 ```scheme
 (begin
@@ -53,8 +52,7 @@ by your Pi provider.
 ```
 
 The first listed model is the default. The profile keeps its original
-provider and endpoint. Send from an allowed file, then use
-`M-x ai-review-disclosure` in the same frame to inspect and approve the text.
+provider and endpoint.
 
 ## Register an explicit backend from Scheme
 
@@ -82,7 +80,7 @@ press `C-c i` to send. In Markdown use `C-c RET` to send and `C-c C-k` to stop.
 
 `ai-backend` constructs data; `ai-register-backend!` binds it to an adapter on
 that editor owner and registers it by name. `ai-backend-info` also accepts a
-backend name. File rules apply at send time. No AI hooks run on registration.
+backend name.
 
 Native Edwin and edwind use the same OpenAI-compatible chat, Anthropic Messages,
 and llama.cpp infill backends. Standalone `edwin` and `edwin -g` use the local

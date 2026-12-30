@@ -194,10 +194,10 @@ agenda is shown, Edwin asks about every five seconds whether something changed. 
 agenda that could not be read again keeps its lines; a change made from one goes on top of what the line showed, so one
 that somebody else made meanwhile is never overwritten unseen.
 
-The opt-in [`ai-brain-tools`](ai-tools.md#enable-second-brain-explicitly) don't use that client. They ask the service
+The [`second-brain-search` and `second-brain-add`](ai-tools.md#tools-that-come-with-edwin) tools don't use that client. They ask the service
 directly, without following redirects, with a key of their own from `brain` in `edit.json`: `brain.url` (HTTPS, or
 HTTP on loopback), `brain.credential` (a file name under `CREDENTIALS_DIRECTORY`) and optional `brain.noteTags`.
-Each query or note is reviewed separately; reads return at most five titles and keep their second-brain-memory provenance.
+Each query or note is reviewed separately; reads return at most five titles.
 
 ## Remaining gaps
 

@@ -42,10 +42,7 @@ export function installAi(server: Server, models: Models) {
         } catch { return null; }
       },
     },
-    buffers: {
-      ofEd: b => buffers.ofEd(b), live: id => buffers.live(id),
-      onKilled: fn => buffers.on('killed', sb => fn(sb.ed)),
-    },
+    buffers: { ofEd: b => buffers.ofEd(b), live: id => buffers.live(id) },
     defineCommand: (name, fn) => server.defineCommand(name, fn),
     onMessage: (name, fn) => server.onMessage(name, fn),
     onDisconnect: fn => server.onDisconnect(fn),

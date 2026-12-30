@@ -90,8 +90,8 @@ the model, preset and tokens in its mode line.
 Pi AI uses the editor owner's existing Pi credentials. Standalone Edwin runs
 the SDK in a private Node child. Attached frames use edwind. See
 [backend setup](docs/ai-backends.md) for local servers,
-[inline completion](docs/ai-completion.md), and [requests](docs/ai-requests.md),
-[sessions](docs/ai-sessions.md) and [tools](docs/ai-tools.md) for use from Scheme.
+[inline completion](docs/ai-completion.md), and [requests](docs/ai-requests.md)
+and [tools](docs/ai-tools.md) for use from Scheme.
 
 Standalone desktop Edwin installs modules by name: `M-x module-install RET edwin-example RET` or
 `edwin --module-install edwin-example`. Review the URL, version and SHA-256 before approving. Modules run
@@ -724,11 +724,10 @@ edit.sock client.
 - **`edwin-web` ships `manifest.json`**: the runtime's scripts and Scheme sources in load order, with `api` 1,
   so a page that hosts frames reads the list from the runtime it serves instead of keeping its own copy.
   `api` changes only when a page has to load the runtime differently.
-- **Microagent** uses `scm/microagent-commands.scm` for the UI and `scm/microagent.scm`
-  for conversation assembly, insertion and local tool turns.
+- **Microagent** is `scm/microagent-commands.scm`: commands, conversation and insertion, on `ai-send` (`src/ai.ts`), which the
+  editor owner answers (`server/ai.mts`).
   The two editor owners share `server/pi-provider.mts` for Pi AI authentication
-  and model streams. Edwin checks the recipient and source permissions before
-  sending. Pi owns the protocol and transport for its built-in accounts. No credentials enter Scheme.
+  and model streams. Pi owns the protocol and transport for its built-in accounts. No credentials enter Scheme.
 - **Image generations and safe mode** (`server/image.mts`): Edwin's image is the shipped Scheme (read-only, in the
   package) plus `init.scm` plus the image log replayed on top, so a snapshot is a copy of `image.jsonl`, not a heap
   dump. `stateDir/generations/` holds the copies (`<id>.jsonl`, `index.jsonl`); one is made at every start that

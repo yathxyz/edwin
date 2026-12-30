@@ -49,7 +49,7 @@ import { driveModelRoundG, modelSlotG } from './ai-model-slot.mts';
 import { installSchemeHttp } from './scheme-http.mts';
 import type { SchemeHttpHop } from './scheme-http.mts';
 
-export { Credential, RoundDelta } from './ai-models.mts';
+export { Credential } from './ai-models.mts';
 export type { Backend, ChatMessage, InfillRequest, ModelRequest, RoundResult, ToolHistory, ToolHistoryBlock, ToolSpec,
   Usage } from './ai-models.mts';
 

@@ -1,79 +1,61 @@
-# Read a model round from Scheme
+# Send a request from Scheme
 
-In standalone native or attached Edwin, open `M-x scheme-repl` and evaluate
-this form. Change the port, path, and model to match a loopback backend you run.
-`ai-start` returns an editor job immediately; the editor owner runs the body.
+`(ai-send MESSAGES SETTINGS TOOLS PROCEDURE)` sends messages to a model and calls
+PROCEDURE with each event of the answer while the model writes. It runs in the
+frame, standalone or attached, needs no buffer, file or project, and returns a
+ticket at once. `(ai-cancel TICKET)` ends the request; so do closing its frame and
+losing the connection to edwind. `ai-chat` and `ai-chat-rewrite` are built on it.
 
-```scheme
-(begin
-  (define demo-backend
-    (ai-backend "Local chat" 'openai-chat
-      "http://127.0.0.1:8080/v1/chat/completions" "chat-model" #f '()))
-  (define demo-job
-    (ai-start "Demo question"
-      (lambda (cancel)
-        (ai-collect
-          (ai-request (list (ai-message 'user "Explain a Scheme pair in one sentence."))
-                      '() demo-backend '() cancel)
-          (ai-destination 'value #f)))))
-  #f)
-```
-
-Inspect `(job-result demo-job)` when done, or use `(job-wait demo-job)`. `C-g`
-stops the foreground wait, not the job. `M-x list-jobs` shows progress; `RET`
-shows output, `c` cancels. From Scheme, use `(job-cancel! demo-job)`. Give
-`ai-start` an optional shared session identity to run those jobs in submission
-order. No session log is created by this argument.
-
-`ai-message` takes `'system`, `'user`, or `'assistant`, a string, and optional
-source data. The source stays local. Remote recipients get only typed prompts
-by default; [context and file rules](ai-sessions.md) cover explicit disclosure.
-Tool schemas in this API still go only to loopback.
-
-Instead of `ai-collect`, call `ai-next` repeatedly inside the same job. It returns
-alists with `kind` and `request-id`. `start` has `backend` and `model`; `text` has
-`delta`; `tool-call` has `id`, `name` and `arguments`; `usage` has a `usage` alist.
-`stop` has `reason` and an optional `condition` (`#f` if none). After it,
-`ai-next` returns `#f`. `ai-collect` returns `text`, `calls`, `usage`, `reason`,
-`condition`, and `applied`. Calls are data, not executed: the collector returns
-them only when `reason` is `tools`. Anthropic and OpenAI chat support this API.
-
-In native and attached Edwin, `ai-chat` accepts an explicit scratch
-prompt without a file. A Pi profile without project rules can ask for one-time
-approval of the exact current-file prompt. Additional file context still needs
-an allowed canonical source. Approve remote file sends in the initiating frame
-with `M-x ai-review-disclosure`. A stale or declined snapshot sends
-nothing and inserts no separator. Give `ai-message` the `ai-region` snapshot as
-its source when the string came from a buffer. Unsourced system and assistant
-history are loopback-only.
-
-To observe text, evaluate `(add-hook! 'ai-chunk-hook 'my-chunk)` after defining
-`(my-chunk request-id delta scope)`. The scope includes `recipient` and `session`.
-A hook's return cannot change the reply. Its errors are reported without dropping
-the chunk. Use `(remove-hook! 'ai-chunk-hook 'my-chunk)` to remove it.
-
-## Try a region destination
-
-Evaluate this definition in the editor owner's REPL. Select text in a local
-file in standalone Edwin or a shared buffer in an attached frame and run `M-x demo-rewrite`.
+This writes an answer at the end of `*scratch*` as it comes:
 
 ```scheme
-(define-command (demo-rewrite)
-  "Propose a shorter replacement using the loopback backend above."
-  (interactive) (:where 'server)
-  (unless (region-active-p) (user-error "Select a region first"))
-  (let ((snap (ai-region (current-buffer) (region-beginning) (region-end))))
-    (ai-start "Demo rewrite" (lambda (cancel)
-      (ai-collect
-        (ai-request (list (ai-message 'system "Return only the shorter replacement.")
-                          (ai-message 'user (assq-ref snap 'text) snap))
-                    '() demo-backend '() cancel)
-        (ai-destination 'region snap)))))
-  #f)
+(define answer-ticket
+  (ai-send
+    '(((role . user) (text . "Explain a Scheme pair in one sentence.")))
+    '((system . "Answer in plain words.") (max-tokens . 200))
+    '()
+    (lambda (event)
+      (case (assq-ref event 'kind)
+        ((text)
+         (with-current-buffer "*scratch*"
+           (save-excursion (goto-char (point-max)) (insert (assq-ref event 'text)))))
+        ((stop) (message "~a ~a" (assq-ref event 'reason) (assq-ref event 'message)))))))
 ```
 
-When prompted that the rewrite is ready, run `M-x ai-review-rewrite` in the
-same buffer and initiating frame. Read the diff (`C-v`/`M-v` or `PgDn`/`PgUp`
-to scroll). Type `yes` and `RET` to apply one replacement. Editing or closing
-the target invalidates the proposal. Declining, cancelling, or a truncated
-answer leaves the region alone.
+**Messages** are alists. `role` is `user` or `assistant`, `text` a string. An
+assistant message that used tools has `calls`, a list of alists with `id`, `name`,
+`arguments` (JSON text), `outcome` (`ok`, `denied` or `error`) and `result`.
+
+**Settings** is an alist of any of these. A setting that is `#f` or missing is not set.
+
+| Setting | Value |
+| --- | --- |
+| `backend`, `model` | Names. Without them, `ai-chat-backend` and `ai-chat-model` of the editor owner. |
+| `system` | The system prompt. |
+| `temperature`, `max-tokens`, `effort` | Passed to the model. |
+| `stream` | `#f` gives the text of each round in one piece. |
+| `confirm-tools` | `auto`, the default, asks before a write or execute tool; `#t` before every tool; `#f` never. |
+| `resources` | Names of the buffers the buffer tools may use. |
+
+**Tools** are names made with [`ai-make-tool`](ai-tools.md).
+
+**Events** come in order, each an alist with a `kind`:
+
+| Kind | Fields |
+| --- | --- |
+| `start` | `backend`, `model`, `recipient` |
+| `text` | `text`, the next piece |
+| `tool-call` | `id`, `name`, `arguments` (JSON text) |
+| `tool-result` | `id`, `name`, `outcome`, `text` |
+| `usage` | `input` and `output` tokens of one round |
+| `stop` | `reason`: `done`, `length`, `cancelled` or `error`; `message`: why, or `#f` |
+
+`stop` comes last and once, also when the request could not be sent. PROCEDURE is
+not called before `ai-send` returns, cannot wait, and ends the request if it fails.
+
+## Hooks around the transport
+
+`ai-transport-before-hook` and `ai-transport-after-hook` are lists of procedures on
+the editor owner. They get the recipient, `send` or `receive`, and counts, never text
+or credentials; the second also gets the outcome. `(deny "reason")` from the first
+stops a send.

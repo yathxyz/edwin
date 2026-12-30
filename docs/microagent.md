@@ -32,7 +32,7 @@ with `M-x microagent-abort`.
 ## Start in scratch
 
 1. Open `*scratch*` and enter Insert mode. Type `Give me two quieter ways to say “she was furious”.`
-2. Press `C-c i`. Edwin shows the backend, model and recipient, then inserts the completed reply below your text.
+2. Press `C-c i`. Edwin shows the backend, model and recipient, then writes the reply below your text as it comes.
 3. Edit a sentence in the answer, move to its end, add a new line and type `Keep the second version. Make it colder.` Press `C-c i` again.
 
 In an ordinary writable text buffer, Send takes the active selection alone.
@@ -65,9 +65,8 @@ choices belong to the editor owner and apply across buffers. Pick `plain` to cle
 
 Select the text, press `SPC g r` (`M-x ai-chat-rewrite`) and type how to change it.
 When the echo area says the rewrite is ready, run `M-x ai-review-rewrite` in the same
-buffer. It shows the old and the new text. Type `yes` to replace the selection in one
-undo step, anything else to keep it. An edit in the buffer meanwhile discards the rewrite.
-In an attached frame this works in files, not yet in the frame's own scratch buffer.
+buffer. It shows the old and the new text. Type `yes` to replace the selection,
+anything else to keep it. An edit of the selected text meanwhile discards the rewrite.
 
 ## Credentials and privacy
 
@@ -83,16 +82,10 @@ frames use the credentials on edwind. A frame's scratch buffer stays local.
 Only its projected messages and turn settings travel to the owner.
 
 **Send authorizes the displayed recipient to receive the prompt.** No project,
-file or second confirmation is required for scratch. Repeating Send includes
-the live conversation unless you select a passage. For a saved file, review
-the request with `M-x ai-review-disclosure` in the same frame. A standard
-Pi profile lets you approve a one-time send of the current file prompt.
-The review shows the file, recipient and exact messages. Protected files,
-additional file context and configured project restrictions keep their checks.
-A hook cannot use a scratch source to authorize other text.
+file or second confirmation is required. Repeating Send includes
+the live conversation unless you select a passage.
 
-Microagent creates no chat file or journal. Job output can remain
-in editor memory. An attached owner processes the request. Provider retention
+Microagent creates no chat file or journal. An attached owner processes the request. Provider retention
 depends on the service. Opening or saving Markdown runs no model or tool.
 
 ## Keep Markdown topics separate
@@ -126,8 +119,8 @@ headings are just text and Send keeps the usual selection or point rule.
 1. In a writable Markdown buffer, select a paragraph and run `M-x microagent-prompt`.
    Edwin marks the selection as context and puts point inside an empty prompt.
    Without a selection, the command inserts only the prompt at point.
-2. Type a request. Run `M-x ai-chat` with point inside it. Edwin inserts
-   the complete reply immediately after that prompt in a single edit.
+2. Type a request. Run `M-x ai-chat` with point inside it. Edwin writes
+   the reply after that prompt.
 3. Edit the answer like any paragraph. Place point below the answer and run
    `M-x microagent-prompt` again to continue. Save normally when you want to keep it.
 
@@ -179,35 +172,35 @@ before dropping it into the blue dish.
   (1–65536) or `tools="off"` for one turn. Provider limits may be lower.
   Markdown cannot register a backend, define a tool or evaluate Scheme.
 
-Use `M-x list-jobs` to monitor a request or press `c` there to cancel.
-Only one request runs per buffer. Cancellation, an incomplete response, a
-budget stop or an intervening edit discards the pending insertion. Already
-executed tool effects cannot be undone by cancellation. There is no autosave.
+`M-x microagent-abort` stops a request, and so does closing its frame. Only one
+request runs per buffer. The part of the reply that came stays. You can edit
+elsewhere in the buffer meanwhile. What a tool did is not undone. There is no autosave.
 
 ## Add a local continuity tool
 
 The preset list is deliberately separate from broad agent presets. Only add
 tools you trust for **any** document whose prompt you choose to send. A
 document can select a named preset. Read tools in it can run automatically.
-Edwin still requires review for write and execute tools. The default list
-exposes no tools and passes no editor buffer as a tool resource.
+Edwin asks before a write or execute tool runs ([tools](ai-tools.md)). The default list
+exposes no tools.
 
-Evaluate this example in `M-x scheme-repl` on the editor owner. It shares one
+The tool runs on the editor owner and the preset is read in the frame, so in
+edwind's `init.scm` write `(on-server …)` around the first form and `(on-frames …)`
+around the second. Standalone Edwin takes both as they are. The tool shares one
 invented fact and reads no files.
 
 ```scheme
-(begin
-  (define story-note
-    (ai-tool 'story-note "Look up a continuity fact by chapter and keyword."
-      '((chapter . integer) (query . string)) 'read
-      (lambda (args scope cancel)
-        (if (and (= (assq-ref args 'chapter) 4)
-                 (equal? (assq-ref args 'query) "blue dish"))
-            "The blue dish broke on moving day. She kept the largest piece."
-            "No matching note."))))
-  (set! microagent-presets
-    (cons (list "continuity" (cons 'tools (list story-note)))
-          microagent-presets)))
+(ai-make-tool 'story-note
+  :description "Look up a continuity fact by chapter and keyword."
+  :args '((chapter . integer) (query . string))
+  :tier 'read
+  :run (lambda (chapter query)
+         (if (and (= chapter 4) (equal? query "blue dish"))
+             "The blue dish broke on moving day. She kept the largest piece."
+             "No matching note.")))
+
+(set! microagent-presets
+  (cons '("continuity" (tools story-note)) microagent-presets))
 ```
 
 Now add a prompt below the assistant answer.
@@ -218,7 +211,7 @@ Use story-note with chapter 4 and query "blue dish". Suggest one correction.
 <!-- ai:end -->
 ```
 
-If the model calls the tool, the finished turn includes records like these
+If the model calls the tool, the reply includes records like these
 and the assistant's response.
 
 ````markdown
@@ -234,7 +227,7 @@ and the assistant's response.
 ````
 
 Each record ends with its JSON fence. For parallel calls, keep the calls
-together followed by matching results in the same order. Outcomes are `ok`
+together followed by their results. Outcomes are `ok`
 (the default), `error` or `denied`. On the next send Edwin turns those records
 back into provider calls and tool messages. Editing a record changes what the
 model sees. It never authorizes or repeats a call. A new model response can
@@ -243,19 +236,10 @@ so review them before sharing it.
 
 ## Extension points and limits
 
-`scm/microagent.scm` maps regions to `ai-region` snapshots and ordinary
-`ai-message` values in a temporary `ai-session`. Plain chat uses `ai-request`
-and `ai-collect`. Tool presets use [ai-run-turn](ai-tools.md) with up to eight
-model rounds and sixteen calls per send. A preset can supply `system`,
-`temperature`, `max-tokens`, `tools` and an ordered `transforms` list.
-[Request transforms and hooks](ai-sessions.md) receive normal messages.
-Preserve source snapshots when transforming file text. Trusted hooks can add
-context beyond the default projection.
-
-Live tools and recorded tool history require a loopback backend. The document
-cannot opt out of those checks.
-
-A trusted Scheme procedure can change assistant text before insertion. For
+A preset can supply `system`, `temperature`, `max-tokens`, `tools` and an ordered
+`transforms` list. Each transform takes the messages of [`ai-send`](ai-requests.md)
+and returns those to send. A trusted Scheme procedure can change assistant text
+before insertion; the reply then comes in one piece per round. For
 example, to strip leading and trailing spaces from each completed reply, use
 
 ```scheme
@@ -263,5 +247,4 @@ example, to strip leading and trailing spaces from each completed reply, use
 ```
 
 Restore `#f` to preserve the original text. Markdown quoting runs after the
-filter. For input changes, use the preset's `transforms` or `ai-before-request-hook`.
-The provider receives ordinary messages and structured tool calls.
+filter.

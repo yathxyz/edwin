@@ -59,17 +59,13 @@ these to the editor owner's init and adapt the conditions:
 
 The controller sends at most 4,096 characters of prefix and 1,024 of suffix
 (UTF-16 units, without splitting a character), from the current buffer revision.
-Loopback and file-deny rules still apply; no chat history, credential values or
-buffer paths go to the model. `ai-inline` can take a list of context transforms;
-label any excerpts they add with `ai-region` or `ai-sources`. llama.cpp supports
-these as `input_extra`, but has no one-off instruction field. The adapter does
+The endpoint must be on loopback, and files with secrets or under a `deny` file rule
+are refused; no chat history, credential values or
+buffer paths go to the model. `ai-inline` can take a list of transforms: each gets
+the list of excerpts to send along, at first none, and returns a new one. llama.cpp gets
+them as `input_extra`. The adapter does
 not follow redirects. Non-AI completion is unchanged.
 
 For a Scheme driver, run `(ai-inline-trigger! controller)` in an owner-side
-command (`:where 'server`) with the calling frame's file selected. The lower-level `(ai-complete prefix
-suffix context backend options cancel)` runs inside `ai-start`; pull it with
-`ai-next` or pass it to `ai-collect` with `(ai-destination 'ghost
-(ai-inline-point))` constructed in that command. Pass a
-`source` option containing the `ai-region` snapshot when supplying your own
-buffer-derived prefix/suffix. In frame code, `(ai-inline-accept! 'word)` uses the
+command (`:where 'server`) with the calling frame's file selected. In frame code, `(ai-inline-accept! 'word)` uses the
 same guard and undo path as the command.
