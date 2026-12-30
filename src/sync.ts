@@ -2744,18 +2744,19 @@ function memoryStorage(): EdHostStorage {
   const map = new Map<string, string>();
   return { get: k => (map.has(k) ? map.get(k)! : null), set: (k, v) => { map.set(k, String(v)); return true; }, remove: k => { map.delete(k); }, keys: () => [...map.keys()], iterKeys: () => map.keys() };
 }
+/* What init.scm and the image make for edwind, which has evaluated the same forms already. Evaluated again here,
+   these only give their first argument. */
+const OWNER_FORMS = new Map([['credential', 'name'], ['ai-make-backend', 'name adapter . options'], ['ai-make-tool', 'name . options'],
+  ['ai-inline', 'backend transforms options']]);
 /* A server-only stub must be callable (and signal with its hint) without fetching help. */
 const SERVER_DOC_SUFFIX = '(runs in edwind only)';
 let undocumentedStubs: Map<string, SchemeProcedure> | undefined;
 let loadingDocs: Promise<void> | undefined;
-function defineStubs(entries: SyncBootstrapReadyMsg['stubs']) {
-  const stubs = new Map<string, SchemeProcedure>();
-  for (const [name, args] of entries) {
-    if (L.get(name) !== undefined) continue;
-    const f = L.D<SchemeProcedure>(name, args, SERVER_DOC_SUFFIX, () => signal('server-only', name, `runs in edwind, not in this frame: use edwinclient -e, or declare the command (:where 'server)`));
-    f.where = 'server'; stubs.set(name, f);
-  }
-  if (stubs.size) undocumentedStubs = stubs;
+function defineStub(name: string, args: string) {
+  const f = L.D<SchemeProcedure>(name, args, SERVER_DOC_SUFFIX, ([given]: SchemeValue[]) => OWNER_FORMS.has(name) && Ed.proc.replaying() ? given
+    : signal('server-only', name, `runs in edwind, not in this frame: use edwinclient -e, or declare the command (:where 'server)`));
+  f.where = 'server';
+  (undocumentedStubs ??= new Map()).set(name, f);
 }
 function loadPrimitiveDocs(f: SchemeProcedure) {
   if (!undocumentedStubs || undocumentedStubs.get(f.procName ?? '') !== f || f.doc !== SERVER_DOC_SUFFIX) return;
@@ -2775,6 +2776,7 @@ function applyUserInit({ userInit: text, userInitError }: SyncBootstrapInitMsg) 
   if (!bootstrap || initApplied) return;
   initApplied = true;
   if (sync.welcome?.caps.agentHub) Ed.installAgentSessions(sync.welcome.caps.agentHub.steer === true);
+  for (const [name, args] of OWNER_FORMS) defineStub(name, args);
   if (userInitError) { Ed.message(`Cannot read ~/.config/edwin/init.scm: ${userInitError}`); return; }
   /* A served init is daemon-supplied like the image: it cannot start a local process (R16.15). */
   if (text?.trim()) {
@@ -2786,7 +2788,7 @@ function applyUserInit({ userInit: text, userInitError }: SyncBootstrapInitMsg) 
 }
 function finishBootstrap(msg: SyncBootstrapReadyMsg) {
   if (!bootstrap) return;
-  defineStubs(msg.stubs);
+  for (const [name, args] of msg.stubs) if (L.get(name) === undefined) defineStub(name, args);
   if (undocumentedStubs) H.loadPrimitiveDocs = loadPrimitiveDocs;
   L.set('wiki-candidates', listOf(msg.candidates));
   if (typeof msg.notesRoot === 'string') L.set('notes-directory', msg.notesRoot);

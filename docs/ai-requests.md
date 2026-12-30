@@ -55,7 +55,7 @@ not called before `ai-send` returns, cannot wait, and ends the request if it fai
 
 ## Hooks around the transport
 
-`ai-transport-before-hook` and `ai-transport-after-hook` are lists of procedures on
-the editor owner. They get the recipient, `send` or `receive`, and counts, never text
+`ai-transport-before-hook` and `ai-transport-after-hook` are lists of procedures, set
+in `init.scm`. They get the recipient, `send` or `receive`, and counts, never text
 or credentials; the second also gets the outcome. `(deny "reason")` from the first
 stops a send.

@@ -1,8 +1,8 @@
 # Tools for a model
 
-A tool is a Scheme procedure a model may ask for. Make it in the `init.scm` of the
-editor owner: your own in standalone Edwin, edwind's for an attached frame. In a
-shared init put it in `(on-server …)`, or guard it with `(featurep 'models)`.
+A tool is a Scheme procedure a model may ask for. Make it in `init.scm`, or in
+`M-x scheme-repl` to try it. The same file serves standalone Edwin and attached
+frames. A tool runs where the accounts are: in edwind for an attached frame.
 
 ```scheme
 (ai-make-tool 'count_words
@@ -21,7 +21,7 @@ shared init put it in `(on-server …)`, or guard it with `(featurep 'models)`.
 A request offers tools by name: `(ai-send messages '() '(count_words) procedure)`, or
 the `tools` of a [Microagent preset](microagent.md). They work with every chat
 provider. The model can only call what the request offered. It may ask for tools
-`ai-tool-round-limit` times in one request (20; set it on the editor owner).
+`ai-tool-round-limit` times in one request (20).
 
 ## The question before a tool runs
 
@@ -55,7 +55,7 @@ and those in `noteTags`.
 
 ## Hooks
 
-Both are lists of procedures on the editor owner.
+Both are lists of procedures, set in `init.scm`. They run where the tools run.
 
 `ai-chat-pre-tool-call-functions` get the name, the arguments (an alist) and the tier
 before the question. `#f` lets the call be, an alist replaces its arguments and

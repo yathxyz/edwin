@@ -940,7 +940,7 @@ lib.mapAttrs (name: check:
     touch $out
   '';
 
-  edit-agent = suite "agent" [ "ai-send.test.mts" "microagent.test.mts" "pi-provider.test.mts" "pi-accounts.test.mts" ];
+  edit-agent = suite "agent" [ "ai-send.test.mts" "ai-init.test.mts" "microagent.test.mts" "pi-provider.test.mts" "pi-accounts.test.mts" ];
   edit-ai-completion = suite "ai-completion" [ "ai-completion.test.mts" ];
 
   # edwin --daemon from the package (test/daemon.test.mts): a start returns once the socket answers, two starts at

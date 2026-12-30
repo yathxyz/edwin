@@ -1,19 +1,13 @@
 # Inline completion in Edwin
 
-Add this to `init.scm` on the editor owner: the machine running standalone
-Edwin, or the edwind host for attached frames. Set the URL and model for
-your local llama.cpp `/infill` endpoint. No request is made on configuration.
-In an init shared with attached frames, put these settings in `(on-server …)`
-for the daemon or guard them with `(featurep 'models)` for either owner.
-An unshared standalone init needs no guard.
+Add this to `init.scm`, on the edwind host for attached frames. Set the URL and
+model for your local llama.cpp `/infill` endpoint. No request is made on configuration.
 
 ```scheme
-(define local-fill
-  (ai-register-backend!
-   (ai-backend "Local fill" 'llama-infill
-               "http://127.0.0.1:8081/infill" "code-model" #f '())))
+(ai-make-backend "Local fill" 'llama-infill
+  :url "http://127.0.0.1:8081/infill" :models '("code-model"))
 (set! ai-inline-controller
-      (ai-inline local-fill '() '((max-tokens . 96))))
+      (ai-inline "Local fill" '() '((max-tokens . 96))))
 ```
 
 Open a writable file in standalone `edwin` or `edwin -g`, or a shared file in
@@ -26,24 +20,22 @@ the preview. `M-x ai-inline-dismiss` or moving point clears it. Each explicit
 accept is one undo step and does not save the file. `M-x list-jobs` can inspect
 or cancel a running fill. Corfu still owns its usual keys, including `TAB`.
 
-Optional keys and typing-triggered completion, on the frame side:
+Optional keys and typing-triggered completion:
 
 ```scheme
-(on-frames
- (global-set-key "C-c a c" 'ai-inline-complete)
- (global-set-key "C-c a w" 'ai-inline-accept-word)
- (global-set-key "C-c a l" 'ai-inline-accept-line)
- (global-set-key "C-c a a" 'ai-inline-accept)
- (global-set-key "C-c a d" 'ai-inline-dismiss)
- ;; Uncomment to opt in. For one buffer, use setq-local there instead.
- ;; (set! ai-inline-automatic #t)
- )
+(global-set-key "C-c a c" 'ai-inline-complete)
+(global-set-key "C-c a w" 'ai-inline-accept-word)
+(global-set-key "C-c a l" 'ai-inline-accept-line)
+(global-set-key "C-c a a" 'ai-inline-accept)
+(global-set-key "C-c a d" 'ai-inline-dismiss)
+;; Uncomment to opt in. For one buffer, use setq-local there instead.
+;; (set! ai-inline-automatic #t)
 ```
 
 Automatic mode debounces typing and leaves at least a second between automatic
 sends. The suppression hook runs for both triggers, before reading prefix or
 suffix. The accept hook sees the exact proposed slice before insertion. Add
-these to the editor owner's init and adapt the conditions:
+these to `init.scm` and adapt the conditions:
 
 ```scheme
 (define (inline-quiet snap trigger)
