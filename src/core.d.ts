@@ -1929,6 +1929,7 @@ interface EdApi {
     onEvent(event: { ticket: number; kind: string }): void;
     tellOwner(message: { t: string; [field: string]: unknown }, frame: EdFrame | null): void;
     disconnected(): void;
+    signedIn(): void;
   };
   aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
   aiRewritePreview(patch: string, name: string | undefined, review: boolean): { key(k: string): boolean; close(): void };

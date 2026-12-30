@@ -102,6 +102,9 @@ applies nothing. `:pre` and `:post` are procedures run around it. `(:append X)`,
 | `ai-chat-save-state-hook` | run before the state is saved |
 | `ai-chat-pre-tool-call-functions`, `ai-chat-post-tool-call-functions` | see [tools](ai-tools.md) |
 
+A list for one buffer can hold `#t` for the procedures of all buffers:
+`(setq-local ai-chat-post-response-functions '(#t my-procedure))`.
+
 While an answer comes, a response filter is called again and again with all of the
 text so far, so it can also change what came in two pieces:
 
@@ -135,7 +138,7 @@ of the request. `ai-send` under it is described in [requests](ai-requests.md).
 
 `(ai-chat-state)` is what the model does for this buffer: `ready`, `waiting`,
 `writing`, `tool` or `error`. `(ai-chat-info)` has the backend, model, recipient,
-tokens, error and place of the last answer, `(ai-chat-tokens)` the tokens of all of
+tokens, error and place of the last answer and where point was when you asked, `(ai-chat-tokens)` the tokens of all of
 them, and `(ai-chat-conversation)` what would be sent from here.
 
 ## What is sent along

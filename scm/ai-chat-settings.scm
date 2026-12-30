@@ -94,7 +94,12 @@ or #f), string, (number LOW HIGH), (integer LOW), (choice VALUE ...), functions,
   (case scope
     ((request) (let ((entry (assq name ai-chat--next))) (and entry (list (cdr entry)))))
     ((buffer) (let ((v (ai-chat--variable name)))
-                (and (local-variable-p v) (list (buffer-local-value v (current-buffer))))))
+                (and (local-variable-p v)
+                     (let ((value (buffer-local-value v (current-buffer))))
+                       ;; #t in a list of functions stands for those of all buffers, as in other hooks.
+                       (list (if (and (pair? value) (memq #t value))
+                                 (append-map (lambda (f) (if (eq? f #t) (default-value v) (list f))) value)
+                                 value))))))
     ((global) (list (default-value (ai-chat--variable name))))
     (else (user-error "A setting is for the request, the buffer or global, not ~a" scope))))
 (define (ai-chat--drop! name scope)

@@ -2167,7 +2167,7 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
   if (name === 'ai-login' && H.piLogin) {
     await H.piLogin(choice => {
       void call({ cmd: name, args: [choice], buf: null, ctx: {}, frame }).then(r => {
-        if (!r.error) for (const setting of ['ai-chat-backend', 'ai-chat-model']) Ed.setDefault(setting, false); // the account of edwind
+        if (!r.error) Ed.ai.signedIn();
         Ed.message(r.error?.report || r.msg || 'Connected to Pi');
         Ed.scheduleRender();
       });
@@ -2183,7 +2183,7 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
   if (exporting && !tangle?.()) return signal('user-error', 'The tangle source or frame is not available; export again');
   const p = call({ cmd: name, args: [], buf: b, ctx, frame, tangle }).then(r => {
     if (frame ? !E.frames.includes(frame) : E.frame !== null) return;
-    if (!r.error && name === 'ai-login') for (const setting of ['ai-chat-backend', 'ai-chat-model']) Ed.setDefault(setting, false);
+    if (!r.error && name === 'ai-login') Ed.ai.signedIn();
     const text = r.error ? r.error.condition === 'quit' ? 'Quit' : `${name}: ${r.error.report || r.error.condition}` : r.msg;
     if (text) Ed.withFrame(frame, () => Ed.message(text));
     Ed.scheduleRender();

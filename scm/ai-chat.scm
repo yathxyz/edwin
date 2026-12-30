@@ -24,8 +24,8 @@
     (if (memq status '(waiting writing tool error)) status 'ready)))
 (define (ai-chat-info)
   "What is known of the latest request from this buffer, as an alist: status (waiting, writing, tool, or how it ended: done,
-length, cancelled, error), backend, model, recipient, input-tokens, output-tokens, error (a text), and start and end, the
-markers around the answer written here. Empty before the first."
+length, cancelled, error), backend, model, recipient, input-tokens, output-tokens, error (a text), and markers: point, where
+point was when you asked, and start and end around the answer written here. Empty before the first."
   (if ai-chat--latest (ai-chat-answer-info ai-chat--latest) '()))
 (define (ai-chat-tokens)
   "The tokens of all requests from this buffer since it was opened, as (SENT . RECEIVED)."
@@ -83,9 +83,10 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
              (settings (ai-chat-effective-settings given (if prompt '((comment) (topic)) here)))
              (answer (ai-chat--answer (current-buffer)
                                       (map (lambda (key) (cons key #f))
-                                           '(status backend model recipient input-tokens output-tokens error start end)) #f))
+                                           '(status backend model recipient input-tokens output-tokens error point start end)) #f))
              (respond (if callback (ai-chat--caller answer callback (assq-ref settings 'stream))
                           (ai-chat--writer answer settings (ai-chat--place here prompt options)))))
+        (ai-chat--note! answer 'point (copy-marker (point)))
         (ai-chat--send answer (ai-chat--last-turns turns (and (not prompt) (assq-ref settings 'num-messages))) settings respond
                        (if prompt '() (assq-ref here 'warnings)))
         (set! ai-chat--next '())

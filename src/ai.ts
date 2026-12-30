@@ -235,6 +235,7 @@ function onEvent(event: AiEvent) {
 }
 function forget(r: AiRequest) {
   requests.delete(r.ticket);
+  modelsStale = true;
   if (!r.question) return;
   r.question.cancel.cancelled = true;
   r.question.cancel.onCancel?.();
@@ -269,7 +270,12 @@ D('ai-cancel', 'TICKET', 'End the request of TICKET. Its procedure is told so by
 Ed.onFrameEvent(({ type, frame }) => {
   if (type === 'blur' && frame && !E.frames.includes(frame)) for (const r of [...requests.values()]) if (r.frame === frame) cancel(r);
 });
-Ed.ai = { onEvent, tellOwner, disconnected() { for (const r of [...requests.values()]) cancel(r, 'error', 'The connection to edwind closed'); } };
+Ed.ai = { onEvent, tellOwner,
+  disconnected() { for (const r of [...requests.values()]) cancel(r, 'error', 'The connection to edwind closed'); },
+  signedIn() { // the account of edwind
+    for (const setting of ['ai-chat-backend', 'ai-chat-model']) Ed.setDefault(setting, false);
+    modelsStale = true;
+  } };
 
 D('%ai-read-files', 'BACKEND FILES PROCEDURE', 'Read FILES for BACKEND, #f for the default one, on the editor owner and by its rules for files. Call PROCEDURE with an alist from names to texts and #f, or with #f and why one cannot be read.', ([backend, files, procedure]: SchemeValue[]) => {
   const names = L.arr(files).map(str), frame = E.frame;
@@ -280,9 +286,22 @@ D('%ai-read-files', 'BACKEND FILES PROCEDURE', 'Read FILES for BACKEND, #f for t
   askOwner('ai-files', [backend, names]).then(texts => tell(texts, false), e => tell(null, Ed.errorText(e)));
   return false;
 });
-Ed.blockingEditorPrimitive('ai-models', '', 'What can be asked now: a list of alists, each with the name of a backend and its models. The first of them is the default.', async () =>
-  listOf((await askOwner('ai-models') as { name: string; models: string[] }[]).map(({ name, models }) =>
-    listOf([L.cons(intern('name'), name), L.cons(intern('models'), listOf(models))]))));
+/* What ai-models gave last, and whether that may have changed since. */
+let knownModels: SchemeValue = false, modelsStale = true;
+Ed.localize('ai-chat-backend').changed = () => { modelsStale = true; };
+async function askModels(): Promise<SchemeValue> {
+  modelsStale = false;
+  return knownModels = listOf((await askOwner('ai-models') as { name: string; models: string[] }[]).map(({ name, models }) =>
+    listOf([L.cons(intern('name'), name), L.cons(intern('models'), listOf(models))])));
+}
+Ed.blockingEditorPrimitive('ai-models', '', 'What can be asked now: a list of alists, each with the name of a backend and its models. The first of them is the default.', askModels);
+D('ai-known-models', '', 'What ai-models gave last, for what is drawn and cannot wait: #f before the first. After a request or a sign-in it is asked for again, and the screen is drawn when that has come.', () => {
+  if (modelsStale) {
+    modelsStale = false;
+    void Promise.resolve().then(askModels).then(() => Ed.scheduleRender(), () => {}); // no owner to ask: what is known stays
+  }
+  return knownModels;
+});
 Ed.blockingEditorPrimitive('ai-tools', '', 'The tools a request can offer: a list of alists with name and tier, symbols, and description.', async () =>
   listOf((await askOwner('ai-tools') as { name: string; description: string; tier: string }[]).map(({ name, description, tier }) =>
     listOf([L.cons(intern('name'), intern(name)), L.cons(intern('tier'), intern(tier)), L.cons(intern('description'), description)]))));
