@@ -106,9 +106,9 @@ test('point stays where you put it while the answer comes, and moves in every wi
     exchange!.text(' two').end();
     await ready();
     assert.equal(b.pt, 2);
-    assert.ok(text().endsWith('One two\n<!-- ai:end -->'), 'and nothing is added for it');
+    assert.ok(text().endsWith('One two\n<!-- ai:end -->\n'), 'the empty line is there all the same');
 
-    ai.frame('(goto-char (point-max))'); type('\n\nAgain');
+    await command('microagent'); type('Again');
     await command('ai-chat');
     await until(() => text().split('One').length === 3, 'the second answer');
     ai.frame('(begin (split-window-below) (other-window 1) (switch-to-buffer "*scratch*"))');
@@ -118,7 +118,25 @@ test('point stays where you put it while the answer comes, and moves in every wi
     assert.equal(other.pt, b.text.length, 'also in a window that is not selected');
     assert.ok(b.text.endsWith('<!-- ai:end -->\n'));
     ai.frame('(delete-other-windows)');
+    assert.deepEqual(ai.provider.requests.at(-1)!.body.messages.map((m: Msg) => m.content), ['Slow', 'One two', 'Again']);
   } finally { ai.provider.reply = reply; }
+});
+
+test('an answer that is stopped keeps what came, and the page goes on from there', async () => {
+  await page();
+  type('Long');
+  ai.provider.reply = x => { x.text('Half'); };
+  try {
+    await command('ai-chat');
+    await until(() => text().includes('Half'), 'the first word');
+    await command('ai-chat-abort');
+    await ready();
+  } finally { ai.provider.reply = reply; }
+  assert.equal(text(), '<!-- ai:user -->\nLong\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nHalf\n<!-- ai:end -->\n');
+  assert.deepEqual([header()[1], ai.E.current.pt], ['Ready', text().length]);
+  type('On');
+  await send();
+  assert.deepEqual(sent(), ['Long', 'Half', 'On']);
 });
 
 test('an answer in the middle of the page leaves an empty line for the next turn', async () => {

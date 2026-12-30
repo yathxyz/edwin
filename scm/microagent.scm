@@ -84,15 +84,14 @@ for each value.")
                  ")(?: [a-z-]+=\"[^\"<>]*\")*)) -->\\s*$"))
 
 (define (microagent-next-turn start end)
-  "Put point on an empty line below the answer that ends at END, unless you have moved it since you asked."
-  (let* ((asked (marker-position (assq-ref (ai-chat-info) 'point)))
+  "Leave an empty line below the answer that ends at END, and put point there unless you have moved it since you asked."
+  (let* ((asked (marker-position (assq-ref (ai-chat-info) 'point))) (below (+ end 1))
+         (here (= (point) asked))
          (windows (filter (lambda (window) (and (eq? (window-buffer window) (current-buffer)) (= (window-point window) asked))) (window-list))))
-    (when (or (pair? windows) (= (point) asked))
-      (let ((below (+ end 1)))
-        (unless (and (< end (point-max)) (or (= below (point-max)) (eqv? (char-after below) #\newline)))
-          (replace-region end end "\n" #t))
-        (when (= (point) asked) (goto-char below))
-        (for-each (lambda (window) (set-window-point! window below)) windows)))))
+    (unless (and (< end (point-max)) (or (= below (point-max)) (eqv? (char-after below) #\newline)))
+      (replace-region end end "\n" #t))
+    (when here (goto-char below))
+    (for-each (lambda (window) (set-window-point! window below)) windows)))
 
 (define-derived-mode microagent-mode markdown-mode "Microagent"
   "A Markdown page where every turn stands between comments, so that the file is the whole conversation."
