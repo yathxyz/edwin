@@ -216,6 +216,7 @@ test('ai-make-backend registers his own endpoint', async t => {
     const body = JSON.parse(text);
     asked.push({ url: req.url!, authorization: req.headers.authorization, body });
     if (body.reasoning_effort) return res.writeHead(400).end('{"error":"reasoning_effort is not supported by this model; own-key-secret"}');
+    if (body.model === 'plain') return res.writeHead(400).end('{"error":"this model does not support tools; own-key-secret"}');
     if (body.model === 'gone') return res.writeHead(404).end('own-key-secret');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end('data: ' + JSON.stringify({ id: 'm', choices: [{ index: 0, delta: { role: 'assistant', content: 'Own' }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
@@ -227,7 +228,7 @@ test('ai-make-backend registers his own endpoint', async t => {
   fs.mkdirSync(keys, { mode: 0o700 });
   fs.writeFileSync(path.join(keys, 'own'), 'own-key-secret', { mode: 0o600 });
   fs.writeFileSync(path.join(dir.dirs.config, 'init.scm'), `
-    (ai-make-backend "own" 'openai-chat :url "${origin}/v1" :key (credential "own") :models '("one" "gone"))
+    (ai-make-backend "own" 'openai-chat :url "${origin}/v1" :key (credential "own") :models '("one" "gone" "plain"))
     (ai-make-backend "path" 'openai-chat :url "${origin}/deep/answer" :models '("one"))
     (ai-make-backend "far" 'anthropic :url "https://example.invalid" :models '("one"))`);
   const daemon = await startEdwind(dir, { env: { ...Object.fromEntries(Object.keys(process.env).map(k => [k, undefined])), PATH: process.env.PATH, CREDENTIALS_DIRECTORY: keys } });
@@ -235,7 +236,7 @@ test('ai-make-backend registers his own endpoint', async t => {
   t.after(async () => { frame.close(); await stopEdwind(daemon); server.close(); fs.rmSync(dir.root, { recursive: true, force: true }); });
   await frame.connect(); await frame.hello();
   assert.equal((await frame.form(`(map (lambda (name) (let ((i (ai-backend-info name))) (list (assq-ref i 'endpoint) (assq-ref i 'model) (assq-ref i 'models) (assq-ref i 'usable)))) (ai-backends))`)).value,
-    `(("${origin}/v1/chat/completions" "one" ("one" "gone") #t) ("${origin}/deep/answer" "one" ("one") #t) ("https://example.invalid/v1/messages" "one" ("one") #f))`);
+    `(("${origin}/v1/chat/completions" "one" ("one" "gone" "plain") #t) ("${origin}/deep/answer" "one" ("one") #t) ("https://example.invalid/v1/messages" "one" ("one") #f))`);
   const ask = (backend: string, options: string) => frame.form(`(job-wait (ai-start "Ask" (lambda (cancel)
     (let ((r (ai-collect (ai-request (list (ai-message 'user "text")) '() ${backend} '${options} cancel) (ai-destination 'value #f))))
       (if (assq-ref r 'condition) (condition/report-string (assq-ref r 'condition)) (assq-ref r 'text))))))`);
@@ -243,6 +244,7 @@ test('ai-make-backend registers his own endpoint', async t => {
   assert.deepEqual(asked.map(a => [a.url, a.authorization, a.body.reasoning_effort]), [
     ['/v1/chat/completions', 'Bearer own-key-secret', 'high'], ['/v1/chat/completions', 'Bearer own-key-secret', undefined]]);
   assert.match((await ask('"own"', '((model . "gone"))')).value, /^"own \/ gone \(HTTP 404\) — .*M-x ai-chat-menu/);
+  assert.match((await ask('"own"', '((model . "plain"))')).value, /^"own \/ plain \(HTTP 400\) — This model does not accept tools\./);
   assert.equal((await ask('"path"', '()')).value, '"Own"');
   assert.equal(asked.at(-1)!.url, '/deep/answer');
   for (const [form, why] of [[`(ai-make-backend "x" 'openai-chat :url "${origin}" :models '())`, /list of model names/],

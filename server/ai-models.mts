@@ -25,6 +25,7 @@ export function modelProblem(who: string, status: number, text = ''): string {
   return who + (status >= 400 ? ` (HTTP ${status})` : '') + ' — ' + (
     status === 401 ? 'The sign-in or key was refused. Sign in again with M-x ai-login, or check the key of your own backend'
     : status === 429 ? 'Rate or usage limit reached. Wait, or choose another model with M-x ai-chat-menu'
+    : status >= 400 && /support[^.]*\b(?:tool|function)|\b(?:tool|function)[^.]*support/i.test(text) ? 'This model does not accept tools. Turn them off, or choose another model with M-x ai-chat-menu'
     : status === 404 || /model.*(?:support|available|exist|found)/i.test(text) ? 'The provider does not offer this model to this account. ' + other
     : status === 403 ? 'This account may not use the model. ' + other
     : status >= 500 ? 'The provider is failing. Try again later'
