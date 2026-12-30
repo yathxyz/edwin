@@ -21,7 +21,7 @@ export function* modelSlotG<T>(S: Scheme, gate: Gate, abort: (reason: unknown) =
     try { abort(error); }
     finally { ticket.cancel(); }
   };
-  // A consumer can park between ai-next calls; expire and return the slot while parked.
+  // A transport hook can park the round; expire and return the slot while parked.
   const timer = setTimeout(() => finish(timeout()), Math.max(0, deadline - Date.now()));
   timer.unref?.(); // node's handle; native timers are numeric
   try {

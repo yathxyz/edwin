@@ -1,5 +1,5 @@
-/* AI for the editor: the backend registry, the text of a conversation in a buffer, and the previews a person
-   approves. Requests run on the editor owner (server/ai.mts); the commands are in scm/microagent-commands.scm. */
+/* AI for the editor: the backend registry, requests and their answers, the text of a conversation in a buffer, and
+   the previews a person approves. The editor owner runs the requests (server/ai.mts); the commands are in scm/microagent-commands.scm. */
 (function () {
 'use strict';
 type AIBackend = EdAIBackend;
@@ -127,19 +127,127 @@ D('ai-backend-info', 'backend', 'Backend data as an alist, with no transport opt
 });
 D('ai-backends', '', 'Names of the registered chat backends.', () => listOf([...backends.values()].filter(b => b.adapter in httpDefaults).map(b => b.name)));
 
-function requireChatOwner() {
-  if (!Ed.sync?.started && !Ed.hooks.localAi)
-    return signal('user-error', 'Plain AI chat is unavailable in this view. Open it in Edwin or an attached frame.');
-  if (Ed.sync?.started && Ed.sync.state !== 'online')
-    return signal('user-error', 'The attached editor is disconnected; reconnect to continue this chat.');
+/* ---------- requests ---------- */
+/* What the editor owner tells of a request: how it goes, or a tool that waits for an answer. */
+type AiEvent = { ticket: number; kind: string; [field: string]: unknown };
+type AiRequest = { ticket: number; procedure: SchemeProcedure; frame: EdFrame | null; queue: AiEvent[];
+  question?: { id: unknown; name: string; preview: string; cancel: EdPromptCancel } };
+const requests = new Map<number, AiRequest>();
+let tickets = 0;
+const localAi = () => Ed.sync?.started ? undefined : Ed.hooks.localAi;
+async function askOwner(cmd: string, args: unknown[] = []): Promise<unknown> {
+  const local = localAi();
+  if (!local && !Ed.sync?.started) return signal('user-error', 'There is no editor for AI in this view. Open it in Edwin or an attached frame.');
+  const result = await (local ? local.call(cmd, args) : Ed.sync.call({ cmd, args, buf: null, ctx: {} }));
+  return result.error ? signal('user-error', result.error.report) : result.value;
 }
-async function chatRpc(cmd: string): Promise<unknown> {
-  requireChatOwner();
-  const local = !Ed.sync?.started && Ed.hooks.localAi;
-  const result = await (local ? local.call(cmd, []) : Ed.sync.call({ cmd, args: [] }));
-  if (result.error) return signal('user-error', result.error.report);
-  return result.value;
+/* Tell the owner of FRAME something that has no answer. */
+function tellOwner(message: { t: string; [field: string]: unknown }, frame: EdFrame | null) {
+  const local = localAi();
+  if (!local) Ed.sync?.tell(message);
+  else if (frame) local.tell(message, frame);
 }
+function fromScheme(value: SchemeValue): unknown {
+  if (value instanceof Sym) return value.name;
+  if (typeof value === 'bigint') return Number(value);
+  if (!L.isList(value)) return typeof value === 'object' || typeof value === 'function' ? signal('wrong-type-argument', 'ai-send: expected plain data, got', value) : value;
+  const items: SchemeValue[] = L.arr(value);
+  return items.length && items.every(x => x instanceof L.Pair && x.car instanceof Sym)
+    ? Object.fromEntries((items as SchemePair[]).map(x => [(x.car as SchemeSym).name, fromScheme(x.cdr)])) : items.map(fromScheme);
+}
+const symbols = ['kind', 'reason', 'outcome', 'name'];
+const eventAlist = ({ ticket, t, ...fields }: AiEvent) => listOf(Object.entries(fields).map(([key, value]) =>
+  L.cons(intern(key), symbols.includes(key) ? intern(String(value)) : (value ?? false) as SchemeValue)));
+
+/* Give R's procedure what has come, in order. One that fails ends its request, which it is then told as well. */
+function deliver(r: AiRequest) {
+  for (let event = r.queue.shift(); event; event = r.queue.shift()) {
+    try { L.apply(r.procedure, [eventAlist(event)]); }
+    catch (e) {
+      Ed.message(Ed.errorText(e));
+      if (event.kind === 'stop') return;
+      r.queue = [];
+      if (requests.has(r.ticket)) cancel(r, 'error', Ed.errorText(e));
+      else r.queue.push({ ticket: r.ticket, kind: 'stop', reason: 'error', message: Ed.errorText(e) });
+    }
+  }
+}
+function queue(r: AiRequest, event: AiEvent) {
+  r.queue.push(event);
+  const tell = () => { const run = () => deliver(r); if (r.frame && E.frames.includes(r.frame)) Ed.withFrame(r.frame, run); else run(); };
+  if (E.mini) Ed.runCallback(tell); else Ed.deferCommand(() => { Ed.runTimer(tell); });
+}
+function onEvent(event: AiEvent) {
+  const r = requests.get(event.ticket);
+  if (!r) return;
+  if (event.kind === 'ask') {
+    r.question = { id: event.id, name: String(event.name), preview: String(event.preview), cancel: { cancelled: false, onCancel: null } };
+    return announce(r.frame);
+  }
+  if (event.kind === 'stop') forget(r);
+  queue(r, event);
+}
+function forget(r: AiRequest) {
+  requests.delete(r.ticket);
+  if (!r.question) return;
+  r.question.cancel.cancelled = true;
+  r.question.cancel.onCancel?.();
+}
+/* End R here and at the owner. Whatever the owner still says of it is not heard. */
+function cancel(r: AiRequest, reason = 'cancelled', message?: string) {
+  tellOwner({ t: 'ai-cancel', ticket: r.ticket }, r.frame);
+  onEvent({ ticket: r.ticket, kind: 'stop', reason, message });
+}
+D('ai-send', 'MESSAGES SETTINGS TOOLS PROCEDURE', `Send MESSAGES to a model and call PROCEDURE with each event of the answer, in this frame and in order, while the model writes. Return a ticket for ai-cancel at once.
+MESSAGES is a list of alists: role (user or assistant), text and, for an assistant that used tools, calls: a list of alists with id, name, arguments (JSON text), outcome (ok, denied or error) and result.
+SETTINGS is an alist of any of backend, model, system, temperature, max-tokens, effort, stream (#f: the text of each round in one piece), confirm-tools (auto, the default: ask before a write or execute tool; #t: before every tool; #f: never) and resources (names of the buffers that the buffer tools may use).
+TOOLS lists the names of tools made with ai-make-tool on the editor owner.
+An event is an alist with a kind: start (backend model recipient), text (text), tool-call (id name arguments), tool-result (id name outcome text), usage (input output) of one round, and last, once, stop (reason message), where reason is done, length, cancelled or error. PROCEDURE cannot wait; if it fails, the request ends. It is not called before ai-send returns.`,
+([messages, settings, tools, procedure]: SchemeValue[]) => {
+  const args = [fromScheme(messages), { ...fromScheme(settings) as object }, fromScheme(tools)];
+  const r: AiRequest = { ticket: ++tickets, procedure: L.toFn(procedure), frame: E.frame, queue: [] };
+  requests.set(r.ticket, r);
+  const failed = (message: string) => onEvent({ ticket: r.ticket, kind: 'stop', reason: 'error', message });
+  if (JSON.stringify(args).length > EdOT.editWireBytes) failed('That is too much text for one AI request');
+  else askOwner('ai-send', [r.ticket, ...args]).catch(e => failed(Ed.errorText(e)));
+  return r.ticket;
+});
+D('ai-cancel', 'TICKET', 'End the request of TICKET. Its procedure is told so by a stop event. #f when it was over already.', ([ticket]: SchemeValue[]) => {
+  const r = requests.get(Number(ticket));
+  if (r) cancel(r);
+  return !!r;
+});
+Ed.onFrameEvent(({ type, frame }) => {
+  if (type === 'blur' && frame && !E.frames.includes(frame)) for (const r of [...requests.values()]) if (r.frame === frame) cancel(r);
+});
+Ed.ai = { onEvent, tellOwner, disconnected() { for (const r of [...requests.values()]) cancel(r, 'error', 'The connection to edwind closed'); } };
+
+/* ---------- questions about tools ---------- */
+const waiting = (frame: EdFrame | null) => [...requests.values()].find(r => r.question && r.frame === frame);
+function announce(frame: EdFrame | null) {
+  const r = waiting(frame);
+  if (r && (!frame || E.frames.includes(frame))) Ed.withFrame(frame, () => Ed.message(`The model wants to use ${r.question!.name}: M-x ai-review-tool`));
+  Ed.scheduleRender();
+}
+/* What is typed at PROMPT under TEXT, which C-v and M-v scroll. */
+async function readReview(prompt: string, text: string, name?: string, cancel?: EdPromptCancel) {
+  const preview = Ed.aiRewritePreview(text, name, !!name);
+  try { return (await Ed.readMini(prompt, '', null, { cancel, onKey: preview.key })).trim().toLowerCase(); }
+  finally { preview.close(); }
+}
+Ed.blockingEditorPrimitive('%ai-review', 'PROMPT TEXT', 'Show TEXT as a diff while PROMPT is answered. Return the answer in lower case.', ([prompt, text]) => readReview(str(prompt), str(text)));
+D('%ai-rewrite-diff', 'NAME OLD NEW POSITION', 'The change of OLD to NEW at POSITION of the buffer NAME, for %ai-review.', ([name, old, proposed, position]: SchemeValue[]) =>
+  Ed.aiRewriteDiff(str(name), str(old), str(proposed), L.S.int(position) - 1));
+L.CMD('ai-review-tool', '', '', 'Read what the model wants to do with a tool and answer yes, no, or all: yes to this and every further tool of the same request.', async () => {
+  const r = waiting(E.frame), question = r?.question;
+  if (!r || !question) return signal('user-error', 'No AI tool waits for an answer in this frame');
+  const answer = await readReview('Run this tool? (yes, no, or all for this whole request; C-v/M-v scroll) ', question.preview, '*AI Tool Review*', question.cancel);
+  if (question.cancel.cancelled) return false;
+  r.question = undefined;
+  tellOwner({ t: 'ai-answer', ticket: r.ticket, id: question.id, answer: answer === 'yes' || answer === 'all' ? answer : 'no' }, r.frame);
+  announce(r.frame);
+  return false;
+});
 
 /* ---------- Markdown chat notes ---------- */
 function nextFence(line: string, open: string | null) {
@@ -163,11 +271,12 @@ Ed.hooks.modeLine = b => {
   const usage = Ed.localValue(b, 'microagent--usage');
   return [b.name, String(info) + (usage ? ' · ' + usage : '')];
 };
-D('%microagent-refresh', '', 'Read the editor owner’s model and preset for this session.', () => {
+D('%microagent-cancel-login', '', 'Cancel a pending sign-in.', () => Ed.hooks.cancelPiLogin?.() ?? false);
+D('%microagent-refresh', '', 'Show the editor owner’s model and the preset of this session.', () => {
   const b = cur().mode === 'microagent-mode' ? cur() : Ed.getBuffer('*Microagent*');
-  if (b?.mode === 'microagent-mode') void chatRpc('microagent-info').then(info => {
-    if (Ed.bufferLive(b) && b.mode === 'microagent-mode' && typeof info === 'string') {
-      Ed.setLocal(b, 'microagent--info', info);
+  if (b?.mode === 'microagent-mode') void askOwner('microagent-info').then(info => {
+    if (Ed.bufferLive(b) && b.mode === 'microagent-mode') {
+      Ed.setLocal(b, 'microagent--info', info ? `${info} · ${L.get('microagent-preset') || 'plain'}` : 'C-c a · Connect provider');
       Ed.scheduleRender();
     }
   }).catch(e => Ed.message(Ed.errorText(e)));
@@ -334,6 +443,16 @@ D('%ai-note-answer', 'text', 'Quote reserved markers in generated text and close
     return line.replace(/^( {0,3})<!--/, '$1\\<!--');
   });
   return fence ? text + '\n' + fence : text;
+});
+
+D('%ai-tool-fence', 'TEXT', 'TEXT as a JSON string in a fence, as a chat note keeps the result of a tool.', ([text]: SchemeValue[]) =>
+  '```json\n' + JSON.stringify(str(text)) + '\n```');
+D('%ai-read-tool-fence', 'FENCE STRING?', 'The JSON text in FENCE or, when STRING? and it is a string, that string.', ([value, string]: SchemeValue[]) => {
+  const match = /^```json\n([^]*)\n```$/.exec(str(value).trim());
+  try {
+    const json: unknown = JSON.parse(match![1]);
+    return string && typeof json === 'string' ? json : match![1];
+  } catch { return signal('user-error', 'microagent: expected a fenced JSON value'); }
 });
 
 /* ---------- review ---------- */

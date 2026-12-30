@@ -43,10 +43,8 @@ export interface InfillRequest {
 }
 export interface ToolCallRequest { callId: string; name: string; input: unknown }
 export interface ToolHistory {
-  text: string;
   blocks: ToolHistoryBlock[];
-  results: { id: string; name: string; text: string; isError: boolean; source: unknown }[];
-  bytes: number;
+  results: { id: string; name: string; text: string; isError: boolean }[];
 }
 export type ToolHistoryBlock = { type: 'text'; text: string } | { type: 'toolCall'; id: string; name: string; arguments: JsonObject };
 export interface Usage { input: number; output: number }
@@ -446,16 +444,11 @@ export class ProviderModels {
   }
 
   async *singleRound(b: ChatBackend, req: ModelRequest, options: ModelRoundOptions): RoundStream {
-    const who = 'ai-request', u = this.checkUrl(b.endpoint, who), local = isLoopbackHost(u.hostname);
+    const who = 'ai-request', u = this.checkUrl(b.endpoint, who);
     this.requireUsable(b, who);
-    if (!local && (req.tools.length || req.messages.some(m => m.toolHistory)))
-      this.error('user-error', 'AI request refused: tool specs and history are loopback-only');
     const profile = this.profiles.get(b);
-    const messages = req.messages.map(({ role, content, images, toolHistory: h }) => ({
-      role, content, images, toolHistory: h && { ...h, results: h.results.map(({ id, name, text, isError }) => ({ id, name, text, isError, source: null })) }
-    }));
     const pi = this.platform.piRound({ profile, file: profile && this.platform.piFile, endpoint: b.endpoint,
-      adapter: b.adapter, req: { ...req, messages } }, options.signal);
+      adapter: b.adapter, req }, options.signal);
     let received = false;
     let response: ModelHttpResponse | undefined, chunk: string | null = null, bytes = 0;
     try {
@@ -466,7 +459,7 @@ export class ProviderModels {
         if (step.done) {
           if ('error' in step.value) return this.error('http-error', step.value.error);
           const result = step.value.result;
-          if (!received || !local && result.calls.length) this.error('http-error', 'Unexpected provider result');
+          if (!received) this.error('http-error', 'Unexpected provider result');
           return result;
         }
         const event = step.value;

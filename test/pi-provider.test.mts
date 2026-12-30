@@ -9,6 +9,7 @@ import { piRound } from '../server/pi-provider.mts';
 import { piCatalog } from '../server/pi-catalog.mts';
 import { zstdDecompressSync } from 'node:zlib';
 import { EditClient, makeDir, startEdwind, stopEdwind } from './edit-client.mts';
+import { askRaw } from './ai-fixture.mts';
 
 test('Pi auth is first for scratch, origin-bound, private and read-only', async t => {
   const dir = makeDir(), store = path.join(dir.root, 'pi'), trace = path.join(dir.root, 'calls');
@@ -45,47 +46,12 @@ test('Pi auth is first for scratch, origin-bound, private and read-only', async 
   assert.equal((await frame.form('ai-chat-backend')).value, '"pi-openai"');
   assert.doesNotMatch((await frame.form('(ai-backends)')).value, /pi-anthropic/);
   assert.equal((await frame.open(file)).error?.code, 'refused_path');
-  const reply = await frame.request({ t: 'call', buf: null, ctx: {}, cmd: 'ai-chat', args: ['plain', [['user', 'Ephemeral line', {}]]] });
-  assert.equal(reply.error, undefined, JSON.stringify(reply.error));
-  assert.equal(reply.value, JSON.stringify('\n\nHere'));
+  const reply = await askRaw(frame, 'Ephemeral line');
+  assert.equal(reply.text, 'Here', JSON.stringify(reply));
+  assert.deepEqual(reply.events.map(e => e.kind), ['start', 'text', 'usage', 'stop']);
   const request = JSON.parse(fs.readFileSync(trace, 'utf8'));
   assert.equal(request.input[0].content[0].text, 'Ephemeral line');
   assert.equal(request.model, piCatalog.openai.groups[0].models[0]);
-  // A stock Pi account can receive a one-off, reviewed selection without
-  // installing a project rule. Its review is for these exact words only.
-  fs.writeFileSync(path.join(dir.dirs.notes, 'scene.md'), 'Private. Choose this. Private.');
-  await frame.open('scene.md');
-  for (const approved of [false, true]) {
-    const current = fs.readFileSync(trace, 'utf8');
-    const start = await frame.request({ t: 'call', buf: 'scene.md', ctx: { point: 22, mark: 10 }, cmd: 'ai-chat', args: [] });
-    assert.equal(start.error, undefined, JSON.stringify(start.error));
-    await frame.next(m => m.t === 'msg' && m.text.startsWith('AI disclosure ready:'));
-    const rid = frame.newRid();
-    frame.send({ t: 'call', cmd: 'ai-review-disclosure', rid, ctx: {}, buf: 'scene.md' });
-    const check = await frame.next(m => m.t === 'ask' && m.rid === rid);
-    assert.match(check.preview, /api\.openai\.com.*scene\.md.*Choose this\./s);
-    assert.doesNotMatch(check.preview, /Private\./);
-    assert.equal(fs.readFileSync(trace, 'utf8'), current);
-    frame.send({ t: 'answer', rid, value: { review: true, approved } });
-    const result = await frame.request({ t: 'call', form: '(guard (e (else "declined")) (job-wait microagent--job) (buffer-string))', ctx: {}, buf: 'scene.md' });
-    if (approved) {
-      assert.equal(result.value, JSON.stringify('Private. Choose this.\n\nHere Private.'), JSON.stringify(result.error));
-      assert.match(fs.readFileSync(trace, 'utf8').slice(current.length), /Choose this\./);
-    } else assert.equal(fs.readFileSync(trace, 'utf8'), current);
-    assert.doesNotMatch(fs.readFileSync(trace, 'utf8'), /Private\./);
-  }
-  // A review for a visible prompt cannot grant ambient file access to a hook.
-  const beforeHook = fs.readFileSync(trace, 'utf8');
-  const hooked = await frame.request({ t: 'call', buf: 'scene.md', ctx: {}, form: `(begin
-    (define other-excerpt (ai-region (current-buffer) 1 8))
-    (define (extend-chat messages scope)
-      (cons (ai-message 'user (assq-ref other-excerpt 'text) other-excerpt) messages))
-    (add-hook! 'ai-before-request-hook 'extend-chat)
-    (goto-char 22) (set-mark 10)
-    (guard (e (else (condition/report-string e))) (job-wait (microagent--send))))` });
-  await frame.form("(remove-hook! 'ai-before-request-hook 'extend-chat)");
-  assert.match(hooked.error?.report ?? hooked.value, /needs an explicit project|not granted/, JSON.stringify(hooked));
-  assert.equal(fs.readFileSync(trace, 'utf8'), beforeHook);
   const backend = await frame.form(`(begin
     (ai-register-backend! (ai-pi-backend "Writing" "pi-openai" '("gpt-6.1-sol")
       '(((project . ${JSON.stringify(dir.dirs.notes)}) (allow "draft.md") (deny)))))
@@ -94,19 +60,7 @@ test('Pi auth is first for scratch, origin-bound, private and read-only', async 
   const other = await frame.form('(guard (e (else (condition/report-string e))) (ai-pi-backend "wrong" "anthropic" (list "m") (list)))');
   assert.match(other.value, /configured Pi profile|no backend named/);
   await frame.form('(set! ai-chat-backend "Writing")');
-  fs.writeFileSync(path.join(dir.dirs.notes, 'draft.md'), 'A draft');
-  assert.equal((await frame.open('draft.md')).text, 'A draft');
-  const sent = await frame.request({ t: 'call', buf: 'draft.md', ctx: { point: 8 }, cmd: 'ai-chat', args: [] });
-  assert.equal(sent.error, undefined, JSON.stringify(sent.error));
-  await frame.next(m => m.t === 'msg' && m.text.startsWith('AI disclosure ready:'));
-  const rid = frame.newRid();
-  frame.send({ t: 'call', cmd: 'ai-review-disclosure', rid, ctx: {}, buf: 'draft.md' });
-  const review = await frame.next(m => m.t === 'ask' && m.rid === rid);
-  assert.match(review.preview, /api\.openai\.com.*draft\.md/s);
-  assert.doesNotMatch(fs.readFileSync(trace, 'utf8'), /A draft/);
-  frame.send({ t: 'answer', rid, value: { review: true, approved: true } });
-  const done = await frame.request({ t: 'call', form: '(begin (job-wait microagent--job) (buffer-string))', ctx: {}, buf: 'draft.md' });
-  assert.equal(done.value, JSON.stringify('A draft\n\nHere'), JSON.stringify(done.error));
+  assert.equal((await askRaw(frame, 'A draft')).events[0].backend, 'Writing');
   assert.match(fs.readFileSync(trace, 'utf8'), /A draft/);
   assert.equal(fs.readFileSync(file, 'utf8'), original);
   const image = path.join(dir.dirs.state, 'image.jsonl');
@@ -173,7 +127,7 @@ test('clean startup, Pi browser sign-in, account reload, and model selection', a
   await frame.connect(); await frame.hello();
   assert.equal((await frame.form('(list ai-chat-backend (ai-backends))')).value, '(#f ())');
   await frame.form('(set! debug-on-error #f)');
-  const first = await frame.request({ t: 'call', buf: null, ctx: {}, cmd: 'ai-chat', args: ['plain', [['user', 'Private text', {}]]] });
+  const first = await askRaw(frame, 'Private text');
   assert.match(JSON.stringify(first.error), /microagent-login/);
   assert.match(JSON.stringify((await frame.form('(microagent--choices)')).error), /microagent-login/);
 

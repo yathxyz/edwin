@@ -218,7 +218,7 @@ export interface DisplayMsg {
 export interface ImageMsg { t: 'image'; gen: number; forms: string[] }
 export interface VarMsg { t: 'var'; name: string; value: unknown }
 export interface NotesMsg { t: 'notes'; gen: number }
-export interface AskMsg { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown; preview?: string }
+export interface AskMsg { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown }
 export interface SchemeOutputMsg { t: 'scheme-output'; rid: string; text: string }
 // `rid` correlates an RPC when there is one. `stop` correlates notifications, not authority.
 export interface SchemeStopMsg { t: 'scheme-stop'; evaluation: string; rid?: string; stopped: boolean; loc: SchemeLocation | null; buf: string; stop: string }

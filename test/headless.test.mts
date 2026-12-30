@@ -298,20 +298,19 @@ test('a review in a narrow frame shows invisible characters, pages to its last l
   const text = `long review \u2060\u202e\u200b${'x'.repeat(520)}\nTAIL`;
   let rendered: Edwin;
   const frame = ed.Ed.makeFrame(null, { backend: { size: () => ({ cols: 44, rows: 8 }), draw: (m: Edwin) => { rendered = m; } } });
+  const told: Edwin[] = [];
+  ed.Ed.hooks.localAi = { call: async () => ({ value: true }), tell: (message: Edwin) => { told.push(message); } };
   try {
     ed.L.set('truncate-lines', true);
-    const b = ed.E.current, point = b.pt;
+    const b = ed.E.current, point = b.pt = 0;
     for (const answer of ['no', 'y', 'yes']) {
-      const { promise: reply, resolve } = Promise.withResolvers<Edwin>();
-      ed.Ed.deferCommand(() => {
-        const review = ed.Ed.hooks.aiReview('ai-disclosure', 'Send this? ', text, { cancelled: false, onCancel: null });
-        resolve(review);
-        return review;
-      });
+      const ticket = ed.eval(`(ai-send '(((role . user) (text . "x"))) '() '() (lambda (event) #f))`);
+      ed.Ed.ai.onEvent({ ticket, kind: 'ask', id: answer, name: 'keep', preview: text });
+      ed.Ed.deferCommand(() => ed.Ed.runCommand(ed.L.intern('ai-review-tool')));
       for (let i = 0; i < 1000 && !ed.E.mini; i++) await new Promise(resolve => setImmediate(resolve));
-      assert.equal(ed.E.mini?.prompt, 'Send this? ');
+      assert.match(ed.E.mini?.prompt, /^Run this tool\? /);
       ed.Ed.render();
-      assert.ok(rendered.windows.some((w: Edwin) => w.buffer === '*AI Disclosure Review*'));
+      assert.ok(rendered.windows.some((w: Edwin) => w.buffer === '*AI Tool Review*'));
       const view = frame.preview;
       assert.ok(view.previewOnly);
       assert.equal(view.buffer.readOnly, true);
@@ -323,13 +322,16 @@ test('a review in a narrow frame shows invisible characters, pages to its last l
       for (let i = 0; i < 30 && !tail(); i++) { await ed.keys('C-v'); ed.Ed.render(); }
       assert.ok(tail(), 'the long logical line can be paged through without clipping the suffix');
       await ed.type(answer + '\n');
-      assert.deepEqual({ ...await reply }, { review: true, approved: answer === 'yes' });
       await ed.Ed.whenIdle();
+      assert.deepEqual(told.pop(), { t: 'ai-answer', ticket, id: answer, answer: answer === 'yes' ? 'yes' : 'no' });
+      ed.eval(`(ai-cancel ${ticket})`);
+      assert.deepEqual(told.pop(), { t: 'ai-cancel', ticket });
       assert.equal(frame.preview ?? null, null, 'an answered review closes its window');
       assert.equal(b.pt, point);
     }
   } finally {
     if (ed.E.mini) await ed.keys('C-g');
+    delete ed.Ed.hooks.localAi;
     frame.destroy();
     ed.L.set('truncate-lines', truncation);
   }

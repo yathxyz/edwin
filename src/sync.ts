@@ -40,7 +40,7 @@ type SyncDisplayMsg = { t: 'display'; buf: string; how: string; point?: number; 
   debugger?: 'condition' | 'saved' | 'step' | StepReceipt };
 type SyncImageMsg = { t: 'image'; gen: number; forms: string[] };
 type SyncVarMsg = { t: 'var'; name: string; value: unknown };
-type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown; preview?: unknown };
+type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown };
 type SyncSchemeOutputMsg = { t: 'scheme-output'; rid: string; text: string };
 type SyncSchemeStopMsg = { t: 'scheme-stop'; rid?: string; loc: EdSchemeLocation | null; buf: string; stopped: boolean; stop?: string };
 type SyncSourceMsg = { t: 'scheme-source'; loc: EdSchemeLocation; checked?: true; frame?: number }
@@ -50,7 +50,7 @@ type SyncInlineMsg = { t: 'ai.inline'; phase: 'open'; ticket: string; buf: strin
   | { t: 'ai.inline'; phase: 'clear'; ticket: string };
 type SyncServerMsg = SyncWelcomeMsg | SyncBootstrapInitMsg | SyncBootstrapReadyMsg | SyncPingMsg | SyncErrorMsg | SyncResultMsg | SyncOpenedMsg | SyncSnapMsg | SyncChunkMsg | SyncMetaMsg | SyncMovedMsg
   | SyncKilledMsg | SyncAckMsg | SyncEditsMsg | SyncSelMsg | SyncEchoMsg | SyncDisplayMsg | SyncImageMsg | SyncVarMsg | SyncAskMsg
-  | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSourceMsg | SyncInlineMsg
+  | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSourceMsg | SyncInlineMsg | { t: 'ai.event'; ticket: number; kind: string }
   | { t: 'editor-jobs'; rows: EdJobWire[]; retired?: EdJobWire[] };
 /* a message to edwind */
 type SyncOut = { t: string; [k: string]: unknown };
@@ -69,7 +69,7 @@ type SyncHistItem = Pick<SyncHist, 'ops' | 'cid' | 'undo' | 'by'>;
 type SyncSnap = { rid?: string; ver: number; text: string; meta: SyncMeta };
 /* a timer handle: a number, or Node's Timeout */
 type SyncTimer = number & { unref?: () => void };
-type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null; preview?: string };
+type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null };
 type SyncCtx = { point?: number; mark?: number; buffer?: string | number; ver?: number; prefix?: SchemeValue };
 type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null; rid?: string; tangle?: TangleLease; cancel?: EdPromptCancel };
 type SyncPending = { buf: string; sver: number; incarnation?: string; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[]; begun?: SharedGroup['key'] };
@@ -303,6 +303,7 @@ function onClose(s: EdTransport) {
   clearThreadPage();
   setState('offline');
   dropInline(false); clearInlineTimer();
+  Ed.ai.disconnected();
   Ed.jobs.disconnectPeer(jobPeer);
   for (const c of sync.calls.values()) settleCall(c, { error: { condition: 'disconnected', report: 'the connection to edwind closed' } });
   for (const b of sync.buffers.values()) {
@@ -385,6 +386,7 @@ function dispatch(msg: SyncServerMsg) {
       return void globalThis.EdSchemeDev?.visitDebugSource(source).catch(e => Ed.withFrame(frame, () => Ed.message(Ed.errorText(e))));
     }
     case 'ai.inline': return onInline(msg);
+    case 'ai.event': return Ed.ai.onEvent(msg);
     case 'ask': return onAsk(msg);
     case 'msg': {
       if (msg.frame === undefined) Ed.message(String(msg.text));
@@ -1996,8 +1998,7 @@ function answerAsk(rid: string, answer: { quit: true } | { value: unknown }) {
 function onAsk(msg: SyncAskMsg) {
   const c = sync.calls.get(msg.rid);
   if (!c) return;
-  sync.asks.push({ rid: msg.rid, kind: msg.kind, prompt: String(msg.prompt || ''), init: msg.init, table: Array.isArray(msg.table) ? msg.table.map(String) : null, frame: c.frame,
-    preview: typeof msg.preview === 'string' ? msg.preview : undefined });
+  sync.asks.push({ rid: msg.rid, kind: msg.kind, prompt: String(msg.prompt || ''), init: msg.init, table: Array.isArray(msg.table) ? msg.table.map(String) : null, frame: c.frame });
   pumpAsks();
 }
 function discardAsks(rid: string) {
@@ -2018,15 +2019,6 @@ function pumpAsks() {
   if (!Ed.queueLength && !askBlocked(a)) Ed.feedKey('<cmd:%sync-ask>');
   else setTimeout(() => { sync.askPending = false; pumpAsks(); }, 100);
 }
-H.aiReview = async (kind, prompt, text, cancel) => {
-  if (!text) return { review: true, approved: false };
-  const title = kind === 'ai-disclosure' ? '*AI Disclosure Review*' : kind === 'ai-tool' ? '*AI Tool Review*' : undefined;
-  const preview = Ed.aiRewritePreview(text, title, kind !== 'ai-rewrite');
-  try {
-    const answer = await Ed.readMini(prompt, '', null, { cancel, onKey: preview.key });
-    return { review: true, approved: !cancel.cancelled && answer.trim().toLowerCase() === 'yes' };
-  } finally { preview.close(); }
-};
 L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame\'s minibuffer (internal).', async () => {
   sync.askPending = false;
   const a = sync.asks[0];
@@ -2084,9 +2076,6 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
         value = { receipt, approved };
         break;
       }
-      case 'ai-tool':
-      case 'ai-disclosure':
-      case 'ai-rewrite': value = await H.aiReview!(a.kind, a.prompt, a.preview ?? '', cancel); break;
       case 'completing': value = await Ed.readMini(a.prompt, a.init as string || '', () => a.table || [], { kind: 'ask', cancel }); break;
       case 'y-or-n': {
         for (;;) { const ch = L.chr(await Ed.readChar(a.prompt + '(y or n) ', cancel)); if (ch === 'y' || ch === 'Y') { value = true; break; } if (ch === 'n' || ch === 'N') { value = false; break; } Ed.ding(); }
@@ -2145,36 +2134,6 @@ function replayForms(msg: SyncImageMsg, forms: string[]) {
 /* ---------- server commands and evaluation (R4.27, R4.15) ---------- */
 const threadKeys = new Map([['threads-interrupt', 'i'], ['threads-visit', 'RET'], ['threads-debug', 'd'],
   ['threads-next-page', ']'], ['threads-previous-page', '[']]);
-// A frame-local scratch buffer has no corresponding daemon buffer. Send
-// projected data, never a Scheme expression or the surrounding manuscript.
-const scratchRequests = new WeakMap<EdBuffer, string>();
-function scratchSend(b: EdBuffer, start: number, end: number) {
-  if (b.file || b.readOnly || b.directory) return signal('user-error', 'Send from an editable scratch buffer or an attached file');
-  if (scratchRequests.has(b)) return signal('user-error', 'Microagent is already running here');
-  const [format, entries] = L.call('%ai-note-regions', [(b.restriction?.s ?? 0) + 1,
-    (b.restriction?.e ?? b.rope.length) + 1, end + 1, start + 1]) as [SchemeSym, SchemeValue];
-  const blocks = L.arr(entries) as [SchemeSym, number, number, number, SchemeValue][];
-  const parts = blocks.map(([role, lo, hi, , attrs]) =>
-    [role.name, b.rope.slice(lo - 1, hi - 1), Object.fromEntries((L.arr(attrs) as SchemePair[]).map(pair => [(pair.car as SchemeSym).name, pair.cdr]))]);
-  const at = blocks[blocks.length - 1][3] - 1, ver = b.ver, frame = E.frame, rid = newRid();
-  scratchRequests.set(b, rid);
-  void call({ cmd: 'ai-chat', args: [format.name, parts, b.mode === 'microagent-mode'], buf: null, ctx: {}, frame, rid }).then(r => {
-    if (scratchRequests.get(b) !== rid || (frame && !E.frames.includes(frame))) return;
-    if (r.error) throw new Error(r.error.report || r.error.condition);
-    if (r.msg) Ed.message(r.msg);
-    if (!Ed.bufferLive(b) || b.ver !== ver || b.file || b.readOnly) throw new Error('Buffer changed. Reply discarded.');
-    const result = L.readAll(String(r.value))[0];
-    const answer = Array.isArray(result) ? result[0] : result;
-    if (Array.isArray(result)) Ed.setLocal(b, 'microagent--usage', result[1]);
-    if (typeof answer !== 'string') throw new Error('Invalid scratch reply');
-    Ed.replaceText(b, at, at, answer);
-    if (format.name === 'plain') Ed.setTextProperty(b, at + 2, at + answer.length, 'ai-role', intern('assistant'), false);
-  }).catch(e => Ed.message(Ed.errorText(e))).finally(() => {
-    if (scratchRequests.get(b) === rid) scratchRequests.delete(b);
-    Ed.scheduleRender();
-  });
-  return false;
-}
 async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueuedKey) {
   const b = E.current;
   const threadKey = threadKeys.get(name);
@@ -2207,28 +2166,6 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
     });
     return false;
   }
-  if (name === 'microagent-abort' && H.cancelPiLogin?.()) {
-    Ed.message('Sign-in cancelled');
-    return false;
-  }
-  if (name === 'microagent-abort' && !b.shared) {
-    const rid = scratchRequests.get(b);
-    if (rid) { scratchRequests.delete(b); send({ t: 'interrupt', rid }); }
-    Ed.message(rid ? 'Microagent stopped' : 'No active request here');
-    return false;
-  }
-  if (name === 'ai-chat' || name === 'ai-chat-rewrite') {
-    const [start, end] = L.call('%ai-send-range', []) as number[];
-    if (name === 'ai-chat-rewrite' && start === end) return signal('user-error', 'Select the text to rewrite');
-    if (!b.shared) {
-      if (name === 'ai-chat') return scratchSend(b, start, end);
-      return signal('user-error', 'Rewrite does not work in a buffer that only this frame has yet; it works in an attached file');
-    }
-    if (b.restriction) return signal('user-error', 'Widen this shared buffer before sending');
-    ctx.point = end + 1;
-    if (start !== end) ctx.mark = start + 1;
-    else delete ctx.mark;
-  }
   const exporting = name === 'babel-tangle';
   if (exporting && b.restriction) return signal('user-error', 'Widen the note before tangling all outputs');
   if (exporting) Ed.checkSaveContext();
@@ -2238,7 +2175,7 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
   if (exporting && !tangle?.()) return signal('user-error', 'The tangle source or frame is not available; export again');
   const p = call({ cmd: name, args: [], buf: b, ctx, frame, tangle }).then(r => {
     if (frame ? !E.frames.includes(frame) : E.frame !== null) return;
-    if (!r.error && (name === 'microagent-model' || name === 'microagent-preset-select')) L.call('%microagent-refresh', []);
+    if (!r.error && name === 'microagent-model') L.call('%microagent-refresh', []);
     const text = r.error ? r.error.condition === 'quit' ? 'Quit' : `${name}: ${r.error.report || r.error.condition}` : r.msg;
     if (text) Ed.withFrame(frame, () => Ed.message(text));
     Ed.scheduleRender();
@@ -2647,11 +2584,7 @@ const inlineFile = (b: EdBuffer) => localAi()?.fileBuffer(b) ?? (sync.state === 
 const inlineVersion = (b: EdBuffer) => localAi() ? b.ver : (b as SyncBuffer).sver;
 const inlineCall = (cmd: string, b: EdBuffer, args: unknown[]) =>
   localAi()?.call(cmd, args, b) ?? call({ cmd, buf: b, ctx: {}, args });
-function cancelInline(ticket: string, frame: EdFrame) {
-  const local = localAi();
-  if (local) local.cancel(ticket, frame);
-  else if (sync.state === 'online') send({ t: 'ai-inline-cancel', ticket });
-}
+function cancelInline(ticket: string, frame: EdFrame) { Ed.ai.tellOwner({ t: 'ai-inline-cancel', ticket }, frame); }
 const inlinePlace = (p: InlinePending) => p.frame === E.frame && p.frame.sel === p.window && p.window.buffer === p.buffer
   && inlineFile(p.buffer) && !p.buffer.readOnly && !p.buffer.fileFormat?.binary
   && p.buffer.ver === p.revision && p.buffer.pt === p.point + p.offset;
@@ -3016,7 +2949,7 @@ function importPending(list: (SyncPending | null)[]) {
   }
 }
 
-Ed.sync = Object.assign(sync, { start, open, openInNewDirectory, visit, close: closeBuffer, shutdown: close, call, waitForQueuedEdits,
+Ed.sync = Object.assign(sync, { start, open, openInNewDirectory, visit, close: closeBuffer, shutdown: close, call, tell: send, waitForQueuedEdits,
   save, prepareSaveAs, prepareProjectionSave, saveProjection, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
 Ed.bootFrame = bootFrame;
 Ed.bootServed = bootServed;

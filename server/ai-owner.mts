@@ -1,5 +1,6 @@
 // AI jobs run on the editor owner. Frame I/O and file identity belong to that host.
 import type { Ed, EdBuffer, Lisp, Log, SchemeValue } from './main.mts';
+import { Aborted } from './scheme-values.mts';
 import type { CallCtx, CallResult, WireMessage } from './proto.mts';
 import type { SchemeGen, ThreadOptions } from './threads.mts';
 import type { Models } from './models.mts';
@@ -24,9 +25,7 @@ export interface AiThread {
   client: AiClient | null;
   frame: AiFrame | null;
   rid: string | null;
-  ts: { unwinding: boolean };
   done: Promise<SchemeValue>;
-  ask: unknown;
   kill(): unknown;
   interrupt(condition: SchemeValue): unknown;
 }
@@ -39,28 +38,22 @@ export interface AiOwner {
   threads: {
     readonly current: AiThread | null;
     spawn(body: (thread: AiThread) => SchemeGen, options: AiThreadOptions): AiThread;
-    askReview(thread: AiThread, kind: string, prompt: string, preview: string): SchemeGen;
   };
   files: {
     identity(path: string, directory: boolean): FileIdentity | null;
     config: string | undefined;
     protected(path: string): boolean;
     checkNamed(path: string): void;
-    canonical(path: string): string;
     absolute(path: string): boolean;
     resolve(path: string): string;
     /** Slash-separated path under root, or null for the root itself or an outside path. */
     relative(path: string, root: string): string | null;
   };
   recipient(endpoint: string): string | null;
-  isLoopback(endpoint: string): boolean;
-  sha256(text: string): string;
-  randomUUID(): string;
   buffers: {
     ofEd(buffer: EdBuffer): AiBuffer | undefined | null;
     live(id: string): AiBuffer | undefined | null;
     onKilled(listener: (buffer: EdBuffer) => void): void;
-    flush(buffer: EdBuffer): Promise<unknown> | null;
   };
   defineCommand(name: string, call: (client: AiClient, args: unknown[], ctx: CallCtx, buffer: string | undefined) => CallResult | Promise<CallResult>): void;
   onMessage(name: string, handle: (client: AiClient, message: WireMessage) => void): void;
@@ -68,6 +61,9 @@ export interface AiOwner {
   conditionOf(error: unknown): NonNullable<CallResult['error']>;
   brainMemory?: BrainMemoryAdapter;
 }
+
+/* Whether E ends the thread it is thrown in, rather than telling of a failure. */
+export const control = (S: Lisp['S'], e: unknown): boolean => e instanceof Aborted || e instanceof S.Unwind || e instanceof S.Interrupt;
 
 export function byteLength(text: string): number {
   let bytes = text.length;

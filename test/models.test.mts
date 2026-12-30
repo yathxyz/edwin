@@ -8,10 +8,10 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
-import { pathToFileURL } from 'node:url';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import { Gate } from '../server/ai-models.mts';
 import type { Msg, TestDir, EdwindChild, ClientOptions } from './edit-client.mts';
+import { askRaw } from './ai-fixture.mts';
 
 type Release = (value?: unknown) => void;
 /* What the backend saw of one request; the body is the request's JSON. */
@@ -110,8 +110,6 @@ function makeOther() {
 }
 
 let dir: TestDir, child: EdwindChild, A: Backend, B: Other, creds: string;
-let remoteTrace: string;
-const REMOTE = 'https://example.invalid';
 const received: string[] = [];                                     // every message edwind sent to any client of this run
 before(async () => {
   A = makeBackend(); B = makeOther();
@@ -121,22 +119,7 @@ before(async () => {
   fs.mkdirSync(creds, { mode: 0o700 });
   fs.writeFileSync(path.join(creds, 'anthropic-api-key'), KEY + '\n', { mode: 0o400 });
   fs.writeFileSync(path.join(creds, 'spare-key'), KEY2, { mode: 0o400 });
-  remoteTrace = path.join(dir.root, 'remote.jsonl');
-  fs.writeFileSync(remoteTrace, '');
-  const recorded = path.join(dir.root, 'recorded.mjs');
-  fs.writeFileSync(recorded, `
-    import fs from 'node:fs';
-    const actual = globalThis.fetch;
-    globalThis.fetch = async (input, init) => {
-      const url = new URL(input);
-      if (url.origin === ${JSON.stringify(A.origin)} || url.origin === ${JSON.stringify(B.origin)}) return actual(input, init);
-      if (url.origin !== ${JSON.stringify(REMOTE)}) throw new Error('unexpected model destination');
-      fs.appendFileSync(${JSON.stringify(remoteTrace)}, JSON.stringify({ route: url.pathname, ...JSON.parse(init.body) }) + '\\n');
-      return new Response(
-        'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Recorded answer"},"finish_reason":"stop"}]}\\n\\ndata: [DONE]\\n\\n',
-        { headers: { 'content-type': 'text/event-stream' } });
-    };`);
-  child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: creds, NODE_OPTIONS: `--import=${pathToFileURL(recorded).href}` } });
+  child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: creds } });
 });
 after(async () => {
   await stopEdwind(child);
@@ -150,10 +133,14 @@ const client = async (opts?: ClientOptions, d = dir) => {
 };
 const value = async (c: EditClient, form: string) => { const r = await c.form(form); assert.equal(r.error, undefined, JSON.stringify(r.error)); return r.value; };
 const failure = async (c: EditClient, form: string) => { const r = await c.form(form); assert.ok(r.error, `expected a condition from ${form}, got ${r.value}`); return r.error; };
-/* One model round as a form: the reply's alist, or the condition the request stopped with. */
-const ask = (text: string, backend: string, options = '') => `(let ((reply (job-wait (ai-start "Ask" (lambda (cancel)
-    (ai-collect (ai-request (list (ai-message 'user ${JSON.stringify(text)})) '() ${JSON.stringify(backend)} '(${options}) cancel) (ai-destination 'value #f)))))))
-  (if (assq-ref reply 'condition) (raise (assq-ref reply 'condition)) reply))`;
+/* One request of a frame to BACKEND: the text of the answer, or why it stopped. */
+async function ask(text: string, backend: string, settings: Msg = {}, d = dir) {
+  const f = await client({ kind: 'frame' }, d);
+  try {
+    const { error, events, text: answer } = await askRaw(f, text, { backend, ...settings }), stop = events.at(-1);
+    return { text: answer, events, failure: error?.report ?? stop?.message ?? undefined };
+  } finally { f.close(); }
+}
 const register = (name: string, adapter: string, url: string, credential: string, model = 'tier-default') =>
   `(ai-register-backend! (ai-backend "${name}" '${adapter} ${JSON.stringify(url)} "${model}" ${credential} '()))`;
 /* What the owner says of a registered backend: its adapter, endpoint, credential's name, models and whether it can be used now. */
@@ -285,18 +272,18 @@ test('R12.1, R12.2: Scheme defines backends with credential handles only; a loca
   assert.equal(await value(c, '(ai-backends)'), '("anthropic" "local")');
   assert.equal(await value(c, `(begin (ai-backend "local" 'openai-chat "${B.origin}" "m2" #f '()) (assq-ref (ai-backend-info "local") 'endpoint))`),
     JSON.stringify(A.origin + '/v1/chat/completions'), 'making a backend does not register it');
-  const r = await value(c, ask('hi there', 'local'));
-  assert.match(r, /\(text . "Local"\)/); assert.match(r, /\(input . 5\)/);
+  const r = await ask('hi there', 'local');
+  assert.equal(r.text, 'Local'); assert.equal(r.events.find(e => e.kind === 'usage')!.input, 5);
   const last = A.requests[A.requests.length - 1];
   assert.equal(last.path, '/v1/chat/completions'); assert.equal(last.headers.authorization, undefined);
   assert.equal(last.body.model, 'm1'); assert.deepEqual(last.body.messages, [{ role: 'user', content: 'hi there' }]); assert.deepEqual(last.body.stream_options, { include_usage: true });
   /* A credential of another kind's header: the anthropic backend's own request uses x-api-key. */
   assert.equal(await value(c, register('again', 'anthropic', A.origin + '/v1/messages', ANTHROPIC_KEY)), '#<ai-backend again>');
-  assert.match(await value(c, ask('hello', 'again')), /\(text . "Hello"\).*\(reason . done\)/);
+  assert.equal((await ask('hello', 'again')).text, 'Hello');
   assert.equal(A.requests[A.requests.length - 1].headers['x-api-key'], KEY);
-  assert.match(await value(c, ask('hello', 'anthropic', '(tier . quick)')), /\(text . "Hello"\)/);
+  assert.equal((await ask('hello', 'anthropic', { model: 'tier-quick' })).text, 'Hello');
   assert.equal(A.requests[A.requests.length - 1].body.model, 'tier-quick');
-  assert.equal((await failure(c, ask('x', 'nope'))).condition, 'user-error');
+  assert.match((await ask('x', 'nope')).failure, /nope/);
   c.close();
 });
 
@@ -305,20 +292,17 @@ test('R14.4, R12.13: credentialed model calls refuse redirects and report host-o
   /* pi-ai builds the request, Edwin's fetch sends it: a cross-origin redirect with the key attached is refused. */
   await value(c, register('hop', 'anthropic', A.origin + '/redir-cross', ANTHROPIC_KEY));
   const seen = B.requests.length;
-  let e = await failure(c, ask('hello', 'hop'));
-  assert.equal(e.condition, 'credential-origin', JSON.stringify(e));
+  assert.match((await ask('hello', 'hop')).failure, /credential|origin/);
   assert.equal(B.requests.length, seen, 'the other origin saw no request');
   await value(c, register('same-hop', 'anthropic', A.origin + '/model-redir-same', ANTHROPIC_KEY));
   const n = A.requests.length;
-  e = await failure(c, ask('hello', 'same-hop'));
-  assert.equal(e.condition, 'http-error');
+  assert.match((await ask('hello', 'same-hop')).failure, /redirect/);
   assert.deepEqual(A.requests.slice(n).map(r => r.path), ['/model-redir-same']);
   for (const [endpoint, report] of [['provider-failure', /HTTP 422/], ['provider-stream-failure', /before a valid stop|model transport failed/]] as const) {
     await value(c, register('failed', 'anthropic', `${A.origin}/${endpoint}`, ANTHROPIC_KEY));
-    e = await failure(c, ask('hello', 'failed'));
-    assert.equal(e.condition, 'http-error');
-    assert.match(e.report, report);
-    assert.doesNotMatch(e.report, /opaque fixture text|sk-test-/);
+    const { failure: why } = await ask('hello', 'failed');
+    assert.match(why, report);
+    assert.doesNotMatch(why, /opaque fixture text|sk-test-/);
   }
   c.close();
 });
@@ -457,64 +441,6 @@ test('R12.13: a model slot granted to a request whose thread is interrupted befo
   d.cancel(); assert.equal(g.busy, 0);
 });
 
-test('an empty chat has nothing to send, and an idle one nothing to cancel', async () => {
-  const c = await client();
-  const run = (form: string) => c.request({ t: 'call', form: `(with-current-buffer (get-buffer-create "*empty*") ${form})`, ctx: {} });
-  assert.equal((await run('(ai-chat)')).error.condition, 'user-error');
-  assert.equal((await run('(microagent-abort)')).msg, 'No active request here');
-  c.close();
-});
-
-test('Microagent uses the selected snapshot and will not send denied or stale file text', { timeout: 10000 }, async () => {
-  const f = await client({ kind: 'frame' }), cli = await client();
-  const records = () => fs.readFileSync(remoteTrace, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  const grant = (file: string, allowed: boolean) => value(cli, `(begin
-    (ai-register-backend! (ai-backend "disclosure" 'openai-chat "${REMOTE}/disclosure"
-      "fixture" (credential "spare-key")
-      '(((project . ${JSON.stringify(dir.dirs.notes)}) (allow ${allowed ? JSON.stringify(file) : ''}) (deny)))))
-    (set! ai-chat-backend "disclosure"))`);
-  const inBuffer = (form: string, buf: string) => cli.request({ t: 'call', form, ctx: {}, buf });
-  try {
-    for (const decision of ['not-allowed', 'decline', 'stale', 'allow']) {
-      const id = note(`prompt-${decision}.txt`, 'left CHOSEN right');
-      assert.equal((await f.open(id)).text, 'left CHOSEN right');
-      await cli.open(id);
-      await grant(id, decision !== 'not-allowed');
-      const sent = records().length;
-      const submitted = await f.request({ t: 'call', cmd: 'ai-chat', buf: id, ctx: { point: 12, mark: 6 } });
-      assert.equal(submitted.error, undefined, JSON.stringify(submitted.error));
-      if (decision !== 'not-allowed') {
-        await f.next(m => m.t === 'msg' && m.text.startsWith('AI disclosure ready:'));
-        const rid = f.newRid();
-        f.send({ t: 'call', cmd: 'ai-review-disclosure', rid, ctx: {}, buf: id });
-        const ask = await f.next(m => m.t === 'ask' && m.rid === rid);
-        assert.equal(ask.kind, 'ai-disclosure');
-        assert.ok(ask.preview.includes(id));
-        assert.equal((await inBuffer('(buffer-string)', id)).value, '"left CHOSEN right"');
-        assert.equal(records().length, sent);
-        if (decision === 'stale') assert.equal((await inBuffer('(begin (goto-char (point-max)) (insert "!"))', id)).error, undefined);
-        f.send({ t: 'answer', rid, value: { review: true, approved: decision !== 'decline' } });
-      }
-      let running: Msg;
-      do { running = await inBuffer('(ai-job-active? microagent--job)', id); } while (running.value === '#t');
-      assert.equal(running.value, '#f');
-      assert.deepEqual(records().slice(sent).map(r => r.messages), decision === 'allow' ? [[{ role: 'user', content: 'CHOSEN' }]] : []);
-      const expected = decision === 'allow' ? 'left CHOSEN\n\nRecorded answer right' : 'left CHOSEN right' + (decision === 'stale' ? '!' : '');
-      assert.equal((await inBuffer('(buffer-string)', id)).value, JSON.stringify(expected));
-    }
-    const before = records().length;
-    const refused = await failure(cli, `(let ((reply (job-wait (ai-start "Unsourced" (lambda (cancel)
-        (ai-collect (ai-request (list (ai-message 'system "not a verified source") (ai-message 'user "typed"))
-                                '() "disclosure" '() cancel) (ai-destination 'value #f)))))))
-      (raise (assq-ref reply 'condition)))`);
-    assert.match(refused.report, /context source|unsourced/);
-    assert.equal(records().length, before);
-  } finally {
-    await value(cli, '(set! ai-chat-backend "anthropic")');
-    f.close(); cli.close();
-  }
-});
-
 test('R12.4: without a usable credential sample is off, models is empty and Microagent points to sign-in', async () => {
   const empty = path.join(dir.root, 'nocreds'); fs.mkdirSync(empty, { mode: 0o700 });
   const d2 = makeDir({ models: { anthropic: { baseUrl: A.origin, credential: 'anthropic-api-key' }, tiers: TIERS } });
@@ -524,8 +450,9 @@ test('R12.4: without a usable credential sample is off, models is empty and Micr
     const st = (await c.call('status')).value;
     assert.equal(st.sample, false); assert.deepEqual(st.models, {});
     assert.equal(await value(c, '(credential-available? (credential "anthropic-api-key"))'), '#f');
-    const e = (await c.request({ t: 'call', form: '(with-current-buffer (get-buffer-create "*q*") (insert "hi") (job-wait (microagent--send)))', ctx: {} })).error;
-    assert.equal(e.condition, 'user-error'); assert.match(e.report, /M-x microagent-login/);
+    const f = await client({ kind: 'frame' }, d2);
+    assert.match((await askRaw(f, 'hi')).error!.report, /M-x microagent-login/);
+    f.close();
     const web = await client({ kind: 'web' }, d2);
     web.send({ t: 'sample', sid: 'x', tab: 't', input: 'hi' });
     const err = await web.next(m => m.t === 'sample.error');
@@ -539,6 +466,8 @@ test('R12.4: without a usable credential sample is off, models is empty and Micr
 test('R16.19: the key appears in no log line, journal, image entry or protocol message of the run', async () => {
   const c = await client();
   await value(c, '(credential "anthropic-api-key")');
+  await c.open(note('kept.txt', 'A note\n'));
+  await value(c, '(with-current-buffer "kept.txt" (goto-char 1) (insert "Edited ") #t)');
   c.close();
   const closed = once(child, 'close');
   await stopEdwind(child); await closed; // drain the logs and close the journals before scanning
@@ -595,7 +524,7 @@ test('R4.11: a backend init.scm declares with a LoadCredential name is listed, c
     assert.equal(await value(c, 'ai-chat-backend'), '"local"');
     /* A request to it: the key goes to the declared origin only, as a bearer token. */
     const n = A.requests.length;
-    assert.match(await value(c, ask('from init', 'local')), /\(text . "Local"\)/);
+    assert.equal((await ask('from init', 'local', {}, d)).text, 'Local');
     const sent = A.requests.slice(n);
     assert.equal(sent.length, 1); assert.equal(sent[0].path, '/v1/chat/completions');
     assert.equal(sent[0].headers.authorization, 'Bearer ' + INIT_KEY); assert.equal(sent[0].body.model, 'm-init');

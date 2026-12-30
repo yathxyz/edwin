@@ -299,7 +299,8 @@ function install() {
       buffers: { has: ref => live(ref.id) === ref.ed && ofEd(ref.ed) === ref },
       send(message: WireMessage) {
         if (client.closed) return;
-        if (message.t === 'ai.inline') globalThis.EdInline?.localMessage(message, frame);
+        if (message.t === 'ai.event') Ed.ai.onEvent(message as WireMessage & { ticket: number; kind: string });
+        else if (message.t === 'ai.inline') globalThis.EdInline?.localMessage(message, frame);
         else if (message.t === 'msg' && typeof message.text === 'string') {
           if (E.frame === frame) Ed.message(message.text);
           else frame.echo = message.text;
@@ -392,24 +393,14 @@ function install() {
   });
 
   const owner: AiOwner = {
-    Ed, L, log, sha256: N.aiSha256, randomUUID: () => crypto.randomUUID(),
-    isLoopback: url => models.isLoopback(url),
+    Ed, L, log,
     recipient(endpoint) { const u = N.aiHttpUrl(endpoint); return u ? u.origin + u.pathname : null; },
     brainMemory,
     threads: {
       get current() { return current; }, spawn,
-      *askReview(thread, kind, prompt, preview) {
-        const frame = E.frame;
-        if (!frame || thread.frame?.id !== frame.id || thread.frame.closed) return { review: true, approved: false };
-        const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
-        thread.ask = cancel;
-        try {
-          return yield new S.Block(Ed.hooks.aiReview!(kind, prompt, preview, cancel), 'AI review');
-        } finally { thread.ask = null; cancel.cancelled = true; cancel.onCancel?.(); }
-      },
     },
     files: {
-      identity, relative, absolute, config: configFile, resolve: H.resolve, canonical: H.truename,
+      identity, relative, absolute, config: configFile, resolve: H.resolve,
       protected: protectedFile,
       checkNamed(file) {
         // Credential files can be hard-linked out of their directory. Match by identity too.
@@ -428,7 +419,6 @@ function install() {
           fn(b);
         };
       },
-      flush: () => null, // A standalone view has no shared journal to flush.
     },
     defineCommand: (name, fn) => { commands.set(name, fn); },
     onMessage: (name, fn) => { handlers.set(name, fn); },
@@ -481,11 +471,10 @@ function install() {
     }, S.str(choice, 'microagent-login')), 'Pi sign-in');
     return false;
   };
-  L.D('%microagent-cancel-login', '', 'Cancel a pending sign-in.', () => Ed.hooks.cancelPiLogin?.() ?? false);
   L.D('%current-backend', '', 'The backend ai-chat-backend names, or #f.', currentBackend);
   L.D('%backend-usable?', 'name-or-backend', 'Whether a configured model backend can be used.', ([b]: SchemeValue[]) => models.usable(sharedModels.backendNamed(b)));
   L.set('ai-chat-backend', models.preferred);
-  for (const name of ['models.scm', 'microagent-commands.scm', 'microagent.scm']) L.evalText(N.shippedConfig(name)!);
+  for (const name of ['models.scm', 'microagent-commands.scm']) L.evalText(N.shippedConfig(name)!);
   Ed.hooks.localAi = {
     async call(cmd, args, buffer) {
       try {
@@ -495,9 +484,9 @@ function install() {
       } catch (e) { return { error: conditionOf(e) }; }
     },
     buffer: live, fileBuffer,
-    cancel(ticket, frame) {
+    tell(message, frame) {
       const client = clients.get(frame);
-      if (client) handlers.get('ai-inline-cancel')?.(client, { t: 'ai-inline-cancel', ticket });
+      if (client) handlers.get(message.t)?.(client, message);
     },
     run(proc, args) {
       const client = clientFor(E.frame) ?? undefined;

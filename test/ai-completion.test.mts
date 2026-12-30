@@ -77,34 +77,28 @@ after(async () => {
   if (dir) fs.rmSync(dir.root, { recursive: true, force: true });
 });
 
-const drain = `(define (completion-events stream)
-  (let loop ((events '()))
-    (let ((event (ai-next stream)))
-      (if event (loop (cons event events)) (reverse events)))))`;
-test('pull stream retains one item ID, bounds the FIM shape, and refuses a redirect', { timeout: 10000 }, async () => {
-  const request = arrival.promise;
-  const job = form(`(begin ${drain}
-    (job-wait (ai-start "Recorded fill" (lambda (cancel)
-      (let* ((stream (ai-complete "left" "right" (list (ai-message 'user "project detail")) ${backend()} '((max-tokens . 16)) cancel))
-             (events (completion-events stream))
-             (items (filter (lambda (e) (eq? (assq-ref e 'kind) 'item)) events)))
-        (list (map (lambda (e) (assq-ref e 'kind)) events)
-              (map (lambda (e) (assq-ref e 'text)) items)
-              (map (lambda (e) (assq-ref e 'final)) items)
-              (every (lambda (e) (equal? (assq-ref e 'id) (assq-ref (car items) 'id))) items)
-              (assq-ref (car (reverse events)) 'reason)))))))`);
-  const { request: sent, response } = await request;
-  assert.equal(sent.input_prefix, 'left'); assert.equal(sent.input_suffix, 'right');
-  assert.deepEqual(sent.input_extra, [{ filename: 'context-1', text: 'project detail' }]);
-  assert.equal(sent.n_predict, 16); assert.equal(sent.stream, true);
-  response.end(sse('green') + sse(' tea') + sse('', true));
-  assert.equal(await job, '((start item item item stop) ("green" "green tea" "green tea") (#f #f #t) #t done)');
+test('the request is a bounded window around point with the excerpts of the transforms; a redirect is refused', { timeout: 10000 }, async ({ signal }) => {
+  const before = 'excluded start' + 'p'.repeat(4096), after = 's'.repeat(1024) + 'excluded end';
+  for (const extra of [false, true]) {
+    await form(`(set! ai-inline-controller (ai-inline ${backend()} ${extra ? '(list (lambda (excerpts) (cons "project detail" excerpts)))' : "'()"} '((max-tokens . 16))))`);
+    const b = await visit(`window-${extra}.txt`, before + after, before.length), incoming = arrival.promise;
+    await command('ai-inline-complete');
+    const { request: sent, response } = await incoming;
+    assert.equal(sent.input_prefix, 'p'.repeat(4096)); assert.equal(sent.input_suffix, 's'.repeat(1024));
+    assert.deepEqual(sent.input_extra, extra ? [{ filename: 'context-1', text: 'project detail' }] : []);
+    assert.equal(sent.n_predict, 16); assert.equal(sent.stream, true);
+    response.end(sse('green') + sse('', true));
+    await redraw(m => rows(m).join('').includes('green'), signal);
+    assert.equal(b.text, before + after);
+    await command('ai-inline-dismiss');
+  }
+  await configure(backend('/redirect'));
+  await visit('redirected.txt', 'x', 1);
   const count = received.length;
-  assert.equal(await form(`(job-wait (ai-start "Redirected fill" (lambda (cancel)
-    (assq-ref (car (reverse (completion-events (ai-complete "x" "" '() ${backend('/redirect')} '() cancel)))) 'reason))))`), 'error');
+  await command('ai-inline-complete');
+  await redraw(m => /redirect/.test(rows(m).join(' ')) || /redirect/.test(Ed.getBuffer('*Messages*').text), signal);
   assert.equal(received.length, count, 'redirect was not followed');
-  assert.equal(await form(`(list (assq-ref (ai-backend-info (ai-backend-ref "Fixture fill")) 'adapter)
-                                  (member "Fixture fill" (ai-backends)))`), '(llama-infill #f)');
+  assert.equal(await form(`(assq-ref (ai-backend-info (ai-backend-ref "Fixture fill")) 'adapter)`), 'llama-infill');
 });
 
 test('multiline ghost precedes the untouched suffix; accept word, type a match, accept line and accept the rest', { timeout: 10000 }, async ({ signal }) => {
@@ -212,14 +206,14 @@ test('suppression, deny rules, and the acceptance veto do not disclose or edit; 
   const count = received.length;
   const result = await sync.call({ form: `(guard (e (else (condition/report-string e)))
     (job-wait (ai-inline-trigger! ai-inline-controller)))`, buf: b });
-  assert.match(String(result.value), /denied by backend rules/);
+  assert.match(String(result.value), /file rules of Fixture fill/);
   assert.equal(received.length, count);
 });
 
-test('a cut stream clears the ghost; a Scheme ghost destination displays without editing', { timeout: 10000 }, async ({ signal }) => {
+test('a cut stream clears the ghost and edits nothing', { timeout: 10000 }, async ({ signal }) => {
   await configure();
   const b = await visit('driver.txt', 'left RIGHT', 4);
-  let incoming = arrival.promise;
+  const incoming = arrival.promise;
   await command('ai-inline-complete');
   const cut = await incoming;
   cut.response.write(sse(' transient'));
@@ -227,16 +221,4 @@ test('a cut stream clears the ghost; a Scheme ghost destination displays without
   cut.response.end();
   await line('left RIGHT', signal);
   assert.equal(b.text, 'left RIGHT');
-
-  incoming = arrival.promise;
-  const custom = sync.call({ buf: b, form: `(let ((dest (ai-destination 'ghost (ai-inline-point))))
-    (job-wait (ai-start "Custom ghost" (lambda (cancel)
-      (ai-collect (ai-complete "left" " RIGHT" '() ${backend()} '() cancel) dest)))))` });
-  const finished = await incoming;
-  finished.response.end(sse(' scheme', true));
-  const reply = await custom;
-  assert.equal(reply.error, undefined, JSON.stringify(reply.error));
-  await line('left scheme RIGHT', signal);
-  assert.equal(b.text, 'left RIGHT');
-  await command('ai-inline-dismiss');
 });

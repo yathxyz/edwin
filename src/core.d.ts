@@ -1690,11 +1690,10 @@ interface EdHooks {
   localAi?: {
     call(cmd: string, args: unknown[], buffer?: EdBuffer): Promise<{ value?: unknown; error?: { report: string } }>;
     buffer(id: string): EdBuffer | null;
-    cancel(ticket: string, frame: EdFrame): void;
+    tell(message: { t: string; [field: string]: unknown }, frame: EdFrame): void;
     fileBuffer(buffer: EdBuffer): boolean;
     run(command: SchemeProcedure, args: SchemeValue[]): Promise<SchemeValue>;
   };
-  aiReview?: (kind: string, prompt: string, preview: string, cancel: EdPromptCancel) => Promise<{ review: true; approved: boolean }>;
   /* before the command NAME runs from the command loop with ARGS: when it saves buffers in format-on-save-mode,
      their formatting, giving what to say once the command is done (format.ts); else null */
   formatOnSave?: ((name: string, args: SchemeValue[], approved?: EdFormatSaveApproval) => Promise<() => void> | null) | null;
@@ -1923,6 +1922,12 @@ interface EdApi {
     reported(row: SchemeValue): { id: string; name: string } | false;
     /* what the owner knows of a list ROW's agent beyond the list */
     more(row: SchemeValue): Promise<unknown>;
+  };
+  /* AI requests of this frame (ai.ts), as sync.ts and the native owner reach them */
+  ai: {
+    onEvent(event: { ticket: number; kind: string }): void;
+    tellOwner(message: { t: string; [field: string]: unknown }, frame: EdFrame | null): void;
+    disconnected(): void;
   };
   aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
   aiRewritePreview(patch: string, name: string | undefined, review: boolean): { key(k: string): boolean; close(): void };
@@ -2480,7 +2485,9 @@ interface EdSyncApi {
   visit(id: string, display?: boolean, background?: boolean, options?: { existingOnly: true }): EdBuffer | null | Promise<EdBuffer | false>;
   close(id: string): unknown;
   shutdown(): void;
-  call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown; frame?: EdFrame | null; cancel?: EdPromptCancel }): Promise<EdServerReply>;
+  call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string | null; ctx?: unknown; frame?: EdFrame | null; cancel?: EdPromptCancel }): Promise<EdServerReply>;
+  /* Tell edwind something that has no answer; false when it is not connected. */
+  tell(message: { t: string; [field: string]: unknown }): boolean;
   waitForQueuedEdits(b: EdBuffer): boolean | Promise<boolean | 'timeout'>;
   /* FN is called on EV: 'state' with the new state, 'welcome' on receipt. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;

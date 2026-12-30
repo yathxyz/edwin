@@ -239,12 +239,12 @@ export class Models {
         } finally { void round.return(undefined!).catch(() => {}); }
         text = joinRounds(text, part);
         // Only the web sample protocol takes tab-supplied tool results. The
-        // editor's agent loop is ai-run-turn in Scheme.
+        // editor's tool loop is in ai.mts.
         if (!result.calls.length || rounds >= MAX_TOOL_ROUNDS)
           return { text, truncated: result.reason !== 'done', model: req.model, tier: req.tier };
         const results = [];
-        for (const call of result.calls) results.push({ id: call.callId, name: call.name, text: String(yield* hooks.toolG(call)), isError: false, source: null });
-        messages.push({ role: 'assistant', content: part, toolHistory: { text: part, blocks: result.toolBlocks!, results, bytes: 0 } });
+        for (const call of result.calls) results.push({ id: call.callId, name: call.name, text: String(yield* hooks.toolG(call)), isError: false });
+        messages.push({ role: 'assistant', content: part, toolHistory: { blocks: result.toolBlocks!, results } });
       }
     });
   }
@@ -411,7 +411,6 @@ export class Models {
     installAi(server, this);
     L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));
     L.evalText(fs.readFileSync(COMMANDS_FILE, 'utf8'));
-    L.evalText(fs.readFileSync(path.join(HERE, '..', 'scm', 'microagent.scm'), 'utf8'));
     if (!this.currentBackend()) L.set('ai-chat-backend', this.provider.preferred);
     this.log.info('models', { backends: [...this.backends.keys()], credentials: [...this.credentials.keys()], sample: this.status().sample, credentialsDirectory: !!credentialsDirectory() });
   }
