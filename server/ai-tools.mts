@@ -3,7 +3,7 @@ import { byteLength, control } from './ai-owner.mts';
 import type { AiOwner } from './ai-owner.mts';
 import { compileToolSchema, copyJson, isFieldType, isJsonObject, newJsonObject, ToolDataError, toolJsonScheme, toolSchemeJson } from './ai-tool-schema.mts';
 import type { Json, JsonObject } from './ai-tool-schema.mts';
-import type { EdBuffer, SchemeValue } from './main.mts';
+import type { SchemeValue } from './main.mts';
 import type { Backend, ToolSpec } from './models.mts';
 import type { SchemeGen } from './threads.mts';
 
@@ -13,8 +13,10 @@ type Tier = 'read' | 'write' | 'execute';
 export type Answer = 'yes' | 'no' | 'all';
 /* What one request lets its tools do. TOOLS are the names it offered; ALLOWED once the person said yes to all its calls. */
 export type ToolRequest = {
-  backend: Backend; tools: readonly string[]; buffers: ReadonlyMap<string, EdBuffer>; confirm: boolean | 'auto'; allowed: boolean;
+  backend: Backend; tools: readonly string[]; confirm: boolean | 'auto'; allowed: boolean;
   ask(call: { id: string; name: string }, preview: string): Gen<Answer>;
+  /* What the frame that sent the request does with one of its buffers. */
+  frame(op: string, args: object): Gen<unknown>;
   warn(text: string): void;
 };
 /* What a call would do: a preview, a look at whether that still holds once it was read, and the act itself. */

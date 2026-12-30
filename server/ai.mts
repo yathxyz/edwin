@@ -12,7 +12,7 @@ import type { AiClient, AiModels, AiOwner } from './ai-owner.mts';
 import { copyJson, isJsonObject } from './ai-tool-schema.mts';
 import { installAiTools } from './ai-tools.mts';
 import type { Answer, ToolRequest } from './ai-tools.mts';
-import type { EdBuffer, SchemeValue } from './main.mts';
+import type { SchemeValue } from './main.mts';
 import type { Backend, ModelRequest, RoundResult } from './models.mts';
 import { Aborted } from './scheme-values.mts';
 import type { SchemeGen } from './threads.mts';
@@ -20,8 +20,8 @@ import type { SchemeGen } from './threads.mts';
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
 export type Round = (beginReceive: () => Gen<void>) => Gen<RoundResult>;
 type Settings = { backend?: string; model?: string; system?: string; temperature?: number; 'max-tokens'?: number; effort?: string;
-  stream?: boolean; 'confirm-tools'?: boolean | 'auto'; resources?: string[] };
-type Question = { id: number; decision: PromiseWithResolvers<Answer> };
+  stream?: boolean; 'confirm-tools'?: boolean | 'auto' };
+type Question = { id: number; answer: PromiseWithResolvers<unknown> };
 type Request = { job: EdJob<SchemeValue>; question: Question | null };
 
 const MAX_JOBS = 32, ROUND_LIMIT = 'ai-tool-round-limit';
@@ -33,7 +33,6 @@ const SETTINGS: Record<keyof Settings, (v: unknown) => boolean> = {
   temperature: v => typeof v === 'number' && v >= 0 && v <= 2,
   'max-tokens': v => typeof v === 'number' && Number.isSafeInteger(v) && v > 0,
   stream: v => typeof v === 'boolean', 'confirm-tools': v => typeof v === 'boolean' || v === 'auto',
-  resources: v => Array.isArray(v) && v.every(text),
 };
 const record = (v: unknown): Record<string, unknown> => v && typeof v === 'object' ? v as Record<string, unknown> : {};
 
@@ -151,20 +150,24 @@ export function installAi(server: AiOwner, models: AiModels): void {
       waiting += delta;
       if (settings.stream !== false && (!timer || waiting.length >= TEXT_CHARS)) tick();
     };
-    const buffers = new Map<string, EdBuffer>();
-    for (const name of settings.resources ?? []) {
-      const b = Ed.getBuffer(name);
-      if (!b) throw error(`There is no buffer named ${name} on the editor owner`);
-      buffers.set(name, b);
-    }
-    const toolRequest: ToolRequest = { backend, tools: specs.map(s => s.name), buffers, confirm: settings['confirm-tools'] ?? 'auto', allowed: false,
+    /* Ask the frame, and wait. A request has one tool at work, so one question. */
+    const inquire = function* (kind: string, fields: object, why: string): Gen<unknown> {
+      const question: Question = { id: ++sequence, answer: Promise.withResolvers() };
+      request.question = question;
+      tell(kind, { id: question.id, ...fields });
+      try { return yield new S.Block(question.answer.promise, why); }
+      finally { request.question = null; }
+    };
+    const toolRequest: ToolRequest = { backend, tools: specs.map(s => s.name), confirm: settings['confirm-tools'] ?? 'auto', allowed: false,
       warn: warning => client.send({ t: 'msg', level: 'warn', text: warning }),
       *ask({ name }, preview) {
-        const question: Question = { id: ++sequence, decision: Promise.withResolvers() };
-        request.question = question;
-        tell('ask', { id: question.id, name, preview });
-        try { return (yield new S.Block(question.decision.promise, 'an answer about an AI tool')) as Answer; }
-        finally { request.question = null; }
+        const answer = yield* inquire('ask', { name, preview }, 'an answer about an AI tool');
+        return answer === 'yes' || answer === 'all' ? answer : 'no';
+      },
+      *frame(op, args) {
+        const { value, problem } = record(yield* inquire('buffers', { op, ...args }, 'a buffer of the frame'));
+        if (problem) throw error(String(problem));
+        return value;
       } };
     const job = start(`AI ${backend.name} ${model}`, true, function* () {
       tell('start', { backend: backend.name, model, recipient: server.recipient(backend.endpoint) ?? '' });
@@ -213,7 +216,7 @@ export function installAi(server: AiOwner, models: AiModels): void {
   server.onMessage('ai-cancel', (client, { ticket }) => { requests.get(client)?.get(ticket)?.job.cancel(); });
   server.onMessage('ai-answer', (client, { ticket, id, answer }) => {
     const question = requests.get(client)?.get(ticket)?.question;
-    if (question?.id === id) question!.decision.resolve(answer === 'yes' || answer === 'all' ? answer : 'no');
+    if (question?.id === id) question!.answer.resolve(answer);
   });
   server.onDisconnect(client => { for (const { job } of [...requests.get(client)?.values() ?? []]) job.cancel(); });
 

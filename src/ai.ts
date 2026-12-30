@@ -140,7 +140,7 @@ D('ai-backends', '', 'Names of the registered chat backends.', () => listOf([...
 /* ---------- requests ---------- */
 /* What the editor owner tells of a request: how it goes, or a tool that waits for an answer. */
 type AiEvent = { ticket: number; kind: string; [field: string]: unknown };
-type AiRequest = { ticket: number; procedure: SchemeProcedure; frame: EdFrame | null; queue: AiEvent[];
+type AiRequest = { ticket: number; procedure: SchemeProcedure; frame: EdFrame | null; queue: AiEvent[]; buffers: string[];
   question?: { id: unknown; name: string; preview: string; cancel: EdPromptCancel } };
 const requests = new Map<number, AiRequest>();
 let tickets = 0;
@@ -169,10 +169,38 @@ const symbols = ['kind', 'reason', 'outcome', 'name'];
 const eventAlist = ({ ticket, t, ...fields }: AiEvent) => listOf(Object.entries(fields).map(([key, value]) =>
   L.cons(intern(key), symbols.includes(key) ? intern(String(value)) : (value ?? false) as SchemeValue)));
 
+/* What the buffer tools of R do, here where the buffers are. The owner checks the file and asks the person. */
+function useBuffer(r: AiRequest, event: AiEvent): unknown {
+  const { op, name, limit, ver, start, old, text } = event;
+  const about = (b: EdBuffer) => ({ name: b.name, id: b.shared ? String(b.id) : null, file: b.file, ver: b.ver });
+  const open = r.buffers.map(name => Ed.getBuffer(name)).filter((b): b is EdBuffer => !!b && !b.fileFormat?.binary);
+  if (op === 'list') return open.map(about);
+  const b = open.find(b => b.name === name), found = String(old ?? '');
+  if (!b) return signal('user-error', 'That buffer is not one of those shared with this request');
+  if (op === 'read') return { ...about(b), text: b.rope.slice(0, Number(limit)) };
+  Ed.checkRO(b);
+  if (op === 'find') {
+    const at = found ? b.rope.indexOf(found) : b.pt;
+    if (at < 0 || found && b.rope.indexOf(found, at + 1) >= 0) return signal('user-error', 'The old text must occur exactly once');
+    return { ...about(b), start: at };
+  }
+  if (b.ver !== ver) return signal('user-error', 'The buffer changed after the change was shown');
+  const current = E.current;
+  E.current = b;
+  try { if (found !== text) Ed.undoTogether(b, event, () => Ed.replaceText(b, Number(start), Number(start) + found.length, String(text))); }
+  finally { E.current = current; }
+}
+
 /* Give R's procedure what has come, in order. One that fails ends its request, which it is then told as well.
    Why a request failed is said here, so that no procedure has to. */
 function deliver(r: AiRequest) {
   for (let event = r.queue.shift(); event; event = r.queue.shift()) {
+    if (event.kind === 'buffers') {
+      let answer;
+      try { answer = { value: useBuffer(r, event) }; } catch (e) { answer = { problem: Ed.errorText(e) }; }
+      tellOwner({ t: 'ai-answer', ticket: r.ticket, id: event.id, answer }, r.frame);
+      continue;
+    }
     try { L.apply(r.procedure, [eventAlist(event)]); }
     catch (e) {
       const message = Ed.errorText(e);
@@ -222,11 +250,14 @@ SETTINGS is an alist of any of backend, model, system, temperature, max-tokens, 
 TOOLS lists the names of tools made with ai-make-tool on the editor owner.
 An event is an alist with a kind: start (backend model recipient), text (text), tool-call (id name arguments), tool-result (id name outcome text), usage (input output) of one round, and last, once, stop (reason message), where reason is done, length, cancelled or error. The message of an error is also shown in the echo area of this frame. PROCEDURE cannot wait; if it fails, the request ends. It is not called before ai-send returns.`,
 ([messages, settings, tools, procedure]: SchemeValue[]) => {
-  const args = [fromScheme(messages), { ...fromScheme(settings) as object }, fromScheme(tools)];
-  const r: AiRequest = { ticket: ++tickets, procedure: L.toFn(procedure), frame: E.frame, queue: [] };
+  const { resources, ...given } = fromScheme(settings) as Record<string, unknown>, buffers = (resources ?? []) as string[];
+  const args = [fromScheme(messages), given, fromScheme(tools)];
+  const r: AiRequest = { ticket: ++tickets, procedure: L.toFn(procedure), frame: E.frame, queue: [], buffers };
   requests.set(r.ticket, r);
   const failed = (message: string) => onEvent({ ticket: r.ticket, kind: 'stop', reason: 'error', message });
-  if (JSON.stringify(args).length > EdOT.editWireBytes) failed('That is too much text for one AI request');
+  const missing = buffers.find(name => !Ed.getBuffer(name));
+  if (missing !== undefined) failed(`There is no buffer named ${missing}`);
+  else if (JSON.stringify(args).length > EdOT.editWireBytes) failed('That is too much text for one AI request');
   else askOwner('ai-send', [r.ticket, ...args]).catch(e => failed(Ed.errorText(e)));
   return r.ticket;
 });

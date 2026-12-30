@@ -319,7 +319,7 @@ test('a model that never stops asking for tools is ended by ai-tool-round-limit'
 
 test('the buffer tools reach the named buffers, show the change, and make only the change that was read', async () => {
   const file = note('target.txt', 'Before\n');
-  assert.equal((await ai.cli.open(file)).text, 'Before\n');
+  assert.equal((await ai.sync.open(file)).text, 'Before\n');
   const settings = `'((resources . ("${file}")))`, text = () => ai.owner(`(with-current-buffer "${file}" (buffer-string))`);
   for (const action of ['no', 'stale', 'yes']) {
     const arrived = ai.provider.next(), r = ai.send(said('Change it'), settings, "'(read_buffer edit_buffer)");
@@ -332,21 +332,39 @@ test('the buffer tools reach the named buffers, show the change, and make only t
     await r.until('tool-call', 3);
     const shown = await review(action === 'no' ? 'no' : 'yes', async () => {
       assert.equal(await text(), '"Before\\n"');
-      if (action === 'stale') await ai.owner(`(with-current-buffer "${file}" (goto-char (point-max)) (insert "!") (delete-region (- (point-max) 1) (point-max)))`);
+      if (action === 'stale') await ai.owner(`(with-current-buffer "${file}" (goto-char (point-max)) (insert "!"))`);
     });
     assert.match(shown, /target\.txt[\s\S]*-\s?Before[\s\S]*\+\s?After/);
     (await next).text('So').end();
     await r.until('stop');
     const told = r.events.filter(e => e.kind === 'tool-result').at(-1)!;
     assert.deepEqual([action, told.outcome], [action, { no: 'denied', stale: 'error', yes: 'ok' }[action]]);
-    assert.equal(await text(), action === 'yes' ? '"After\\n"' : '"Before\\n"');
+    assert.equal(await text(), { no: '"Before\\n"', stale: '"Before\\n!"', yes: '"After\\n"' }[action]);
+    if (action === 'stale') await ai.owner(`(with-current-buffer "${file}" (delete-region (- (point-max) 1) (point-max)))`);
   }
   assert.equal(fs.readFileSync(path.join(ai.dir.dirs.notes, file), 'utf8'), 'Before\n', 'the file is not saved');
 });
 
+test('the buffer tools work in a buffer that only the frame has, and each change is one undo step', async () => {
+  const b = ai.Ed.getBufferCreate('*mine*');
+  b.text = 'One and two'; ai.Ed.setWindowBuffer(b); ai.E.current = b; b.pt = 3;
+  let next = ai.provider.next();
+  const r = ai.send(said('Change it'), `'((resources . ("*mine*")) (confirm-tools . #f))`, "'(list_buffers read_buffer edit_buffer insert_text)");
+  const x = await next; next = ai.provider.next();
+  x.call('l', 'list_buffers').call('r', 'read_buffer', { name: '*mine*' }).call('e', 'edit_buffer', { name: '*mine*', old: 'two', new: 'three' })
+    .call('i', 'insert_text', { name: '*mine*', text: ',' }).call('n', 'edit_buffer', { name: '*mine*', old: 'n', new: 'm' }).end('tools');
+  (await next).end();
+  await r.until('stop');
+  assert.deepEqual(r.events.filter(e => e.kind === 'tool-result').map(e => [e.outcome, e.text]), [['ok', '*mine*'], ['ok', 'One and two'],
+    ['ok', 'Replaced 3 characters with 5.'], ['ok', 'Replaced 0 characters with 1.'], ['error', 'The old text must occur exactly once']]);
+  assert.equal(b.text, 'One, and three');
+  ai.frame('(undo)'); assert.equal(b.text, 'One and three');
+  ai.frame('(undo)'); assert.equal(b.text, 'One and two');
+});
+
 test('a tool does not read a file with secrets, nor one that the rules of the backend keep back', async () => {
   const names = [note('secrets.txt', 'Hidden one'), note('other.txt', 'Hidden two'), note('open.txt', 'Open')];
-  for (const name of names) assert.equal((await ai.cli.open(name)).error, null);
+  for (const name of names) assert.ok(await ai.sync.open(name));
   await ai.owner(`(ai-make-backend "Ruled" 'openai-chat :url "${ai.provider.origin}/openai" :models '("local-model")
     :file-rules '(((project . ${q(ai.dir.dirs.notes)}) (deny "other.txt"))))`);
   const arrived = ai.provider.next(), r = ai.send(said('Read'), `'((backend . "Ruled") (resources . (${names.map(name => q(name)).join(' ')})))`, "'(read_buffer)");
