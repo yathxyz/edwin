@@ -1060,8 +1060,6 @@ interface EdBuffer extends SchemeForeign {
   _balx?: unknown;
   /* brain.ts: the task being written in the buffer (second-brain-task-capture) */
   capture?: { journal?: BrainJournalDraft };
-  /* ai.ts */
-  _avail?: unknown;
 }
 interface EdBufferConstructor {
   new(name: string): EdBuffer;
@@ -1927,7 +1925,7 @@ interface EdApi {
     more(row: SchemeValue): Promise<unknown>;
   };
   aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
-  aiRewritePreview(patch: string, name?: string, review?: boolean): { key(k: string): boolean; close(): void };
+  aiRewritePreview(patch: string, name: string | undefined, review: boolean): { key(k: string): boolean; close(): void };
   /* the lexer's source, for the workers */
   LEX_SOURCE: string;
   /* the file store: the host's files, or its storage */
@@ -2788,7 +2786,6 @@ interface EdHostAsyncFiles {
 /* The Node host's job table for the worker threads (host-node.cts). */
 interface EdHostJobs {
   fns: Map<string, EdPoolJobFn>;
-  localOnly: Set<string>;
 }
 interface EdProgramResult {
   status: 'exited' | 'missing' | 'timeout' | 'cancelled' | 'error';
@@ -2847,7 +2844,6 @@ interface EdHost {
   /* open TARGET (a URL, or an absolute file name) in the desktop's application: null when it is on its way,
      else why not. CONFIRMED: the user said to open a file whose type is not on the allow-list */
   openUrl(target: string, confirmed: boolean): string | null;
-  onCspViolation(f?: unknown): void;
   idle(f: () => void): unknown;
   nextFrame(f: () => void): unknown;
   asyncFiles?: EdHostAsyncFiles;
@@ -3273,7 +3269,7 @@ declare var EdInline: {
 interface YasApi {
   keyAt(b: EdBuffer): SchemeValue[] | false;
 }
-/* stack.ts, markdown.ts and ai.ts export more for the tests; the core reads none of it. */
+/* stack.ts and markdown.ts export more for the tests; the core reads none of it. */
 interface EdModuleExports {
   [name: string]: unknown;
 }
@@ -3903,12 +3899,6 @@ interface EdGuiApi {
   withWidths(m: EdDisplayModel): EdDisplayModel;
 }
 
-/* The artifact runtime on claude.ai (ai.ts): present only inside an artifact; check typeof claude first. */
-interface EdClaudeRuntime {
-  use(capability: string): Promise<unknown>;
-  [field: string]: unknown;
-}
-
 /* ---------- globals ----------
    Set by the file named; read by the files after it in the load order (README: scheme runtime text
    editor-core editor-prims evil-core pool complete extras stack ai evil-ex markdown markdown-outline notes dired brain proc vc ot sync display,
@@ -3971,8 +3961,7 @@ declare var Stack: EdModuleExports & {
   projectFiles(scope: EdProjectScope, ctx: EdJobContext, publish: EdProjectPublish): Promise<EdProjectInventory>;
   displayPath(path: string): string;
 };
-/* ai.ts, markdown.ts, brain.ts */
-declare var EdAI: EdModuleExports;
+/* markdown.ts, brain.ts */
 declare var Notes: NotesApi;
 declare var Markdown: EdModuleExports & {
   MD: { gen: number };
@@ -3997,8 +3986,6 @@ declare var LspRpc: LspRpcApi;
 declare var EditorConfig: EditorConfigApi;
 /* ot.ts */
 declare var EdOT: EdOTApi;
-/* ai.ts reads it (also as window.claude) */
-declare var claude: EdClaudeRuntime;
 
 /* native: the shell's natives and shipped Scheme (natives.rs), prelude.ts's loop, the modules */
 declare var __n: EdNatives;

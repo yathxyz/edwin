@@ -296,7 +296,6 @@ globalThis.EdHost = {
     /* With noopener, open gives null whether or not the tab opened: a blocked popup is not seen here. */
     try { open(target, '_blank', 'noopener'); return null; } catch (e) { return `Could not open ${target}`; }
   },
-  onCspViolation(f: (ev: SecurityPolicyViolationEvent) => void) { doc.addEventListener('securitypolicyviolation', f); },
   idle: globalThis.requestIdleCallback as typeof requestIdleCallback | undefined ? f => requestIdleCallback(f, { timeout: 1000 }) : f => setTimeout(f, 50),
   nextFrame: f => requestAnimationFrame(f),
 };

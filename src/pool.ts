@@ -97,7 +97,7 @@ type PoolNodeHost = EdHost & { makeWorker(data: EdPoolWorkerData): EdPoolThread 
 interface PoolErr extends Error { kind?: string; irritants?: SchemeValue[] }
 type PoolStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 interface PoolPromise extends EdPoolPromise { versions?: PoolVersions }
-interface PoolJobDef { name: string; fn: EdPoolJobFn; src: string | null; depsSrc: string | null; localOnly: boolean }
+interface PoolJobDef { name: string; fn: EdPoolJobFn; src: string | null; depsSrc: string | null }
 interface PoolDef { value: unknown; enc: PoolEnc | null; data?: boolean }
 interface PoolSlot {
   k: number; w: EdPoolThread | null; url: string | null; ready: boolean; scheme: boolean; busy: PoolJob | null; gen: number;
@@ -486,9 +486,9 @@ codec.hooks.buffer = h => bufferById(h.id) || false;
 const hasScheme = !!(globalThis.schemeSource && globalThis.runtimeSource);
 const canWorkers = Ed.host.workers !== false && !!Ed.LEX_SOURCE && (nodeHost ? !!nodeHost.jobs
   : !!globalThis.ropeSource && (!!nativeHost || (typeof Worker === 'function' && typeof Blob === 'function')));
-const registry = new Map<string, PoolJobDef>();         // job name -> { name, fn, src, depsSrc, localOnly }
+const registry = new Map<string, PoolJobDef>();         // job name -> { name, fn, src, depsSrc }
 /* Every job of server/jobs.mts is known from the start: a server module runs its own without a define call. */
-if (nodeHost && nodeHost.jobs) for (const [name, fn] of nodeHost.jobs.fns) registry.set(name, { name, fn, src: null, depsSrc: null, localOnly: false });
+if (nodeHost && nodeHost.jobs) for (const [name, fn] of nodeHost.jobs.fns) registry.set(name, { name, fn, src: null, depsSrc: null });
 /* Node loads from files. The other hosts consume the same classic worker script. */
 let nativeSource: string | null = null;
 function makeWorker(s: PoolSlot): EdPoolThread | null {
@@ -957,13 +957,11 @@ function progress(job: PoolJob, x: unknown) {
 /* ---------- JS API ---------- */
 /* edwind (R15.3): a thread is the file server/worker.mts, which imports server/jobs.mts, so a job runs on a
    thread only under a name exported there; FN is then the main-thread version (what runs when the pool
-   is off). A name jobs.mts lists in LOCAL_ONLY (jobs the core's browser files define by source) runs on
-   the main thread. Any other name would need FN's source shipped to a thread: refused. */
+   is off). Any other name would need FN's source shipped to a thread: refused. */
 function defineNode(name: string, fn: EdPoolJobFn) {
   if (typeof fn !== 'function') throw new Error('EdPool.define(' + name + '): expected a function');
   const jobs = nodeHost!.jobs;
-  if (!jobs || jobs.localOnly.has(name)) { registry.set(name, { name, fn, src: null, depsSrc: null, localOnly: true }); return; }
-  if (jobs.fns.has(name)) { registry.set(name, { name, fn, src: null, depsSrc: null, localOnly: false }); return; }
+  if (!jobs || jobs.fns.has(name)) { registry.set(name, { name, fn, src: null, depsSrc: null }); return; }
   throw new Error('EdPool.define(' + name + '): a function is not shipped to a thread in edwind; export the job as ' + JSON.stringify(name) + ' from server/jobs.mts');
 }
 function define(name: string, fn: EdPoolJobFn, deps?: Function[]) {
@@ -979,7 +977,7 @@ function define(name: string, fn: EdPoolJobFn, deps?: Function[]) {
   }).join('\n');
   const bad = /\b(window|document|localStorage|Ed|E)\./.exec(src + '\n' + depsSrc);
   if (bad) throw new Error('EdPool.define(' + name + '): job code must not use page state (' + bad[0].slice(0, -1) + ')');
-  const def = { name, fn, src, depsSrc, localOnly: false };
+  const def = { name, fn, src, depsSrc };
   registry.set(name, def);
   invalidateUrls();
   nativeSource = null;
@@ -1018,8 +1016,8 @@ function startRun(name: string, args: unknown, opts?: EdPoolOpts) {
   const def = registry.get(name), bufs = new Set(opts.buffers || []);
   job.args = encodeArgs(args, bufs); job.buffers = bufs;
   if (!def) rejectJob(job, mkErr('job-error', 'no such job: ' + name));
-  else if (def.localOnly || !isOk()) {
-    if (def.localOnly || opts.fallback === 'local') runLocally(job, () => local(name, args, [...bufs]));
+  else if (!isOk()) {
+    if (opts.fallback === 'local') runLocally(job, () => local(name, args, [...bufs]));
     else rejectJob(job, mkErr('no-worker', 'no worker'));
   } else enqueue(job);
   return job;
@@ -1031,8 +1029,8 @@ function map(name: string, items: unknown[], opts?: EdPoolOpts) {
   const def = registry.get(name);
   if (!def) { rejectJob(outer, mkErr('job-error', 'no such job: ' + name)); return outer.promise; }
   const bufsFor = (it: unknown) => new Set(opts!.buffersFor ? opts!.buffersFor(it) : (opts!.buffers || []));
-  if (def.localOnly || !isOk()) {
-    if (def.localOnly || opts.fallback === 'local') runLocally(outer, () => items.map(it => local(name, it, [...bufsFor(it)], opts!.args)));
+  if (!isOk()) {
+    if (opts.fallback === 'local') runLocally(outer, () => items.map(it => local(name, it, [...bufsFor(it)], opts!.args)));
     else rejectJob(outer, mkErr('no-worker', 'no worker'));
     return outer.promise;
   }
@@ -1296,7 +1294,7 @@ function shipForm(x: SchemeValue, ren: Map<SchemeAlias, SchemeSym>): SchemeValue
 function mapList(x: SchemePair, f: (y: SchemeValue) => SchemeValue) { const out: SchemeValue[] = []; let c: SchemeValue = x; while (c instanceof Pair) { out.push(f(c.car)); c = c.cdr; } return listOf(out, c === NIL ? NIL : f(c)); }
 /* Which globals a fresh thread has its own version of that the main thread still uses: the values
    at load (after this file's own definitions) and whatever the shipped config (emacs.scm, evil.scm,
-   markdown.scm, ai.scm) defined over them, which is the editor's version of a name (newline, with-current-buffer).
+   markdown.scm) defined over them, which is the editor's version of a name (newline, with-current-buffer).
    A later redefinition (init.scm, the user) is shipped. */
 const RESTORED = {};                 // s.have value of a global given back its thread version
 const shippedOver = new Set<string>();       // globals a thread has that a job shipped a redefinition of

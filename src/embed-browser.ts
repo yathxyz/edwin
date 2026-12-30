@@ -71,7 +71,7 @@ function embedHost(box: HTMLElement): EdHost {
     },
     onSuspend() {}, whenLoaded(f) { f(); },
     clipboard: '', setClipboard(text) { this.clipboard = text; },
-    openUrl: () => 'Opening links is disabled in Edwin embeds', onCspViolation() {},
+    openUrl: () => 'Opening links is disabled in Edwin embeds',
     idle: f => win.setTimeout(f, 0), nextFrame: f => win.requestAnimationFrame(f),
   };
 }

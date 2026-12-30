@@ -10,7 +10,7 @@ import { installAiInline } from './ai-inline.mts';
 import type { InlineGhost } from './ai-inline.mts';
 import type { CapturedBuffer } from './ai-editor-tools.mts';
 import { MAX_PROMPT_BYTES, RoundDelta } from './ai-models.mts';
-import type { Backend, ChatMessage, InfillRequest, ModelRequest, RoundResult, ToolSpec, Usage } from './models.mts';
+import type { Backend, InfillRequest, ModelRequest, RoundResult, ToolSpec, Usage } from './models.mts';
 import { byteLength } from './ai-owner.mts';
 import type { AiClient, AiFrame, AiModels, AiOwner, AiThread, FileIdentity } from './ai-owner.mts';
 import type { BrainMemorySignal } from './ai-brain-memory.mts';
@@ -19,16 +19,6 @@ import type { SchemeGen } from './threads.mts';
 import type { EdBuffer, SchemeValue } from './main.mts';
 
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
-type DestinationMarker = { buffer: EdBuffer | null; pos: number | null; release(): void };
-type LegacyReviewOptions = { check?: () => void; progress?: (message: string) => void };
-type LegacyInput = { role: string; content: string; source?: SchemeValue };
-type LegacySendOptions = LegacyReviewOptions & { project?: SchemeValue };
-type Envelope = { requestId: number; messageCount: number; toolCount: number; sourceIds: string[] };
-type PreparedLegacy = { messages: ChatMessage[]; sourceIds: string[]; recheck(): void; scope: SchemeValue; envelope: Envelope };
-export interface AiBoundary {
-  prepareLegacy(owner: AiThread | null, backend: Backend, messages: readonly LegacyInput[], options?: LegacySendOptions): Gen<PreparedLegacy>;
-  finishLegacy(prepared: PreparedLegacy, reason: string, check?: () => void): Gen<void>;
-}
 type Snapshot = { buffer: EdBuffer; start: number; end: number; revision: number; text: string; file: string | null;
   identity: FileIdentity | null };
 type Destination = { kind: 'value' } | { kind: 'region'; snapshot: Snapshot } | { kind: 'ghost'; ghost: InlineGhost };
@@ -77,7 +67,7 @@ const MAX_JOBS = 32, MAX_SESSION_JOBS = 8, REVIEW_LIMIT = 16 * 1024;
 const TOOLS_LIMIT = 64, SCHEMA_LIMIT = 128 * 1024;
 const REQUEST_CANCEL = Object.freeze({ __print: () => '#<ai-cancel>' });
 
-export function installAi(server: AiOwner, models: AiModels): AiBoundary {
+export function installAi(server: AiOwner, models: AiModels): void {
   const { Ed, L, threads, files, isLoopback } = server, { S } = L;
   const current = new WeakMap<AiThread, JobState>();
   const lanes = new Map<unknown, Ticket[]>();
@@ -92,13 +82,6 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
   const alist = (rows: [string, SchemeValue][]): SchemeValue => S.listOf(rows.map(([k, v]) => S.cons(intern(k), v)));
   const error = (message: string) => new S.SchemeError('user-error', message, []);
   const alive = (buffer: EdBuffer) => Ed.E.buffers.includes(buffer);
-  const appendAt = (marker: DestinationMarker, text: string) => {
-    const { buffer, pos } = marker;
-    if (!buffer || pos === null || !alive(buffer) || !text) return;
-    const saved = buffer.pt;
-    Ed.replaceText(buffer, pos, pos, text);
-    buffer.pt = saved;
-  };
   const textName = (value: SchemeValue, who: string) => value instanceof S.Sym ? value.name : S.str(value, who);
   const cancelToken = () => Object.freeze(Object.create(REQUEST_CANCEL));
   const D = (name: string, args: string, doc: string, fn: (argv: SchemeValue[]) => SchemeValue, gen?: (argv: SchemeValue[]) => SchemeGen) => {
@@ -510,16 +493,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
   }
 
   function* approval(state: JobState, kind: RequestReview['kind'], preview: string): Gen<boolean> {
-    return yield* reviewRequest(state, { kind, preview });
-  }
-  function* reviewRequest(state: JobState, request: RequestReview): Gen<boolean> {
-    const yes = yield* reviewFor(state.frame, request, message => state.ctx.progress({ message }));
-    if (yes) state.reviewed = true;
-    return yes;
-  }
-  function* reviewFor(frame: AiFrame | null, request: RequestReview, progress?: (message: string) => void,
-      timeout?: number): Gen<boolean> {
-    const { kind, preview } = request;
+    const { frame } = state;
     const disclosure = kind === 'ai-disclosure';
     if (!frame || frame.closed || approvals.has(frame)) {
       if (disclosure) throw error('AI disclosure needs the live initiating frame without another pending review');
@@ -527,16 +501,17 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     }
     if (byteLength(preview) > (disclosure ? 128 * 1024 : REVIEW_LIMIT)) return false;
     const decision = Promise.withResolvers<boolean>();
-    const proposal: Approval & RequestReview = { ...request, decision, reviewer: null };
+    const proposal: Approval & RequestReview = { kind, preview, decision, reviewer: null };
     const cmd = disclosure ? 'ai-review-disclosure' : 'ai-review-tool';
     approvals.set(frame, proposal);
     const retired = frame.onClose(() => decision.resolve(false));
-    progress?.(`Awaiting M-x ${cmd}`);
+    state.ctx.progress({ message: `Awaiting M-x ${cmd}` });
     frame.client.send({ t: 'msg', frame: frame.id, level: 'info', text: `AI ${disclosure ? 'disclosure' : 'tool'} ready: M-x ${cmd}` });
-    const timer = timeout === undefined ? undefined : setTimeout(() => decision.resolve(false), timeout);
-    try { return (yield new S.Block(decision.promise, 'AI approval')) === true && !frame.closed; }
-    finally {
-      clearTimeout(timer);
+    try {
+      const yes = (yield new S.Block(decision.promise, 'AI approval')) === true && !frame.closed;
+      if (yes) state.reviewed = true;
+      return yes;
+    } finally {
       retired();
       approvals.delete(frame);
       if (proposal.reviewer?.ask) proposal.reviewer.interrupt(new S.SchemeError('quit', 'AI approval withdrawn', []));
@@ -635,11 +610,6 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     return start(S.str(label, 'ai-start'), token => S.applyG(fn, [token]), session);
   });
   D('ai-job-active?', 'job', 'Whether JOB is running, queued or waiting; #f means no job.', ([job]) => job !== false && L.call('job-status', [job]) === intern('running'));
-  D('%ai-destination-write', 'marker delta', 'Deliver a delta at an existing gptel destination marker.', ([marker, delta]) => {
-    if (!(marker instanceof Ed.Marker)) throw error('Expected a destination marker');
-    appendAt(marker, S.str(delta, '%ai-destination-write'));
-    return S.UNSPEC;
-  });
   D('%ai-withdraw-review', '', 'Withdraw an AI review when its target buffer closes.', () => {
     reviews.get(Ed.E.current)?.decision.resolve(false);
     return S.UNSPEC;
@@ -675,36 +645,6 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     snapshots.set(snapshot, { buffer, start, end, revision, text, file, identity });
     return snapshot;
   }
-  const boundary: AiBoundary = {
-    *prepareLegacy(owner, backend, messages, options = {}) {
-      let project = options.project ?? false;
-      const check = () => {
-        options.check?.();
-        if (owner?.frame?.closed) throw error('The initiating editor frame closed');
-      };
-      const inputs = messages.map(({ role, content, source }) => {
-        const snap = source ? snapshots.get(source) : undefined;
-        if (snap) {
-          if (snap.text !== content) throw error('AI prompt differs from its buffer snapshot');
-          if (project === false && options.project === undefined && snap.identity && !isLoopback(backend.endpoint))
-            project = context.legacyProject(backend, snap.identity.file);
-        }
-        return message(intern(role), content, source === undefined && role !== 'user' ? intern('ai-history-source') : source);
-      });
-      const scope = context.scope(backend, project, false);
-      const prepared = yield* context.prepare(S.listOf(inputs), S.NIL, scope, backend,
-        (source, historical) => snapshotSource(source, historical), check,
-        (recipient, files) => reviewFor(owner?.frame ?? null, { kind: 'ai-disclosure', preview: fileDisclosurePreview(recipient, files) }, options.progress, 60_000));
-      const envelope = { requestId: ++requestId, messageCount: prepared.messages.length,
-        toolCount: 0, sourceIds: prepared.sourceIds };
-      yield* context.transportBefore(scope, 'send', envelope, check);
-      prepared.recheck();
-      return { ...prepared, scope, envelope };
-    },
-    *finishLegacy(prepared, reason, check = () => {}) {
-      yield* context.transportAfter(prepared.scope, 'send', prepared.envelope, reason, check);
-    },
-  };
   D('ai-region', 'buffer start end', 'Snapshot a live BUFFER at one-based offsets [START, END).', ([buf, from, to]) =>
     region(Ed.toBuffer(buf), S.num(from, 'ai-region'), S.num(to, 'ai-region')));
   // Keep the same bounded JSON representation as live calls, including null,
@@ -753,7 +693,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
   });
   D('%ai-note-project', 'backend snapshot', 'Find the configured project for a remote file.', ([backend, source]) => {
     const b = models.backendNamed(backend, 'microagent'), file = snapshots.get(source)?.identity?.file;
-    return file && !isLoopback(b.endpoint) ? context.legacyProject(b, file) : false;
+    return file && !isLoopback(b.endpoint) ? context.ruleProject(b, file) : false;
   });
   D('%ai-note-commit', 'snapshot text plain?', 'Insert one finished turn at an unchanged snapshot and remember plain replies.', ([source, text, plain]) => {
     const snap = snapshots.get(source);
@@ -815,5 +755,4 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     } finally { proposal.decision.resolve(approved); }
     return approved;
   });
-  return boundary;
 }

@@ -111,7 +111,7 @@ test('no form and no frame request gets a credential\'s bytes', async () => {
     `(begin (find-file "leak.md") (buffer-string))`,
     `(credential "anthropic-api-key")`,
     `(credential "brain-key")`,
-    `(gptel-backend-info)`,
+    `(ai-backend-info "anthropic")`,
     `(model-backends)`,
   ];
   const out: string[] = [];

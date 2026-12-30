@@ -257,29 +257,3 @@ test('an asynchronous explicit coding applies only to the disk revision that was
     delete fs.diskState;
   }
 });
-
-test('a saved assistant chat is configured after its asynchronous native visit', async () => {
-  const files = host.files as typeof host.files & { readForVisit?: ReadForVisit };
-  const opened = Promise.withResolvers<Snapshot>();
-  const reading = Promise.withResolvers<string>();
-  const directoryKey = 'gptel-chat-directory';
-  const directory = L.get(directoryKey);
-  L.set(directoryKey, '/async-chat/');
-  files.readForVisit = name => { reading.resolve(name); return opened.promise; };
-  try {
-    const read = Ed.readMini;
-    Ed.readMini = async () => 'async fixture';
-    const chat = Ed.callInteractively(L.intern('gptel-chat')).finally(() => { Ed.readMini = read; });
-    const name = await reading.promise;
-    assert.match(name, /async_fixture\.md$/);
-    const text = '# A saved chat\n\n## You\n\n';
-    opened.resolve({ rope: new Rope(text), format, revision: 'async-chat:1' });
-    const b = await chat;
-    assert.equal(E.win, b);
-    assert.equal(b.mode, 'markdown-mode');
-    assert.equal(b.pt, text.length);
-  } finally {
-    delete files.readForVisit;
-    L.set(directoryKey, directory);
-  }
-});

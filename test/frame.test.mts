@@ -2046,7 +2046,7 @@ test('presence: another writer\'s sel is recorded per buffer with a colour and l
 });
 
 test('writer labels: an agent is named by the agent field edwind attributes it with', () => {
-  assert.equal(sync.writerLabel({ kind: 'agent', agent: 'gptel:notes.md' }), 'gptel:notes.md');
+  assert.equal(sync.writerLabel({ kind: 'agent', agent: 'reviewer:notes.md' }), 'reviewer:notes.md');
   assert.equal(sync.writerLabel({ kind: 'agent' }), 'agent');
 });
 

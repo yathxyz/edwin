@@ -1,10 +1,10 @@
 /// <reference path="../src/ai-backends.d.ts" />
 // The model layer (spec §12, §14.3, R14.4–R14.7, R12.13–R12.14, R16.15, R16.19): edwind holds the provider
-// keys and runs every model call, for `sample` (a completion streamed to a web client, §12.2) and for gptel
-// in the server image (§12.3).
+// keys and runs every model call, for `sample` (a completion streamed to a web client, §12.2) and for the AI jobs
+// of the server image (server/ai.mts).
 //
 // This adapter imports edit.json `models` into the editor owner's shared backend registry (src/ai.ts).
-// scm/models.scm provides programmatic requests and scm/microagent-commands.scm provides the interactive commands.
+// scm/microagent-commands.scm provides the interactive commands.
 //
 // Credentials (R14.5–R14.7): `(credential NAME)` is an opaque handle for the file NAME in
 // $CREDENTIALS_DIRECTORY (systemd LoadCredential), bound to the origin of the backend it is configured for.
@@ -18,10 +18,8 @@
 // fails the request. Scheme code may call http-request on any URL without a credential.
 //
 // Threads: http-request and the model calls are generator primitives (yield S.Block while they wait), so
-// the image keeps sequencing edits meanwhile; a gptel stream runs on a background thread attributed to
-// {kind: "agent", agent: "gptel:<backend>"} (R12.9) and every chunk wait is a blocking point that lets its
-// edits out to every frame (R4.41). A `sample` runs on a background thread too, with JS callbacks that send
-// the stream to its web client.
+// the image keeps sequencing edits meanwhile; every chunk wait is a blocking point that lets edits out to every
+// frame (R4.41). A `sample` runs on a background thread, with JS callbacks that send the stream to its web client.
 //
 // Limits (§12.4): at most MAX_CONCURRENT model requests run at once (the rest queue), each
 // under a 10 min deadline, with the provider's rate-limit retry (3 attempts, exponential, retry-after
@@ -35,49 +33,38 @@ import https from 'node:https';
 import { fileURLToPath } from 'node:url';
 import { TextDecoder } from 'node:util';
 import { ProtoError } from './proto.mts';
-import { Aborted, jsonToScheme } from './threads.mts';
+import { Aborted } from './threads.mts';
 import type { LookupFunction } from 'node:net';
 import type { Server, Log, Lisp, SchemeValue, ModelsConfig } from './main.mts';
 import type { Client } from './session.mts';
 import type { WireMessage } from './proto.mts';
-import type { SchemeGen, Thread } from './threads.mts';
 import { installAi } from './ai-daemon.mts';
 import { piCatalog } from './pi-catalog.mts';
 import { Credential, piLoginChoices, Gate, INFILL_DEADLINE_MS, isChatBackend,
   isLoopbackHost, MAX_CONCURRENT, MAX_PROMPT_BYTES, MAX_TOOL_ROUNDS, ProviderModels,
   readCredentialSecret } from './ai-models.mts';
 import type { Backend, ChatBackend, ChatMessage, InfillBackend, InfillRequest, ModelHttpRequest, ModelHttpResponse,
-  ModelRequest, ModelSignal, RoundResult, ToolCallRequest, Usage } from './ai-models.mts';
+  ModelRequest, ModelSignal, RoundResult, ToolCallRequest } from './ai-models.mts';
 import { driveModelRoundG, modelSlotG } from './ai-model-slot.mts';
 import { installSchemeHttp } from './scheme-http.mts';
 import type { SchemeHttpHop } from './scheme-http.mts';
 
-export { CREDENTIAL_NAME, Credential, Gate, MAX_CONCURRENT, MAX_PROMPT_BYTES,
-  MAX_ROUND_CALLS, MAX_TOOL_ROUNDS, MAX_TOOL_VALUE_BYTES, REQUEST_DEADLINE_MS, RETRY_ATTEMPTS, RoundDelta,
-  validToolIdentifier } from './ai-models.mts';
-export type { Backend, ChatBackend, ChatMessage, ImageInput, InfillBackend, InfillRequest, ModelRequest,
-  RoundResult, Tiers, ToolCallRequest, ToolHistory, ToolHistoryBlock, ToolSpec, Usage } from './ai-models.mts';
+export { Credential, RoundDelta } from './ai-models.mts';
+export type { Backend, ChatMessage, InfillRequest, ModelRequest, RoundResult, ToolHistory, ToolHistoryBlock, ToolSpec,
+  Usage } from './ai-models.mts';
 
 /* The evaluator S of src, outside this program's types like the rest of L. */
 type Scheme = Lisp['S'];
 /* A generator primitive's body: yields S.Block while it waits, returns R. */
 type Gen<R> = Generator<SchemeValue, R, SchemeValue>;
 type PrimFn = (args: SchemeValue[]) => SchemeValue;
-type PrimGen = (args: SchemeValue[]) => SchemeGen;
 
-type LegacyRequest = {
-  request: ModelRequest;
-  messages: { role: string; content: string; source?: SchemeValue }[];
-  project?: SchemeValue;
-};
-/* The callbacks of completeG: onText(full) synchronous, onTextG(full) between chunks, toolG(call) the tool's result. */
+/* The callbacks of completeG: onText(full) synchronous, toolG(call) the tool's result. */
 export interface ModelHooks {
-  checkSend?: () => void;
-  onText?: (full: string) => void;
-  onTextG?: ((full: string) => SchemeGen) | null;
-  toolG?: (call: ToolCallRequest) => Gen<string>;
+  onText: (full: string) => void;
+  toolG: (call: ToolCallRequest) => Gen<string>;
 }
-export interface ModelResult { text: string; truncated: boolean; model: string | null; tier: string; usage: Usage; rounds: number }
+export interface ModelResult { text: string; truncated: boolean; model: string | null; tier: string }
 /* A sample being streamed to a web client (§12.2). */
 export interface ToolAnswer { error?: string; result?: unknown }
 export interface SampleStream {
@@ -101,7 +88,6 @@ const readCredentialFile = (name: string): string | null => {
   return dir ? fs.readFileSync(path.join(dir, name), 'utf8') : null;
 };
 export const readSecret = (c: Credential): string | null => readCredentialSecret(c.name, readCredentialFile);
-export const originOf = (url: string): string | null => { try { return new URL(String(url)).origin; } catch (e) { return null; } };
 export const isLoopback = (url: string): boolean => { try { return isLoopbackHost(new URL(String(url)).hostname); } catch { return false; } };
 const loopbackLookup: LookupFunction = (hostname, options, callback) => {
   lookup(hostname, { ...options, all: true }, (err, addresses) => {
@@ -212,14 +198,14 @@ export class Models {
   /* ---------- configuration (R12.3, §15.2) ---------- */
   /* R12.4: a backend is usable with a readable credential, or with none on a loopback origin (a local server). */
   usable(b: Backend | null | undefined): boolean { return this.provider.usable(b); }
-  backendNamed(x: SchemeValue, who = 'gptel'): ChatBackend {
+  backendNamed(x: SchemeValue, who?: string): ChatBackend {
     return this.provider.backendNamed(x instanceof this.S.Sym ? x.name : x, who, v => this.S.write(v));
   }
   infillBackend(x: SchemeValue): InfillBackend { return this.provider.infillBackend(x instanceof this.S.Sym ? x.name : x); }
   chatBackends(): IterableIterator<ChatBackend> { return this.provider.chatBackends(); }
   currentBackend(): ChatBackend | null {
     let nm: string | null = null;
-    try { const v = this.L.get('gptel-backend'); nm = v instanceof this.S.Sym ? v.name : typeof v === 'string' ? v : null; } catch (e) { /* unbound */ }
+    try { const v = this.L.get('ai-chat-backend'); nm = v instanceof this.S.Sym ? v.name : typeof v === 'string' ? v : null; } catch (e) { /* unbound */ }
     const preferred = nm ? this.backends.get(nm) : undefined;
     return preferred && isChatBackend(preferred) ? preferred : null;
   }
@@ -233,20 +219,18 @@ export class Models {
     return { sample: on, models: on ? { ...b!.tiers } : {}, modelRequests: this.gate.busy, modelQueued: this.gate.queued };
   }
 
-  /* ---------- one model request (shared by sample and gptel) ---------- */
+  /* ---------- the rounds of a sample ---------- */
   /* REQ: {model, tier, system, messages: [{role, content, images?}], tools: [{name, description, inputSchema}],
-     maxTokens, effort, temperature}. HOOKS: onText(full) (synchronous), onTextG(full) (a generator run
-     between chunks, for Scheme callbacks) and toolG({callId, name, input}) (a generator returning the result
-     string). Returns {text, truncated, model, tier, usage: {input, output}, rounds}. */
+     maxTokens, effort, temperature}. HOOKS: onText(full) (synchronous) and toolG({callId, name, input}) (a
+     generator returning the result string). Returns {text, truncated, model, tier}. */
   *completeG(b: ChatBackend, req: ModelRequest, hooks: ModelHooks): Gen<ModelResult> {
     const self = this, abort = new AbortController();
     return yield* modelSlotG(this.S, this.gate, error => abort.abort(error), function* (deadline) {
-      const usage = { input: 0, output: 0 };
       const messages = req.messages.slice();
       let text = '';
       for (let rounds = 1; ; rounds++) {
         const round = self.provider.singleRound(b, { ...req, messages }, {
-          signal: abort.signal, deadline, checkSend: hooks.checkSend ?? (() => {}),
+          signal: abort.signal, deadline, checkSend() {},
         });
         let part = '', result: RoundResult;
         try {
@@ -256,16 +240,14 @@ export class Models {
             if (typeof step.value === 'symbol') continue;
             part += step.value.text;
             const full = joinRounds(text, part);
-            hooks.onText?.(full);
-            if (hooks.onTextG) yield* hooks.onTextG(full);
+            hooks.onText(full);
           }
         } finally { void round.return(undefined!).catch(() => {}); }
         text = joinRounds(text, part);
-        usage.input += result.usage?.input ?? 0; usage.output += result.usage?.output ?? 0;
         // Only the web sample protocol takes tab-supplied tool results. The
         // editor's agent loop is ai-run-turn in Scheme.
-        if (!result.calls.length || !hooks.toolG || rounds >= MAX_TOOL_ROUNDS)
-          return { text, truncated: result.reason !== 'done', model: req.model, tier: req.tier, usage, rounds };
+        if (!result.calls.length || rounds >= MAX_TOOL_ROUNDS)
+          return { text, truncated: result.reason !== 'done', model: req.model, tier: req.tier };
         const results = [];
         for (const call of result.calls) results.push({ id: call.callId, name: call.name, text: String(yield* hooks.toolG(call)), isError: false, source: null });
         messages.push({ role: 'assistant', content: part, toolHistory: { text: part, blocks: result.toolBlocks!, results, bytes: 0 } });
@@ -418,47 +400,9 @@ export class Models {
   }
   limits() { return { maxPromptBytes: MAX_PROMPT_BYTES, images: !!this.currentBackend(), tools: true }; }
 
-  /* ---------- Scheme (models.scm builds on these) ---------- */
-  /* Scheme may attach an ai-region snapshot to a prompt or individual message and name a project root. */
-  requestOf(b: Backend, alist: SchemeValue, who: string): LegacyRequest {
-    const S = this.S;
-    const o: Record<string, SchemeValue> = Object.create(null);
-    for (const p of S.arr(alist)) {
-      if (!(p instanceof S.Pair) || !(p.car instanceof S.Sym))
-        throw new S.SchemeError('wrong-type-argument', `${who}: a request is an alist with symbol keys`, []);
-      o[p.car.name] = p.cdr;
-    }
-    const strOrNull = (v: SchemeValue): string | null => v === undefined || v === false ? null : v instanceof S.Sym ? v.name : typeof v === 'string' ? v : null;
-    const messages: LegacyRequest['messages'] = [];
-    if (typeof o.prompt === 'string') messages.push({ role: 'user', content: o.prompt, source: o.source });
-    else if (o.source !== undefined && o.source !== false)
-      throw new S.SchemeError('user-error', `${who}: put the source inside each structured message`, []);
-    if (o.messages !== undefined && o.messages !== false) {
-      for (const m of S.arr(o.messages)) {
-        const mo: Record<string, SchemeValue> = Object.create(null);
-        for (const p of S.arr(m)) if (p instanceof S.Pair && p.car instanceof S.Sym) mo[p.car.name] = p.cdr;
-        const role = strOrNull(mo.role), content = typeof mo.content === 'string' ? mo.content : null;
-        if ((role !== 'user' && role !== 'system' && role !== 'assistant') || content === null)
-          throw new S.SchemeError('user-error', `${who}: each message needs a valid role and text content`, []);
-        messages.push({ role, content, source: mo.source });
-      }
-    }
-    if (!messages.length) throw new S.SchemeError('user-error', `${who}: nothing to send`, []);
-    const { model, tier } = this.resolve(b, strOrNull(o.tier), strOrNull(o.model));
-    if (typeof o.system === 'string' && o.system) messages.push({ role: 'system', content: o.system });
-    const req: ModelRequest = { model, tier, messages: [], tools: [] };
-    if (typeof o['max-tokens'] === 'number') req.maxTokens = o['max-tokens'];
-    if (typeof o.temperature === 'number') req.temperature = o.temperature;
-    const effort = strOrNull(o.effort); if (effort) req.effort = effort;
-    return { request: req, messages, project: o.project };
-  }
-  resultAlist(r: ModelResult): SchemeValue {
-    return jsonToScheme(this.S, { text: r.text, truncated: r.truncated, model: r.model, tier: r.tier, 'input-tokens': r.usage.input, 'output-tokens': r.usage.output, rounds: r.rounds });
-  }
-
   /* ---------- install ---------- */
   install() {
-    const { server, L, S } = this;
+    const { server, L } = this;
     this.catalog.useHost(this.provider.host);
     this.provider.configure(this.cfg);
     server.statusProviders.push(() => this.status());
@@ -472,32 +416,21 @@ export class Models {
     server.defineCommand('model-backends', () => ({ value: Array.from(this.chatBackends(), b => this.backendInfo(b)) }));
     this.definePrimitives();
     installAi(server, this);
-    L.defvar('gptel-tiers', jsonToScheme(S, this.backends.get(this.provider.preferred || '')?.tiers || {}), 'Alist of tier name to model for the default backend (R12.6).');
-    L.defvar('gptel-backend', this.provider.preferred, 'Name of the backend gptel uses.');
     L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));
     L.evalText(fs.readFileSync(COMMANDS_FILE, 'utf8'));
     L.evalText(fs.readFileSync(path.join(HERE, '..', 'scm', 'microagent.scm'), 'utf8'));
-    /* The frame-side default names no server backend: point gptel at the configured one (R12.3). */
-    const cur = L.get('gptel-backend');
-    const selected = this.backends.get(cur instanceof S.Sym ? cur.name : String(cur));
-    if (!selected || !isChatBackend(selected)) L.set('gptel-backend', this.provider.preferred);
+    if (!this.currentBackend()) L.set('ai-chat-backend', this.provider.preferred);
     this.log.info('models', { backends: [...this.backends.keys()], credentials: [...this.credentials.keys()], sample: this.status().sample, credentialsDirectory: !!credentialsDirectory() });
   }
   definePrimitives() {
-    const { server, L, S } = this, self = this;
-    const D = (nm: string, args: string, doc: string, fn: PrimFn, gen?: PrimGen) => { const f = L.D(nm, args, doc, fn); f.where = 'server'; if (gen) f.gen = gen; return f; };
-    const blocking = (nm: string, args: string, doc: string, gen: PrimGen) => D(nm, args, doc, () => { throw new S.SchemeError('cannot-block', `${nm}: cannot wait here`, []); }, gen);
+    const { L, S } = this;
+    const D = (nm: string, args: string, doc: string, fn: PrimFn) => { L.D(nm, args, doc, fn).where = 'server'; };
     installSchemeHttp(L, this.provider, {
       parseUrl: s => new URL(s), byteLength: Buffer.byteLength, readCredential: readCredentialFile,
       cancellation: () => new AbortController(),
       open: async r => openNodeHttp(r, new URL(r.url), new TextDecoder('utf-8', { ignoreBOM: true })),
     }, 'server');
 
-    /* Legacy daemon selection and status; constructor and registry are shared with the frame. */
-    D('gptel-backends', '', 'Names of the defined chat backends.', () => S.listOf(Array.from(this.chatBackends(), b => b.name)));
-    D('gptel-backend?', 'x', '#t if X is a chat backend.', ([x]) => this.catalog.is(x) && isChatBackend(x));
-    D('%backend', 'name-or-backend', 'The backend named NAME, or a user-error.', ([x]) => this.backendNamed(x));
-    D('%backend-info', 'name-or-backend', 'An alist describing the backend: name kind url origin credential (its name) models tiers usable.', ([x]) => jsonToScheme(S, this.backendInfo(this.backendNamed(x))));
     D('%backend-usable?', 'name-or-backend', '#t when the backend can be used now (R12.4).', ([x]) => this.usable(this.backendNamed(x)));
     D('%pi-refresh', '', 'Read newly connected Pi accounts.', () => { this.provider.discoverPi(); return false; });
     D('%pi-logins', '', 'Pi sign-in methods.', () => S.listOf(piLoginChoices(piCatalog)));
@@ -506,98 +439,7 @@ export class Models {
       if (!name) throw new S.SchemeError('user-error', 'Sign in on the daemon host with edwin -nw -f microagent-login, then pick Model here.', []);
       return name;
     });
-    D('%current-backend', '', 'The backend gptel-backend names, or the default.', () => this.currentBackend() || false);
-
-    const jobs: EdJobs = server.Ed.jobs;
-    const runningGptel = (owner: unknown) => jobs.list().find(j => j.kind === 'ai' && j.name.startsWith('gptel ') && j.state === 'running' && j.owner === owner);
-    D('%gptel-running?', 'buffer', '#t while a gptel request is running in BUFFER.', ([b]) => !!runningGptel(b));
-    D('%gptel-abort', 'buffer', 'Cancel the gptel request running in BUFFER, if any.', ([b]) => {
-      const job = runningGptel(b);
-      if (!job) return false;
-      job.cancel(); return true;
-    });
-
-    function gptelThread(b: ChatBackend, pending: LegacyRequest, owner: EdJobOwner, marker: SchemeValue,
-        cb: SchemeValue, done: SchemeValue, fail: SchemeValue, foreground = false) {
-      const principal = server.threads.current, boundary = server.aiBoundary;
-      const label = `gptel ${b.name}`;
-      let context: EdJobContext, failure: { error: unknown } | null = null;
-      const thread = server.threads.spawn(function* () {
-        let size = 0;
-        try {
-          const check = () => {
-            context.throwIfCancelled();
-            if (self.backends.get(b.name) !== b) throw new S.SchemeError('user-error', 'AI backend changed before sending', []);
-          };
-          const prepared = yield* boundary.prepareLegacy(principal, b, pending.messages, {
-            project: pending.project, check, progress: message => context.progress({ message }),
-          });
-          const req = pending.request;
-          req.messages = prepared.messages;
-          let r: ModelResult;
-          try {
-            r = yield* self.completeG(b, req, {
-              checkSend() { check(); prepared.recheck(); },
-              onText(full) { context.write(full.slice(size)); size = full.length; context.progress({ message: 'Writing' }); },
-              onTextG: cb ? function* (text) { yield* S.applyG(cb, [text]); } : null,
-            });
-          } catch (e) {
-            if (!(e instanceof S.Unwind || e instanceof S.Interrupt || e instanceof Aborted) && !context.cancelled)
-              yield* boundary.finishLegacy(prepared, 'error', check);
-            throw e;
-          }
-          yield* boundary.finishLegacy(prepared, r.truncated ? 'length' : 'done', check);
-          const result = self.resultAlist(r);
-          if (done) yield* tellG(server, principal, S.applyG(done, [result]));
-          return foreground ? result : r.text;
-        } catch (e) {
-          if (e instanceof S.Unwind || e instanceof S.Interrupt || e instanceof Aborted) throw e;
-          const error = e instanceof S.SchemeError ? e : new S.SchemeError('error', 'AI request failed', []);
-          failure = { error };
-          if (fail) yield* tellG(server, principal, S.applyG(fail, [error]));
-          return false;
-        }
-      }, { kind: 'background', name: label, buffer: typeof owner === 'string' ? null : owner, by: { kind: 'agent', agent: `gptel:${b.name}` }, debugOnError: false });
-      const job = jobs.start({
-        name: label, owner, foreground, kind: 'ai', quiet: !foreground && !!fail,
-        placeholder: marker ? { buffer: marker.buffer, position: () => marker.pos ?? 0 } : undefined,
-      }, ctx => {
-        context = ctx;
-        ctx.progress({ message: 'Thinking' });
-        ctx.onCancel(() => { thread.kill(); return thread.done.then(() => {}, () => {}); });
-        return thread.done.then(value => {
-          if (failure) throw failure.error;
-          return value;
-        }, e => {
-          if (e instanceof Aborted) job.cancel();
-          throw e;
-        });
-      });
-      // The Scheme API still returns its thread. A job cancelled before launch must stop it too.
-      void job.promise.catch(() => { if (job.state === 'cancelled') thread.kill(); });
-      if (marker) void thread.done.then(() => marker.release(), () => marker.release());
-      return { thread, job };
-    }
-
-    /* A synchronous Scheme caller waits on a tracked request; its own interruption leaves the request. */
-    blocking('%model-request', 'backend request [on-text]', 'Run a guarded request; optional source and project tie edited text to an ai-region snapshot. Wait for the result alist.',
-      function* ([bx, alist, onText]: SchemeValue[]) {
-        const b = self.requireUsable(self.backendNamed(bx, 'gptel'), 'gptel');
-        const req = self.requestOf(b, alist, 'gptel');
-        const cb = onText === undefined || onText === false ? null : S.proc(onText, '%model-request');
-        const { job } = gptelThread(b, req, server.Ed.E.current, null, cb, null, null, true);
-        return yield new S.Block(job.promise, 'a model answer');
-      });
-    /* The same on a new background thread attributed to the agent gptel:<backend> (R12.9); returns the thread. */
-    D('%model-stream', 'backend request on-text on-done on-error [marker]', 'Start a tracked REQUEST on a background thread attributed to "gptel:<backend>". Optional MARKER follows the insert point. Return the producer thread.', ([bx, alist, onText, onDone, onError, marker]: SchemeValue[]) => {
-      const b = self.requireUsable(self.backendNamed(bx, 'gptel'), 'gptel');
-      const req = self.requestOf(b, alist, 'gptel');
-      const cb = onText === undefined || onText === false ? null : S.proc(onText, '%model-stream');
-      const done = onDone === undefined || onDone === false ? null : S.proc(onDone, '%model-stream');
-      const fail = onError === undefined || onError === false ? null : S.proc(onError, '%model-stream');
-      if (marker && !(marker instanceof server.Ed.Marker)) throw S.typeErr('marker', marker, '%model-stream');
-      return gptelThread(b, req, marker?.buffer || null, marker, cb, done, fail).thread;
-    });
+    D('%current-backend', '', 'The backend ai-chat-backend names, or #f.', () => this.currentBackend() || false);
   }
   shutdown() {
     this.stopped = true;
@@ -607,13 +449,6 @@ export class Models {
     }
     this.streams.clear();
   }
-}
-/** Run BODY, a callback on a background thread, and show the message it leaves in the frame that ASKED. */
-export function* tellG(server: Server, asked: Thread | null, body: SchemeGen): Gen<void> {
-  const { E } = server.Ed;
-  E.echo = '';
-  yield* body;
-  if (E.echo && asked?.client) asked.client.send({ t: 'msg', frame: asked.frame?.id, level: 'info', text: E.echo });
 }
 const joinRounds = (a: string, b: string) => (a && b ? a + '\n\n' + b : a || b || '');
 

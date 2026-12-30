@@ -4617,7 +4617,7 @@ D('frame-text-size', '[PIXELS]', 'Read #(CURRENT BASELINE) logical pixels in the
 CMD('ignore', '', '', 'Do nothing.', () => false);
 D('frame-released-key', '', 'Key the frame releases to the containing application.', () => E.leaderKey);
 
-/* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
+/* ---------- configuration files: emacs.scm, evil.scm and init.scm ---------- */
 /* "lazy" keeps shipped config out of the buffer list. "after-snapshot" too, and a host that defers the
    user's init loads it with Ed.loadDeferredConfig, once its own part is in place. Markdown loads its main
    mode on first use. */
@@ -4631,7 +4631,7 @@ const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance
   ['worktree-status.scm', 'after-snapshot'], ['worktree-jj.scm', 'after-snapshot'], ['worktree-history.scm', 'after-snapshot'], ['vc-write.scm', 'after-snapshot'], ['worktree-git.scm', 'after-snapshot'], ['vc-conflict.scm', 'after-snapshot'],
   ['buffer-lifecycle.scm', 'after-snapshot'], ['lifecycle-buffers.scm', 'after-snapshot'],
   ['lifecycle-save.scm', 'after-snapshot'], ['lifecycle-revert.scm', 'after-snapshot'], ['save-place.scm', 'lazy'],
-  ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['ai-commands.scm', 'after-snapshot'], ['debug.scm', 'after-snapshot'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
+  ['lispy.scm', 'after-snapshot'], ['debug.scm', 'after-snapshot'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const bootErrors: string[] = Ed.bootErrors = [];
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';

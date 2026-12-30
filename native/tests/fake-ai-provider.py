@@ -201,7 +201,7 @@ def main():
             init.write(
                 f'''(set! edwin-start-screen #f)
 (set! corfu-auto #f)
-(set! gptel-backend "openai")
+(set! ai-chat-backend "openai")
 (set! ai-inline-controller
   (ai-inline
     (ai-register-backend!

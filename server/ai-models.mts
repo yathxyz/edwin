@@ -237,7 +237,6 @@ export class ProviderModels {
   preferred: string | false = false;
   readonly credentials = new Map<string, string>();
   readonly backends: ReadonlyMap<string, Backend>;
-  readonly headers = new WeakMap<EdAIBackend, Record<string, string>>();
   private readonly registered = new WeakSet<EdAIBackend>();
 
   private readonly platform: ModelsPlatform;
@@ -253,12 +252,11 @@ export class ProviderModels {
   isLoopback(url: string): boolean { try { return isLoopbackHost(this.platform.parseUrl(url)?.hostname ?? ''); } catch { return false; } }
   private readSecret(c: Credential): string | null { return readCredentialSecret(c.name, name => this.platform.readCredential(name)); }
   readonly host: EdAIBackendHost = {
-    credential: (value, legacy) => {
+    credential: value => {
       if (value === false || value instanceof Credential) return value;
-      if (legacy && typeof value === 'string') return this.error('user-error', ':key takes a (credential NAME) handle, never a string (R12.2)');
       return this.error('wrong-type-argument', 'expected a (credential NAME) handle or #f');
     },
-    bind: (b, options) => {
+    bind: b => {
       if (!isChatBackend(b) && b.adapter !== 'llama-infill') return this.error('user-error', `ai-register-backend!: adapter ${b.adapter} is not available on this editor owner`);
       const url = this.checkUrl(b.endpoint, 'ai-register-backend!');
       if (b.adapter === 'llama-infill' && !isLoopbackHost(url.hostname))
@@ -267,7 +265,6 @@ export class ProviderModels {
       if (cred !== false && !(cred instanceof Credential)) return this.error('wrong-type-argument', 'expected a (credential NAME) handle or #f');
       if (cred && cred.origin !== url.origin)
         return this.error('credential-origin', `${cred.__print()} is bound to ${cred.origin}, not ${url.origin}`, [cred]);
-      if (options.headers) this.headers.set(b, { ...options.headers });
       this.registered.add(b);
     },
   };
@@ -362,11 +359,11 @@ export class ProviderModels {
     if (b.credential) return this.error('user-error', `${who}: backend ${b.name} has no usable credential: ${b.credential.__print()} is not loaded (LoadCredential)`);
     return this.error('user-error', `${who}: backend ${b.name} at ${this.originOf(b.endpoint)} has no credential and is not local`);
   }
-  backendNamed(value: unknown, who = 'gptel', print: (value: unknown) => string = String): ChatBackend {
+  backendNamed(value: unknown, who = 'ai-chat', print: (value: unknown) => string = String): ChatBackend {
     const b = this.catalog.is(value) ? value : typeof value === 'string' ? this.backends.get(value) : undefined;
     if (b && isChatBackend(b)) return b;
     if (b) return this.error('user-error', `${who}: adapter ${b.adapter} is not a chat backend`);
-    return this.error('user-error', `${who}: no backend named ${typeof value === 'string' ? JSON.stringify(value) : print(value)} (gptel-backends lists them)`);
+    return this.error('user-error', `${who}: no backend named ${typeof value === 'string' ? JSON.stringify(value) : print(value)} (ai-backends lists them)`);
   }
   infillBackend(value: unknown): InfillBackend {
     const b = this.catalog.is(value) ? value : typeof value === 'string' ? this.backends.get(value) : undefined;
@@ -387,15 +384,9 @@ export class ProviderModels {
 
   private headersFor(b: Backend, u: ModelURL, who: string): Record<string, string> {
     const headers: Record<string, string> = Object.create(null);
-    for (const [name, v] of Object.entries(this.headers.get(b) ?? {})) {
-      const k = name.toLowerCase();
-      // Do not let extra headers change the checked authority, transport framing or content decoding.
-      if (!k.startsWith('proxy-') && !['host', 'content-length', 'transfer-encoding', 'connection', 'expect', 'upgrade', 'accept-encoding'].includes(k))
-        headers[k] = v;
-    }
     headers['content-type'] = 'application/json';
     headers.accept = 'text/event-stream';
-    if (b.adapter === 'anthropic') headers['anthropic-version'] ??= '2023-06-01';
+    if (b.adapter === 'anthropic') headers['anthropic-version'] = '2023-06-01';
     const cred = b.credential;
     if (cred) {
       if (u.origin !== cred.origin)

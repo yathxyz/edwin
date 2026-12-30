@@ -2872,8 +2872,7 @@ function bootFrame() {
   const notServer = L.D<SchemeProcedure>('%image-server?', '', '#f: this runtime is a frame (sync.js).', () => false); notServer.where = 'both';
   Ed.boot({ served: true, deferScratchMode: true });
   frameBooted = true;
-  /* Microagent commands are edwind's (scm/microagent-commands.scm): they replace the page's own (ai.ts), which a served frame
-     cannot use, having neither the artifact runtime nor a key in the browser (R12.2). */
+  /* The AI commands run on edwind; a page alone has none. */
   if (host.config('microagent-commands.scm') !== null) {
     try { L.evalText("(require 'microagent-commands)"); }
     catch (e) { const why = `Error in microagent-commands.scm: ${Ed.errorText(e)}`; Ed.bootErrors.push(why); Ed.message(why); }

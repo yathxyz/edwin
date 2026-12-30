@@ -3601,9 +3601,9 @@ fn standalone_backend_registration_selects_a_local_model() {
     t.keys(concat!(
         "(begin (ai-register-backend! (ai-backend \"Fixture\" 'openai-chat ",
         "\"http://127.0.0.1:8080/v1/chat/completions\" \"m\" #f '())) ",
-        "(set! gptel-backend \"Fixture\") ",
-        "(let ((info (gptel-backend-info))) ",
-        "  (and (assq-ref info 'usable) (equal? (assq-ref info 'models) '(\"m\")) (+ 1234 4567))))\r"
+        "(set! ai-chat-backend \"Fixture\") ",
+        "(let ((info (ai-backend-info \"Fixture\"))) ",
+        "  (and (%backend-usable? \"Fixture\") (equal? (assq-ref info 'models) '(\"m\")) (+ 1234 4567))))\r"
     ));
     // An evaluated number is a single syntax-colored segment, unlike a printed list.
     t.wait_for(from, b"5801");

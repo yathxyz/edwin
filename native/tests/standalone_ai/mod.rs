@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 const TURN: &str = r#"
 (define (fixture-turn session text tools options)
   (ai-start "Fixture turn" (lambda (cancel)
-    (ai-run-turn session (ai-message 'user text) tools (%backend "openai") options
+    (ai-run-turn session (ai-message 'user text) tools (ai-backend-ref "openai") options
                  (lambda (tool args scope) '(allow)) (ai-destination 'value #f) cancel)) session))
 "#;
 

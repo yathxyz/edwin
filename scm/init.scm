@@ -111,7 +111,7 @@
 ;; SPC, then the group letter, as in init-evil.el; pause after SPC to see
 ;; what comes next.  Edwin adds groups of its own where they do not
 ;; collide: w windows, t toggles, b buffers, f files, h help, m eval.
-;; second-brain, Markdown and gptel commands come from their shipped modules.  Normal and Visual state only, as
+;; second-brain, Markdown and AI commands come from their shipped modules.  Normal and Visual state only, as
 ;; general.el's :states; after an operator SPC is a motion again (d SPC).
 (evil-define-key '(normal visual) 'global
   ;; files and buffers
@@ -143,10 +143,6 @@
   "SPC g J" 'jj-log                  ; jj's log (vile-majutsu-status)
   "SPC g b" 'git-blame               ; the file's blame beside it (magit-blame)
   "SPC g t" 'git-timemachine         ; step through the file's revisions (git-timemachine)
-  "SPC g j" 'gptel-send
-  "SPC g l" 'gptel-preset-menu
-  "SPC g L" 'gptel-menu
-  "SPC g a" 'gptel                   ; agent-shell on the desktop
   "SPC c c" 'compile
   ;; notes: the documents of second-brain and the dailies (n r), its agenda (m a), a new task (o)
   "SPC n r f" 'second-brain-node-find
@@ -228,11 +224,6 @@
 ;; init.el binds it; M-g n steps through the rows, g r in *grep* runs it again.
 (global-set-key "M-s g" 'grep)
 
-;; C-c keys: i in Insert sends the buffer to the LLM; c in Normal state opens
-;; a chat (agent-shell on the desktop, gptel here, as SPC g a).
-(define-key evil-insert-state-map "C-c i" 'gptel-send)
-(define-key evil-normal-state-map "C-c c" 'gptel)
-
 ;;;; Snippets (yasnippet)
 
 ;; TAB after the key expands it; ${1:name} is asked for in the minibuffer,
@@ -242,20 +233,6 @@
 (define-snippet 'scheme-mode "scm" "(define (${1:name} ${2:args})\n  $0)" "procedure")
 ;; Scheme only, and a key no word starts with: el would take TAB from else.
 (define-snippet 'scheme-mode "defcmd" "(define-command (${1:name})\n  \"${2:doc}\"\n  (interactive)\n  $0)" "command")
-
-;;;; AI (gptel, from ai.scm)
-
-;; Keys are never written here: M-x gptel-set-api-key keeps them in this browser.
-;; (gptel-make-openai "OpenRouter"
-;;   :host "openrouter.ai" :endpoint "/api/v1/chat/completions" :key 'store
-;;   :models '("openrouter/auto" "openai/gpt-5.5"))
-;; (gptel-make-openai "Ollama"
-;;   :host "localhost:11434" :protocol "http" :endpoint "/v1/chat/completions" :key #f
-;;   :models '("qwen3:8b"))
-;; (gptel-make-anthropic "Anthropic" :key 'store :models '("claude-sonnet-5-5"))
-;; (gptel-make-mcp "yath.xyz" :server "yath.xyz" :tool "chat" :models '("default"))
-;; Tried in order when the current backend is rate limited or out of usage:
-;; (set! gptel-fallback-backends '("OpenRouter" "Anthropic"))
 
 ;;;; Ex commands
 

@@ -216,7 +216,7 @@ test('edwind imports config into the Scheme registry and sends the registered re
     const before = requests;
     const replaced = await c.form(`(begin
       (ai-register-backend! (ai-backend "anthropic" 'anthropic "${origin}/replacement" "fixture" #f '()))
-      (gptel-backends))`);
+      (ai-backends))`);
     assert.equal(replaced.value, '("anthropic")');
     assert.equal(requests, before);
 
@@ -237,10 +237,6 @@ test('edwind imports config into the Scheme registry and sends the registered re
       assert.deepEqual(lastRequest, { path: '/replacement', model: 'fixture' });
       assert.match(b.text, /Use the registered backend\.\n+Hello/);
     } finally { Ed.deleteFrame(frame); }
-    const legacy = await c.form(`(assq-ref (ai-backend-info
-      (gptel-make-openai "legacy" :host "${origin}/proxy" :endpoint "/old" :models '("m")))
-      'endpoint)`);
-    assert.equal(legacy.value, `"${origin}/old"`, 'edwind still resolves legacy :endpoint as a URL reference');
   } finally { c.close(); }
 });
 
@@ -568,7 +564,7 @@ test('a turn sent from a frame that then closes still reaches its note, and no o
   try {
     assert.equal((await a.form(`(begin
       (ai-register-backend! (ai-backend "Gated chat fixture" 'anthropic "${origin}/ai-fixture-chat-gate" "fixture" #f '()))
-      (set! gptel-backend "Gated chat fixture"))`)).error, undefined);
+      (set! ai-chat-backend "Gated chat fixture"))`)).error, undefined);
     const id = note('gated.md', 'gated prompt');
     await a.open(id);
     const sent = await a.request({ t: 'call', cmd: 'ai-chat', args: [], buf: id, ctx: { point: 13 } });
@@ -589,7 +585,7 @@ test('a turn sent from a frame that then closes still reaches its note, and no o
   } finally {
     a.close(); b.close();
     const c = new EditClient(dir.cfg.socket);
-    await c.connect(); await c.hello(); await c.form('(set! gptel-backend "anthropic")'); c.close();
+    await c.connect(); await c.hello(); await c.form('(set! ai-chat-backend "anthropic")'); c.close();
   }
 });
 

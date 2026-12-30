@@ -51,7 +51,7 @@ before(async () => {
   await c.connect(); await c.hello();
   ok(await form(`(begin
     (ai-register-backend! (ai-backend "Micro" 'openai-chat "${url}/chat" "fixture" #f '()))
-    (set! gptel-backend "Micro"))`));
+    (set! ai-chat-backend "Micro"))`));
   ok(await form(`(begin
     (define lookups 0)
     (define lookup (ai-tool 'lookup "Story fact" '((name . string)) 'read
@@ -217,12 +217,20 @@ for (const action of ['cancel', 'edit']) test(action + ' during a turn leaves no
     ok(await form('(begin (goto-char (point-max)) (ai-chat))', name));
     await started.promise;
     assert.match((await form('(ai-chat)', name)).error.report, /already running/);
-    ok(await form(action === 'cancel' ? '(job-cancel! microagent--job)' : '(begin (goto-char (point-max)) (insert " edit"))', name));
+    ok(await form(action === 'cancel' ? '(microagent-abort)' : '(begin (goto-char (point-max)) (insert " edit"))', name));
     finish.resolve();
     const res = await form('(job-wait microagent--job)', name);
     assert.ok(res.error);
     assert.equal(await readNote(name), initial + (action === 'edit' ? ' edit' : ''));
   } finally { hold = undefined; finish.resolve(); }
+});
+
+test('a read-only buffer refuses to send', async () => {
+  const n = requests.length;
+  await note('fixed.md', 'Words');
+  ok(await form('(read-only-mode)', 'fixed.md'));
+  assert.match((await form('(ai-chat)', 'fixed.md')).error.report, /writable buffer/);
+  assert.equal(requests.length, n);
 });
 
 test('point between prompts does not send a future draft', async () => {
@@ -251,9 +259,9 @@ test('a remote backend without an approved project cannot receive the prompt', a
   try {
     ok(await form(`(begin
       (ai-register-backend! (ai-backend "Remote" 'openai-chat "https://model.invalid/chat" "fixture" #f '()))
-      (set! gptel-backend "Remote"))`));
+      (set! ai-chat-backend "Remote"))`));
     assert.match((await form(send, 'private.md')).error?.report ?? '', /context|project|disclosure/i);
-  } finally { ok(await form('(set! gptel-backend "Micro")')); }
+  } finally { ok(await form('(set! ai-chat-backend "Micro")')); }
 });
 
 test('two recorded calls with nested JSON preserve provider shape without executing', async () => {

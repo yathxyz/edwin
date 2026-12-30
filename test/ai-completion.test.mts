@@ -104,7 +104,7 @@ test('pull stream retains one item ID, bounds the FIM shape, and refuses a redir
     (assq-ref (car (reverse (completion-events (ai-complete "x" "" '() ${backend('/redirect')} '() cancel)))) 'reason))))`), 'error');
   assert.equal(received.length, count, 'redirect was not followed');
   assert.equal(await form(`(list (assq-ref (ai-backend-info (ai-backend-ref "Fixture fill")) 'adapter)
-                                  (member "Fixture fill" (gptel-backends)))`), '(llama-infill #f)');
+                                  (member "Fixture fill" (ai-backends)))`), '(llama-infill #f)');
 });
 
 test('multiline ghost precedes the untouched suffix; accept word, type a match, accept line and accept the rest', { timeout: 10000 }, async ({ signal }) => {

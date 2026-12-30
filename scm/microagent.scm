@@ -16,7 +16,7 @@ Tools are ai-tool handles explicitly made available by your Scheme configuration
 (define (microagent--info)
   (let ((backend (%current-backend)))
     (if backend
-        (string-append (or gptel-model (assq-ref (ai-backend-info backend) 'model) "default")
+        (string-append (or ai-chat-model (assq-ref (ai-backend-info backend) 'model) "default")
                        " · " (or microagent-preset "plain"))
         "C-c a · Connect provider")))
 
@@ -158,7 +158,7 @@ Tools are ai-tool handles explicitly made available by your Scheme configuration
          (point (+ 1 (vector-ref range 1)))
          (plan (%ai-note-regions (point-min) (point-max) point (+ 1 (vector-ref range 0)))))
     (set! microagent--job (microagent--start (current-buffer) (vector-ref plan 0) (vector-ref plan 1)
-                                                (derived-mode-p 'microagent-mode)))
+                                             (derived-mode-p 'microagent-mode)))
     microagent--job))
 
 ;; In an attached frame *scratch* is local. Only the projected messages
@@ -186,12 +186,12 @@ Tools are ai-tool handles explicitly made available by your Scheme configuration
                       ((equal? (assq-ref attrs 'tools) "off") '())
                       (else (user-error "Microagent: use tools=\"off\" to disable preset tools"))))
          (options (list (cons 'project (%ai-note-project backend prompt))
-                        (cons 'model gptel-model)
+                        (cons 'model ai-chat-model)
                         (cons 'temperature (microagent--number attrs preset 'temperature))
                         (cons 'max-tokens (microagent--number attrs preset 'max-tokens))
                         (cons 'transforms (assq-ref preset 'transforms '()))))
          (system (assq-ref preset 'system))
-         (recipient (%ai-recipient backend gptel-model))
+         (recipient (%ai-recipient backend ai-chat-model))
          (session (ai-session "Microagent" #f #f)))
     (when (string-null? (string-trim (assq-ref prompt 'text))) (user-error "Type a prompt or select text to send"))
     (when (and plain? (pair? tools)) (user-error "Choose a marked Markdown prompt to record tool calls"))

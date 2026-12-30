@@ -3,13 +3,6 @@
 ;; Loaded after models.scm in standalone native Edwin and edwind. An attached frame instead
 ;; routes these (:where 'server) commands to edwind, which owns its models and credentials.
 
-;; The standalone web artifact owns its browser commands. Frames with an
-;; editor owner use the same commands as that owner.
-(for-each global-unbind!
-          '(gptel gptel-send gptel-abort gptel-chat gptel-chat-open gptel-edit-memory
-            gptel-set-preset gptel-backend-select gptel-model-select gptel-set-effort
-            gptel-preset-menu gptel-menu gptel-set-api-key gptel-rewrite gptel-confirm gptel-resume))
-
 (define-command (ai-review-rewrite)
   "Review the pending AI rewrite for this buffer on the calling frame."
   (interactive) (:where 'server)
@@ -80,20 +73,20 @@
   (interactive (list (completing-read "Connect provider: " (%pi-logins) #f #t))) (:where 'server)
   (let ((name (%microagent-login choice)))
     (when name
-      (set! gptel-backend name)
-      (set! gptel-model #f)
+      (set! ai-chat-backend name)
+      (set! ai-chat-model #f)
       (%microagent-refresh)
       (message "~a" (%ai-recipient (%current-backend) #f)))))
 
 (define (microagent--choices)
   (%pi-refresh)
   (let ((rows
-          (apply append
-            (map (lambda (name)
-                   (map (lambda (model)
-                          (list (string-append name " / " model) name model))
-                        (assq-ref (ai-backend-info name) 'models)))
-                 (filter %backend-usable? (gptel-backends))))))
+         (apply append
+                (map (lambda (name)
+                       (map (lambda (model)
+                              (list (string-append name " / " model) name model))
+                            (assq-ref (ai-backend-info name) 'models)))
+                     (filter %backend-usable? (ai-backends))))))
     (when (null? rows) (user-error "No model connected. Run M-x microagent-login to connect a provider."))
     rows))
 
@@ -102,10 +95,10 @@
   (interactive (list (completing-read "Model: " (map car (microagent--choices)) #f #t)))
   (:where 'server)
   (let ((row (or (assoc choice (microagent--choices)) (user-error "Model unavailable"))))
-    (set! gptel-backend (cadr row))
-    (set! gptel-model (caddr row))
+    (set! ai-chat-backend (cadr row))
+    (set! ai-chat-model (caddr row))
     (%microagent-refresh)
-    (message "~a" (%ai-recipient (%current-backend) gptel-model))))
+    (message "~a" (%ai-recipient (%current-backend) ai-chat-model))))
 
 (define-command (microagent-preset-select name)
   "Set the owner's preset for plain requests."

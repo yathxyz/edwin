@@ -10,7 +10,7 @@ import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
-import { Gate } from '../server/models.mts';
+import { Gate } from '../server/ai-models.mts';
 import type { Msg, TestDir, EdwindChild, ClientOptions } from './edit-client.mts';
 
 type Release = (value?: unknown) => void;
@@ -19,7 +19,6 @@ interface BackendRequest { method: string | undefined; path: string | undefined;
 /* The loopback Messages API backend and its controls; origin and other are set once it listens. */
 interface Backend {
   requests: BackendRequest[]; sawKey: number; failNext: boolean; holds: Release[]; slow: Release[]; holdOff: boolean; aborted: number;
-  resumeGptel?: Promise<void>;
   origin: string | null; other: Other | null; server: http.Server;
 }
 interface Other { requests: { path: string | undefined; hasKey: boolean; keyValue: boolean }[]; origin?: string; server: http.Server }
@@ -87,10 +86,7 @@ function makeBackend() {
     const answer = toolResult ? `Tool said: ${toolResult.content}` : lastText.includes('slow') ? 'He' : 'Hello';
     ev('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
     const parts = answer === 'Hello' ? ['Hel', 'lo'] : [answer];
-    for (const p of parts) {
-      ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text: p } });
-      if (p === 'Hel' && lastText.includes('Say hi')) await A.resumeGptel;
-    }
+    for (const p of parts) ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text: p } });
     if (lastText.includes('slow')) {
       /* Stay open until the client cancels (R12.8) or the test releases it. */
       if (!closed) await new Promise(r => { A.slow.push(r); res.on('close', r); });
@@ -125,9 +121,9 @@ before(async () => {
   fs.mkdirSync(creds, { mode: 0o700 });
   fs.writeFileSync(path.join(creds, 'anthropic-api-key'), KEY + '\n', { mode: 0o400 });
   fs.writeFileSync(path.join(creds, 'spare-key'), KEY2, { mode: 0o400 });
-  remoteTrace = path.join(dir.root, 'legacy-remote.jsonl');
+  remoteTrace = path.join(dir.root, 'remote.jsonl');
   fs.writeFileSync(remoteTrace, '');
-  const recorded = path.join(dir.root, 'recorded-legacy.mjs');
+  const recorded = path.join(dir.root, 'recorded.mjs');
   fs.writeFileSync(recorded, `
     import fs from 'node:fs';
     const actual = globalThis.fetch;
@@ -137,7 +133,7 @@ before(async () => {
       if (url.origin !== ${JSON.stringify(REMOTE)}) throw new Error('unexpected model destination');
       fs.appendFileSync(${JSON.stringify(remoteTrace)}, JSON.stringify({ route: url.pathname, ...JSON.parse(init.body) }) + '\\n');
       return new Response(
-        'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Recorded legacy answer"},"finish_reason":"stop"}]}\\n\\ndata: [DONE]\\n\\n',
+        'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Recorded answer"},"finish_reason":"stop"}]}\\n\\ndata: [DONE]\\n\\n',
         { headers: { 'content-type': 'text/event-stream' } });
     };`);
   child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: creds, NODE_OPTIONS: `--import=${pathToFileURL(recorded).href}` } });
@@ -154,6 +150,13 @@ const client = async (opts?: ClientOptions, d = dir) => {
 };
 const value = async (c: EditClient, form: string) => { const r = await c.form(form); assert.equal(r.error, undefined, JSON.stringify(r.error)); return r.value; };
 const failure = async (c: EditClient, form: string) => { const r = await c.form(form); assert.ok(r.error, `expected a condition from ${form}, got ${r.value}`); return r.error; };
+/* One model round as a form: the reply's alist, or the condition the request stopped with. */
+const ask = (text: string, backend: string, options = '') => `(let ((reply (job-wait (ai-start "Ask" (lambda (cancel)
+    (ai-collect (ai-request (list (ai-message 'user ${JSON.stringify(text)})) '() ${JSON.stringify(backend)} '(${options}) cancel) (ai-destination 'value #f)))))))
+  (if (assq-ref reply 'condition) (raise (assq-ref reply 'condition)) reply))`;
+const register = (name: string, adapter: string, url: string, credential: string, model = 'tier-default') =>
+  `(ai-register-backend! (ai-backend "${name}" '${adapter} ${JSON.stringify(url)} "${model}" ${credential} '()))`;
+const ANTHROPIC_KEY = '(credential "anthropic-api-key")';
 const note = (name: string, text: string) => { fs.writeFileSync(path.join(dir.dirs.notes, name), text); return name; };
 
 test('R12.3, R12.4, R15.11: the default backend comes from edit.json models; status reports sample and the tiers', async () => {
@@ -163,10 +166,9 @@ test('R12.3, R12.4, R15.11: the default backend comes from edit.json models; sta
   const bs = (await c.call('model-backends')).value;
   assert.equal(bs.length, 1); assert.equal(bs[0].name, 'anthropic'); assert.equal(bs[0].kind, 'anthropic'); assert.equal(bs[0].credential, 'anthropic-api-key'); assert.equal(bs[0].usable, true);
   assert.equal(bs[0].url, A.origin + '/v1/messages'); assert.deepEqual(bs[0].models, ['tier-default', 'tier-quick']);
-  assert.equal(await value(c, 'gptel-backend'), '"anthropic"');
-  assert.equal(await value(c, 'gptel-tiers'), '((default . "tier-default") (quick . "tier-quick"))');
-  assert.equal(await value(c, '(gptel-backends)'), '("anthropic")');
-  assert.equal(await value(c, '(assq-ref (gptel-backend-info) (quote usable))'), '#t');
+  assert.equal(await value(c, 'ai-chat-backend'), '"anthropic"');
+  assert.equal(await value(c, '(ai-backends)'), '("anthropic")');
+  assert.equal(await value(c, '(%backend-usable? ai-chat-backend)'), '#t');
   assert.equal((await c.call('sample-limits')).value.maxPromptBytes, 4 * 1024 * 1024);
   assert.deepEqual((await c.call('sample-limits')).value, { maxPromptBytes: 4194304, images: true, tools: true });
   c.close();
@@ -261,55 +263,57 @@ test('R14.4, R16.19: http-request binds a credential to its origin; same-origin 
 
 test('R12.1, R12.2: Scheme defines backends with credential handles only; a local backend needs none', async () => {
   const c = await client();
-  let e = await failure(c, `(gptel-make-anthropic "typed" :key "${'sk-literal'}")`);
-  assert.equal(e.condition, 'user-error'); assert.match(e.report, /credential NAME/);
+  let e = await failure(c, register('typed', 'anthropic', A.origin + '/v1/messages', '"sk-literal"'));
+  assert.equal(e.condition, 'wrong-type-argument'); assert.match(e.report, /credential NAME/);
   assert.doesNotMatch(e.report, /sk-literal/);
-  e = await failure(c, '(gptel-make-anthropic "typed" :key (lambda () "scheme-procedure-fixture"))');
+  e = await failure(c, register('typed', 'anthropic', A.origin + '/v1/messages', '(lambda () "scheme-procedure-fixture")'));
   assert.equal(e.condition, 'wrong-type-argument');
   assert.doesNotMatch(e.report, /scheme-procedure-fixture/);
   for (const endpoint of [' https://fixture.invalid/v1', 'https:fixture.invalid/v1', 'https://user:fake-pass@fixture.invalid/v1',
     'https://user:fake-pass\\@fixture.invalid/v1', 'https://@fixture.invalid/v1', 'https:///fixture.invalid/v1',
     'https://fixture.invalid/v1#fragment', 'https://fixture.invalid/v1?credential=fake-pass',
     'https://fixture.invalid/v1?access%5Ftoken=fake-pass']) {
-    e = await failure(c, `(gptel-make-anthropic "bad" :url ${JSON.stringify(endpoint)})`);
+    e = await failure(c, register('bad', 'anthropic', endpoint, '#f'));
     assert.equal(e.condition, 'user-error');
     assert.doesNotMatch(e.report, /fake-pass|fixture\.invalid/);
   }
-  e = await failure(c, `(gptel-make-anthropic "bad" :host "${A.origin}" :endpoint "//unreviewed.invalid/v1")`);
-  assert.equal(e.condition, 'user-error');
-  e = await failure(c, `(gptel-make-anthropic "wrong" :host "${A.origin}" :key (credential "spare-key"))`);
+  e = await failure(c, register('wrong', 'anthropic', A.origin + '/v1/messages', '(credential "spare-key")'));
   assert.equal(e.condition, 'credential-origin');
-  assert.equal(await value(c, `(gptel-make-openai "local" :host "${A.origin}" :models (quote ("m1" "m2")) :tiers (quote ((default . "m1"))))`), '#<gptel-backend local>');
-  assert.equal(await value(c, '(gptel-backends)'), '("anthropic" "local")');
-  const r = await value(c, '(gptel-request "hi there" :backend "local")');
-  assert.match(r, /\(text . "Local"\)/); assert.match(r, /\(model . "m1"\)/); assert.match(r, /\(input-tokens . 5\)/);
+  assert.equal(await value(c, register('local', 'openai-chat', A.origin + '/v1/chat/completions', '#f', 'm1')), '#<ai-backend local>');
+  assert.equal(await value(c, '(ai-backends)'), '("anthropic" "local")');
+  assert.equal(await value(c, `(begin (ai-backend "local" 'openai-chat "${B.origin}" "m2" #f '()) (assq-ref (ai-backend-info "local") 'endpoint))`),
+    JSON.stringify(A.origin + '/v1/chat/completions'), 'making a backend does not register it');
+  const r = await value(c, ask('hi there', 'local'));
+  assert.match(r, /\(text . "Local"\)/); assert.match(r, /\(input . 5\)/);
   const last = A.requests[A.requests.length - 1];
   assert.equal(last.path, '/v1/chat/completions'); assert.equal(last.headers.authorization, undefined);
   assert.equal(last.body.model, 'm1'); assert.deepEqual(last.body.messages, [{ role: 'user', content: 'hi there' }]); assert.deepEqual(last.body.stream_options, { include_usage: true });
   /* A credential of another kind's header: the anthropic backend's own request uses x-api-key. */
-  assert.equal(await value(c, `(gptel-make-anthropic "again" :host "${A.origin}" :key (credential "anthropic-api-key") :tiers gptel-tiers)`), '#<gptel-backend again>');
-  assert.match(await value(c, '(gptel-request "hello" :backend "again" :tier (quote quick))'), /\(text . "Hello"\) \(truncated . #f\) \(model . "tier-quick"\)/);
+  assert.equal(await value(c, register('again', 'anthropic', A.origin + '/v1/messages', ANTHROPIC_KEY)), '#<ai-backend again>');
+  assert.match(await value(c, ask('hello', 'again')), /\(text . "Hello"\).*\(reason . done\)/);
   assert.equal(A.requests[A.requests.length - 1].headers['x-api-key'], KEY);
-  assert.equal((await failure(c, '(gptel-request "x" :backend "nope")')).condition, 'user-error');
+  assert.match(await value(c, ask('hello', 'anthropic', '(tier . quick)')), /\(text . "Hello"\)/);
+  assert.equal(A.requests[A.requests.length - 1].body.model, 'tier-quick');
+  assert.equal((await failure(c, ask('x', 'nope'))).condition, 'user-error');
   c.close();
 });
 
 test('R14.4, R12.13: credentialed model calls refuse redirects and report host-owned errors', async () => {
   const c = await client();
   /* pi-ai builds the request, Edwin's fetch sends it: a cross-origin redirect with the key attached is refused. */
-  await value(c, `(gptel-make-anthropic "hop" :host "${A.origin}" :endpoint "/redir-cross" :key (credential "anthropic-api-key") :tiers gptel-tiers)`);
+  await value(c, register('hop', 'anthropic', A.origin + '/redir-cross', ANTHROPIC_KEY));
   const seen = B.requests.length;
-  let e = await failure(c, '(gptel-request "hello" :backend "hop")');
+  let e = await failure(c, ask('hello', 'hop'));
   assert.equal(e.condition, 'credential-origin', JSON.stringify(e));
   assert.equal(B.requests.length, seen, 'the other origin saw no request');
-  await value(c, `(gptel-make-anthropic "same-hop" :host "${A.origin}" :endpoint "/model-redir-same" :key (credential "anthropic-api-key") :tiers gptel-tiers)`);
+  await value(c, register('same-hop', 'anthropic', A.origin + '/model-redir-same', ANTHROPIC_KEY));
   const n = A.requests.length;
-  e = await failure(c, '(gptel-request "hello" :backend "same-hop")');
+  e = await failure(c, ask('hello', 'same-hop'));
   assert.equal(e.condition, 'http-error');
   assert.deepEqual(A.requests.slice(n).map(r => r.path), ['/model-redir-same']);
   for (const [endpoint, report] of [['provider-failure', /HTTP 422/], ['provider-stream-failure', /before a valid stop|model transport failed/]] as const) {
-    await value(c, `(gptel-make-anthropic "failed" :host "${A.origin}" :endpoint "/${endpoint}" :key (credential "anthropic-api-key") :tiers gptel-tiers)`);
-    e = await failure(c, '(gptel-request "hello" :backend "failed")');
+    await value(c, register('failed', 'anthropic', `${A.origin}/${endpoint}`, ANTHROPIC_KEY));
+    e = await failure(c, ask('hello', 'failed'));
     assert.equal(e.condition, 'http-error');
     assert.match(e.report, report);
     assert.doesNotMatch(e.report, /opaque fixture text|sk-test-/);
@@ -451,55 +455,29 @@ test('R12.13: a model slot granted to a request whose thread is interrupted befo
   d.cancel(); assert.equal(g.busy, 0);
 });
 
-test('R12.9: a programmatic request streams into the buffer as the agent gptel:<backend>', async t => {
-  const resume = Promise.withResolvers<void>(); A.resumeGptel = resume.promise;
-  t.after(() => { resume.resolve(); delete A.resumeGptel; });
-  const id = note('chat.md', 'Say hi');
-  const f = await client({ kind: 'frame' }), w = await client();
-  const o = await f.open(id); assert.equal(o.text, 'Say hi');
-  await w.open(id);
-  const r = await f.request({ t: 'call', form: '(begin (gptel-request "Say hi" :buffer (current-buffer) :separator "\\n\\n") #f)', ctx: { point: 7 }, buf: id });
-  assert.equal(r.error, undefined, JSON.stringify(r.error));
-  let text = 'Say hi'; const bys: Msg[] = [];
-  const apply = (t: string, ops: [number, string, string][]) => { for (const [pos, del, ins] of ops) t = t.slice(0, pos) + ins + t.slice(pos + del.length); return t; };
-  while (!text.endsWith('Hel')) {
-    const e = await w.next(m => m.t === 'edits' && m.buf === id);
-    text = apply(text, e.ops); bys.push(e.by);
-    assert.ok(!text.endsWith('Hello'), 'the first delta is visible before the backend can finish');
-  }
-  resume.resolve();
-  while (!text.endsWith('Hello')) {
-    const e = await w.next(m => m.t === 'edits' && m.buf === id);
-    text = apply(text, e.ops); bys.push(e.by);
-  }
-  assert.equal(text, 'Say hi\n\nHello');
-  assert.ok(bys.every(b => b.kind === 'agent' && b.agent === 'gptel:anthropic'), 'the separator and response belong to the agent');
-  assert.equal((await w.request({ t: 'call', form: '(buffer-string)', ctx: {}, buf: id })).value, '"Say hi\\n\\nHello"');
-  /* The agent is a writer of the buffer (R6.21: undo-writer picks it once thread batches carry undo groups). */
-  const writers = (await w.call('list-writers', [], {}, id)).value;
-  assert.ok(writers.some((b: Msg) => b.kind === 'agent' && b.agent === 'gptel:anthropic'), JSON.stringify(writers));
-  /* Nothing to send; a request per buffer. */
-  assert.equal((await w.request({ t: 'call', form: '(with-current-buffer (get-buffer-create "*empty*") (ai-chat))', ctx: {} })).error.condition, 'user-error');
-  for (let i = 0; i < 50 && (await w.request({ t: 'call', form: '(%gptel-running? (current-buffer))', ctx: {}, buf: id })).value !== '#f'; i++) await sleep(20);
-  assert.equal((await w.request({ t: 'call', form: '(microagent-abort)', ctx: {}, buf: id })).msg, 'No active request here');
-  f.close(); w.close();
+test('an empty chat has nothing to send, and an idle one nothing to cancel', async () => {
+  const c = await client();
+  const run = (form: string) => c.request({ t: 'call', form: `(with-current-buffer (get-buffer-create "*empty*") ${form})`, ctx: {} });
+  assert.equal((await run('(ai-chat)')).error.condition, 'user-error');
+  assert.equal((await run('(microagent-abort)')).msg, 'No active request here');
+  c.close();
 });
 
 test('Microagent uses the selected snapshot and will not send denied or stale file text', { timeout: 10000 }, async () => {
   const f = await client({ kind: 'frame' }), cli = await client();
   const records = () => fs.readFileSync(remoteTrace, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  const register = (file: string, allowed: boolean) => value(cli, `(begin
-    (ai-register-backend! (ai-backend "legacy-disclosure" 'openai-chat "${REMOTE}/legacy-disclosure"
+  const grant = (file: string, allowed: boolean) => value(cli, `(begin
+    (ai-register-backend! (ai-backend "disclosure" 'openai-chat "${REMOTE}/disclosure"
       "fixture" (credential "spare-key")
       '(((project . ${JSON.stringify(dir.dirs.notes)}) (allow ${allowed ? JSON.stringify(file) : ''}) (deny)))))
-    (set! gptel-backend "legacy-disclosure"))`);
+    (set! ai-chat-backend "disclosure"))`);
   const inBuffer = (form: string, buf: string) => cli.request({ t: 'call', form, ctx: {}, buf });
   try {
     for (const decision of ['not-allowed', 'decline', 'stale', 'allow']) {
-      const id = note(`legacy-${decision}.txt`, 'left CHOSEN right');
+      const id = note(`prompt-${decision}.txt`, 'left CHOSEN right');
       assert.equal((await f.open(id)).text, 'left CHOSEN right');
       await cli.open(id);
-      await register(id, decision !== 'not-allowed');
+      await grant(id, decision !== 'not-allowed');
       const sent = records().length;
       const submitted = await f.request({ t: 'call', cmd: 'ai-chat', buf: id, ctx: { point: 12, mark: 6 } });
       assert.equal(submitted.error, undefined, JSON.stringify(submitted.error));
@@ -519,15 +497,18 @@ test('Microagent uses the selected snapshot and will not send denied or stale fi
       do { running = await inBuffer('(ai-job-active? microagent--job)', id); } while (running.value === '#t');
       assert.equal(running.value, '#f');
       assert.deepEqual(records().slice(sent).map(r => r.messages), decision === 'allow' ? [[{ role: 'user', content: 'CHOSEN' }]] : []);
-      const expected = decision === 'allow' ? 'left CHOSEN\n\nRecorded legacy answer right' : 'left CHOSEN right' + (decision === 'stale' ? '!' : '');
+      const expected = decision === 'allow' ? 'left CHOSEN\n\nRecorded answer right' : 'left CHOSEN right' + (decision === 'stale' ? '!' : '');
       assert.equal((await inBuffer('(buffer-string)', id)).value, JSON.stringify(expected));
     }
     const before = records().length;
-    const refused = await failure(cli, '(gptel-request "typed" :backend "legacy-disclosure" :system "not a verified source")');
+    const refused = await failure(cli, `(let ((reply (job-wait (ai-start "Unsourced" (lambda (cancel)
+        (ai-collect (ai-request (list (ai-message 'system "not a verified source") (ai-message 'user "typed"))
+                                '() "disclosure" '() cancel) (ai-destination 'value #f)))))))
+      (raise (assq-ref reply 'condition)))`);
     assert.match(refused.report, /context source|unsourced/);
     assert.equal(records().length, before);
   } finally {
-    await value(cli, '(set! gptel-backend "anthropic")');
+    await value(cli, '(set! ai-chat-backend "anthropic")');
     f.close(); cli.close();
   }
 });
@@ -600,9 +581,8 @@ async function withInit(init: string, run: (c: EditClient, d: TestDir, e: Edwind
   } finally { await stopEdwind(e); fs.rmSync(d.root, { recursive: true, force: true }); }
 }
 const LOCAL_INIT = (origin: string) => `(when (featurep 'models)
-  (gptel-make-openai "local" :host "${origin}" :key (credential "local-key")
-    :models '("m-init") :tiers '((default . "m-init")))
-  (set! gptel-backend "local"))
+  (ai-register-backend! (ai-backend "local" 'openai-chat "${origin}/v1/chat/completions" "m-init" (credential "local-key") '()))
+  (set! ai-chat-backend "local"))
 `;
 
 test('R4.11: a backend init.scm declares with a LoadCredential name is listed, current, and used against its endpoint', async () => {
@@ -612,12 +592,11 @@ test('R4.11: a backend init.scm declares with a LoadCredential name is listed, c
     assert.ok(local, JSON.stringify(bs));
     assert.equal(local.kind, 'openai'); assert.equal(local.credential, 'local-key'); assert.equal(local.usable, true);
     assert.equal(local.url, A.origin + '/v1/chat/completions'); assert.deepEqual(local.models, ['m-init']);
-    assert.equal(await value(c, '(gptel-backends)'), '("anthropic" "local")');
-    assert.equal(await value(c, 'gptel-backend'), '"local"');
-    assert.equal(await value(c, '(assq-ref (gptel-backend-info) (quote name))'), '"local"');
-    /* gptel-request on the current backend: the key goes to the declared origin only, as a bearer token. */
+    assert.equal(await value(c, '(ai-backends)'), '("anthropic" "local")');
+    assert.equal(await value(c, 'ai-chat-backend'), '"local"');
+    /* A request to it: the key goes to the declared origin only, as a bearer token. */
     const n = A.requests.length;
-    assert.match(await value(c, '(gptel-request "from init")'), /\(text . "Local"\).*\(model . "m-init"\)/);
+    assert.match(await value(c, ask('from init', 'local')), /\(text . "Local"\)/);
     const sent = A.requests.slice(n);
     assert.equal(sent.length, 1); assert.equal(sent[0].path, '/v1/chat/completions');
     assert.equal(sent[0].headers.authorization, 'Bearer ' + INIT_KEY); assert.equal(sent[0].body.model, 'm-init');
@@ -629,13 +608,13 @@ test('R4.11: an error in init.scm is reported in *Messages* and the log, the oth
   /* A credential name edit.json does not bind to an origin: no form may bind one (R14.4), so the form fails. */
   const init = `${LOCAL_INIT(A.origin!)}
 (define init-reached #t)
-(when (featurep 'models) (gptel-make-openai "rogue" :host "${B.origin}" :key (credential "not-declared")))
+(when (featurep 'models) ${register('rogue', 'openai-chat', B.origin + '/v1/chat/completions', '(credential "not-declared")', 'm')})
 (define init-after #t)
 `;
   await withInit(init, async (c, d, e) => {
     assert.equal((await c.call('status')).value.sample, true);
     assert.equal(await value(c, '(list init-reached (bound? (quote init-after)))'), '(#t #t)');
-    assert.equal(await value(c, '(gptel-backends)'), '("anthropic" "local")');
+    assert.equal(await value(c, '(ai-backends)'), '("anthropic" "local")');
     const msgs = await value(c, '(with-current-buffer "*Messages*" (buffer-string))');
     assert.match(msgs, /Error in ~\/.config\/edwin\/init.scm, line \d+: .*no credential named \\"not-declared\\" is configured/);
     assert.match(e.logs, /"event":"init_error".*not-declared/);
@@ -646,15 +625,15 @@ test('R4.11: an error in init.scm is reported in *Messages* and the log, the oth
   await withInit('(define (broken', async (c, d, e) => {
     assert.equal((await c.call('status')).value.sample, true);
     assert.match(e.logs, /"event":"init_error"/);
-    assert.equal(await value(c, '(gptel-backends)'), '("anthropic")');
+    assert.equal(await value(c, '(ai-backends)'), '("anthropic")');
   });
 });
 
 test('R4.11: in safe mode edwind does not read init.scm, so its backends are not there', async () => {
   await withInit(LOCAL_INIT(A.origin!), async (c, d, e) => {
     assert.match(e.logs, /"event":"safe_mode"/);
-    assert.equal(await value(c, '(gptel-backends)'), '("anthropic")');
-    assert.equal(await value(c, 'gptel-backend'), '"anthropic"');
+    assert.equal(await value(c, '(ai-backends)'), '("anthropic")');
+    assert.equal(await value(c, 'ai-chat-backend'), '"anthropic"');
     assert.equal(await value(c, '(featurep (quote models))'), '#t');
   }, { EDWIND_SAFE: '1' });
 });

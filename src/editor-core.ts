@@ -4950,7 +4950,7 @@ const SCHEME_INDENT = new Map<string, IndentMethod>(Object.entries<IndentMethod>
   'with-output-to-string': 0, 'with-values': 1, 'syntax-table-define': 2, 'list-transform-positive': 1, 'list-transform-negative': 1,
   'list-search-positive': 1, 'list-search-negative': 1,
   while: 1, dolist: 1, dotimes: 1, 'save-excursion': 0, 'with-current-buffer': 1, 'with-inhibit-read-only': 0, 'ignore-errors': 0,
-  'with-mutex': 1, 'with-timeout': 1, 'on-server': 0, 'on-frames': 0, 'gptel-make-preset': 1, 'evil--bind': 1, 'evil-define-key': 'defun', 'evil-define-command': 'defun',
+  'with-mutex': 1, 'with-timeout': 1, 'on-server': 0, 'on-frames': 0, 'evil--bind': 1, 'evil-define-key': 'defun', 'evil-define-command': 'defun',
   'evil-define-motion': 'defun', 'evil-define-operator': 'defun', 'evil-define-text-object': 'defun' }));
 const ELISP_INDENT: Record<string, IndentMethod> = {
   autoload: 'defun', progn: 0, defvar: 'defun', defalias: 'defun', defvaralias: 'defun', defconst: 'defun', prog1: 1, prog2: 2,
@@ -4971,8 +4971,7 @@ const ELISP_INDENT: Record<string, IndentMethod> = {
   'cl-multiple-value-bind': 2, 'ert-deftest': 2, 'use-package': 'defun', 'evil-define-key': 'defun', 'evil-define-key*': 'defun',
   'evil-define-command': 'defun', 'evil-define-motion': 'defun', 'evil-define-operator': 'defun', 'evil-define-text-object': 'defun',
   'transient-define-prefix': 'defun', 'transient-define-suffix': 'defun', 'transient-define-infix': 'defun',
-  'transient-define-argument': 'defun', 'general-def': 'defun', 'evil-with-state': 'defun', 'gptel-make-openai': 1,
-  'gptel-make-preset': 1 };
+  'transient-define-argument': 'defun', 'general-def': 'defun', 'evil-with-state': 'defun' };
 /* Common Lisp's forms as Emacs 31's lisp-mode indents them (common-lisp-indent-function, cl-indent.el), each spec
    reduced to its number of distinguished arguments: cl-indent puts each of those at +4 and the first body form at +2,
    and the rest under the line before. cond's spec, (&rest (&whole 2 &rest 1)), is 0 here: its first clause at +2 and

@@ -58,12 +58,6 @@ before(async () => {
     }
     Models.prototype.singleRoundG = recorded;
     Models.prototype.infillG = recorded;
-    Models.prototype.completeG = function* (b, req, hooks) {
-      hooks.checkSend();
-      if (b.endpoint.endsWith('/fails')) throw new Error('Recorded transport interruption');
-      yield* hooks.onTextG('Recorded reply');
-      return { text: 'Recorded reply', truncated: false, model: 'fixture', tier: 'default', usage: { input: 1, output: 1 }, rounds: 1 };
-    };
   `);
   child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: undefined, NODE_OPTIONS: `--import=${fixture.href}` } });
 });
@@ -300,7 +294,7 @@ test('inline completion sends a bounded current-file window and only explicitly 
 
 test('Microagent sends scratch once to the displayed remote recipient and only takes the selected text', async t => {
   const frame = await connect(t, 'frame'), other = await connect(t, 'frame');
-  await form(frame, `(begin (ai-register-backend! ${backend('scratch-remote')}) (set! gptel-backend "Boundary fixture"))`);
+  await form(frame, `(begin (ai-register-backend! ${backend('scratch-remote')}) (set! ai-chat-backend "Boundary fixture"))`);
   const r = await frame.request({ t: 'call', cmd: 'ai-chat', args: ['plain', [['user', 'Chosen', {}]]], ctx: {}, buf: null });
   assert.equal(r.error, undefined, q(r));
   assert.match((await frame.next(m => m.t === 'msg')).text, /Boundary fixture.*fixture.*model.invalid/, q(r));
@@ -308,7 +302,7 @@ test('Microagent sends scratch once to the displayed remote recipient and only t
   assert.deepEqual(records('scratch-remote')[0].messages, [{ role: 'user', content: 'Chosen' }]);
   assert.equal(records('scratch-remote').length, 1);
   assert.deepEqual(other.queue.filter(m => m.t === 'msg'), []);
-  await form(frame, `(set! gptel-backend "anthropic")`);
+  await form(frame, `(set! ai-chat-backend "anthropic")`);
 });
 
 test('a failed round drops the streamed reply but retains its input in replayed history', async t => {

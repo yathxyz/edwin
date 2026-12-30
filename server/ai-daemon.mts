@@ -64,5 +64,5 @@ export function installAi(server: Server, models: Models) {
       },
     },
   };
-  server.aiBoundary = installOwner(owner, models);
+  installOwner(owner, models);
 }

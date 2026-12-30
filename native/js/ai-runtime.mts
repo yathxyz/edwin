@@ -5,9 +5,8 @@ import type { BrainConfig } from '../../server/ai-brain-memory.mts';
 import { piRound, piCatalog, piFileName, connectPi } from './pi-provider.mts';
 import { byteLength } from '../../server/ai-owner.mts';
 import type { AiBuffer, AiClient, AiFrame, AiModels, AiOwner, AiThread, AiThreadOptions } from '../../server/ai-owner.mts';
-import { piLoginChoices, Gate, INFILL_DEADLINE_MS, isChatBackend, isLoopbackHost, MAX_CONCURRENT, ProviderModels, RoundDelta } from '../../server/ai-models.mts';
+import { piLoginChoices, Gate, INFILL_DEADLINE_MS, isChatBackend, isLoopbackHost, MAX_CONCURRENT, ProviderModels } from '../../server/ai-models.mts';
 import type { ModelHttpResponse, ModelURL } from '../../server/ai-models.mts';
-import type { Backend, RoundResult } from '../../server/ai-models.mts';
 import { driveModelRoundG, modelSlotG } from '../../server/ai-model-slot.mts';
 import { installSchemeHttp } from '../../server/scheme-http.mts';
 import type { SchemeHttpHop } from '../../server/scheme-http.mts';
@@ -453,9 +452,9 @@ function install() {
         driveModelRoundG(S, models.infill(b, req, { signal, deadline, checkSend }), signal, receive), INFILL_DEADLINE_MS);
     },
   };
-  const boundary = installAi(owner, sharedModels);
+  installAi(owner, sharedModels);
   const currentBackend = () => {
-    const value = models.backends.get(String(normalized(L.get('gptel-backend'))));
+    const value = models.backends.get(String(normalized(L.get('ai-chat-backend'))));
     if (value && isChatBackend(value)) return value;
     if (configError) throw fail(configError);
     return false;
@@ -475,22 +474,17 @@ function install() {
     yield new S.Block(connectPi(selected => {
       const name = models.discoverPi(selected.split(' / ')[0]);
       if (!name) return Ed.message('Pi has no available chat models for this account.');
-      L.set('gptel-backend', name);
-      L.set('gptel-model', false);
+      L.set('ai-chat-backend', name);
+      L.set('ai-chat-model', false);
       L.call('%microagent-refresh', []);
       Ed.message('Connected to ' + name + ' · ' + models.backends.get(name)!.model + ' · C-c i to send');
     }, S.str(choice, 'microagent-login')), 'Pi sign-in');
     return false;
   };
   L.D('%microagent-cancel-login', '', 'Cancel a pending sign-in.', () => Ed.hooks.cancelPiLogin?.() ?? false);
-  L.D('%current-backend', '', 'The backend gptel-backend names, or a configured default.', currentBackend);
-  L.D('gptel-backends', '', 'Names of registered chat backends.', () => S.listOf(Array.from(models.chatBackends(), b => b.name)));
-  L.D('%backend', 'name-or-backend', 'Resolve a named chat backend.', ([b]: SchemeValue[]) => sharedModels.backendNamed(b));
-  L.D('%backend-info', 'name-or-backend', 'Describe a configured model backend.', ([b]: SchemeValue[]) => jsonToScheme(S, models.backendInfo(sharedModels.backendNamed(b))));
+  L.D('%current-backend', '', 'The backend ai-chat-backend names, or #f.', currentBackend);
   L.D('%backend-usable?', 'name-or-backend', 'Whether a configured model backend can be used.', ([b]: SchemeValue[]) => models.usable(sharedModels.backendNamed(b)));
-  L.set('gptel-backend', models.preferred);
-  L.defvar('gptel-tiers', jsonToScheme(S, models.backends.get(models.preferred || '')?.tiers || {}), 'Alist of tier name to model for the default backend (R12.6).');
-  installGptel(owner, sharedModels, boundary);
+  L.set('ai-chat-backend', models.preferred);
   for (const name of ['models.scm', 'microagent-commands.scm', 'microagent.scm']) L.evalText(N.shippedConfig(name)!);
   Ed.hooks.localAi = {
     async call(cmd, args, buffer) {
@@ -511,76 +505,6 @@ function install() {
     },
   };
   return configDir;
-}
-
-// Use the same legacy source policy and provider as ai-request; the Scheme wrapper owns UI callbacks and markers.
-function installGptel(owner: AiOwner, models: AiModels, boundary: ReturnType<typeof installAi>) {
-  const { Ed, L, threads } = owner, { S } = L;
-  const fields = (value: SchemeValue) => Object.fromEntries(S.arr(value).map((p: SchemeValue) => [p.car.name, p.cdr]));
-  const running = new WeakMap<EdBuffer, EdJob<SchemeValue>>();
-  function start(backend: Backend, options: SchemeValue, onText: SchemeValue, finish: SchemeValue, fail: SchemeValue, marker?: EdMarker) {
-    const b = models.backendNamed(backend, 'gptel'), request = fields(options), principal = threads.current;
-    const messages = typeof request.prompt === 'string' ? [{ role: 'user', content: request.prompt, source: request.source }]
-      : S.arr(request.messages ?? S.NIL).map((m: SchemeValue) => fields(m));
-    if (request.system) messages.push({ role: 'system', content: request.system });
-    const name = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;
-    const { model, tier } = models.resolve(b, name(request.tier), name(request.model));
-    const target = marker?.buffer ?? Ed.E.current;
-    const job = Ed.jobs.start({ name: `gptel ${b.name}`, kind: 'ai', owner: target }, async (ctx: EdJobContext) => {
-      const thread = threads.spawn(function* () {
-        const check = () => ctx.throwIfCancelled();
-        try {
-          const prepared = yield* boundary.prepareLegacy(principal, b, messages, {
-            project: request.project, check, progress: message => ctx.progress({ message }),
-          });
-          const stream = models.singleRoundG(b, { model, tier, tools: [], messages: prepared.messages,
-            maxTokens: request['max-tokens'], temperature: request.temperature, effort: request.effort }, prepared.recheck,
-            function* () { yield* boundary.finishLegacy(prepared, 'sent', check); });
-          let text = '', result: RoundResult;
-          try {
-            let value: SchemeValue;
-            for (;;) {
-              const step = stream.next(value);
-              if (step.done) { result = step.value; break; }
-              try {
-                if (step.value instanceof RoundDelta) {
-                  text += step.value.text; ctx.write(step.value.text);
-                  if (onText) yield* S.applyG(onText, [text]);
-                  value = undefined;
-                } else value = yield step.value;
-              } catch (e) { stream.throw(e); throw e; }
-            }
-          } finally { stream.return(undefined!); }
-          const usage = result.usage ?? { input: 0, output: 0 };
-          const answer = jsonToScheme(S, { text, model, tier, truncated: result.reason === 'length', 'input-tokens': usage.input, 'output-tokens': usage.output, rounds: 1 });
-          if (finish) yield* S.applyG(finish, [answer]);
-          return answer;
-        } catch (e) {
-          if (fail && !(e instanceof Aborted || e instanceof S.Interrupt || e instanceof S.Unwind)) yield* S.applyG(fail, [e]);
-          throw e;
-        }
-      }, { name: `gptel ${b.name}`, buffer: target });
-      ctx.onCancel(() => { thread.kill(); return thread.done.then(() => {}, () => {}); });
-      return await thread.done;
-    });
-    running.set(target, job);
-    const release = () => { if (running.get(target) === job) running.delete(target); marker?.release(); };
-    void job.promise.then(release, release);
-    return job;
-  }
-  L.D('%gptel-running?', 'buffer', 'Whether GPTel is running in BUFFER.', ([b]: SchemeValue[]) => running.has(b));
-  L.D('%gptel-abort', 'buffer', 'Cancel the GPTel request running in BUFFER.', ([b]: SchemeValue[]) => {
-    const job = running.get(b); if (!job) return false;
-    job.cancel(); return true;
-  });
-  L.D('%model-stream', 'backend request on-text on-done on-error [marker]', 'Start a guarded GPTel job.',
-    ([b, req, delta, done, fail, marker]: SchemeValue[]) => start(b, req, delta, done, fail, marker || undefined));
-  const wait = L.D('%model-request', 'backend request [on-text]', 'Run a guarded GPTel job and return its result.', () => {
-    throw new S.SchemeError('cannot-block', 'GPTel cannot wait here', []);
-  });
-  wait.gen = function* ([b, req, delta]: SchemeValue[]) {
-    return yield new S.Block(start(b, req, delta, false, false).promise, 'GPTel reply');
-  };
 }
 
 Object.assign(globalThis, { EdNativeAi: { install, connectPi, installImage: installStandaloneImage } });

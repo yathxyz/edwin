@@ -42,8 +42,8 @@ test('Pi auth is first for scratch, origin-bound, private and read-only', async 
   const frame = new EditClient(dir.cfg.socket, { kind: 'frame' });
   t.after(async () => { frame.close(); await stopEdwind(daemon); fs.rmSync(dir.root, { recursive: true, force: true }); });
   await frame.connect(); await frame.hello();
-  assert.equal((await frame.form('gptel-backend')).value, '"pi-openai"');
-  assert.doesNotMatch((await frame.form('(gptel-backends)')).value, /pi-anthropic/);
+  assert.equal((await frame.form('ai-chat-backend')).value, '"pi-openai"');
+  assert.doesNotMatch((await frame.form('(ai-backends)')).value, /pi-anthropic/);
   assert.equal((await frame.open(file)).error?.code, 'refused_path');
   const reply = await frame.request({ t: 'call', buf: null, ctx: {}, cmd: 'ai-chat', args: ['plain', [['user', 'Ephemeral line', {}]]] });
   assert.equal(reply.error, undefined, JSON.stringify(reply.error));
@@ -93,7 +93,7 @@ test('Pi auth is first for scratch, origin-bound, private and read-only', async 
   assert.equal(backend.value, JSON.stringify(piCatalog.openai.groups[0].endpoint), JSON.stringify(backend.error));
   const other = await frame.form('(guard (e (else (condition/report-string e))) (ai-pi-backend "wrong" "anthropic" (list "m") (list)))');
   assert.match(other.value, /configured Pi profile|no backend named/);
-  await frame.form('(set! gptel-backend "Writing")');
+  await frame.form('(set! ai-chat-backend "Writing")');
   fs.writeFileSync(path.join(dir.dirs.notes, 'draft.md'), 'A draft');
   assert.equal((await frame.open('draft.md')).text, 'A draft');
   const sent = await frame.request({ t: 'call', buf: 'draft.md', ctx: { point: 8 }, cmd: 'ai-chat', args: [] });
@@ -171,7 +171,7 @@ test('clean startup, Pi browser sign-in, account reload, and model selection', a
   const frame = new EditClient(dir.cfg.socket, { kind: 'frame' });
   t.after(async () => { frame.close(); await stopEdwind(daemon); fs.rmSync(dir.root, { recursive: true, force: true }); });
   await frame.connect(); await frame.hello();
-  assert.equal((await frame.form('(list gptel-backend (gptel-backends))')).value, '(#f ())');
+  assert.equal((await frame.form('(list ai-chat-backend (ai-backends))')).value, '(#f ())');
   await frame.form('(set! debug-on-error #f)');
   const first = await frame.request({ t: 'call', buf: null, ctx: {}, cmd: 'ai-chat', args: ['plain', [['user', 'Private text', {}]]] });
   assert.match(JSON.stringify(first.error), /microagent-login/);
@@ -220,12 +220,12 @@ test('clean startup, Pi browser sign-in, account reload, and model selection', a
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.deepEqual(JSON.parse(saved).openai, other);
   assert.equal(JSON.parse(saved)['openai-codex'].access, access);
-  assert.equal((await frame.form('(begin (microagent-login "openai-codex / OAuth") gptel-backend)')).value, '"pi-openai-codex"');
+  assert.equal((await frame.form('(begin (microagent-login "openai-codex / OAuth") ai-chat-backend)')).value, '"pi-openai-codex"');
   const choices = await frame.form('(map car (microagent--choices))');
   assert.match(choices.value, /pi-openai-codex \/ gpt/);
   assert.doesNotMatch(choices.value, /anthropic|Claude|fixture/i);
   const model = piCatalog['openai-codex'].groups[0].models[1];
-  assert.equal((await frame.form('(begin (microagent-model "pi-openai-codex / ' + model + '") gptel-model)')).value, JSON.stringify(model));
+  assert.equal((await frame.form('(begin (microagent-model "pi-openai-codex / ' + model + '") ai-chat-model)')).value, JSON.stringify(model));
   assert.doesNotMatch(daemon.logs, /fixture-refresh|Private text/);
 
   const abort = new AbortController();
@@ -262,7 +262,7 @@ test('the picker covers every Pi chat provider and model, and refreshes without 
   fs.writeFileSync(file, JSON.stringify(accounts), { mode: 0o600 });
   const picker = await client.form('(length (microagent--choices))');
   assert.equal(picker.value, String(count), JSON.stringify(picker.error));
-  assert.equal((await client.form('(begin (microagent-login "deepseek / API key") gptel-backend)')).value, '"pi-deepseek"');
+  assert.equal((await client.form('(begin (microagent-login "deepseek / API key") ai-chat-backend)')).value, '"pi-deepseek"');
 });
 
 test('Pi key login and a DeepSeek chat round use the provider URL, authorization and decoder', async t => {
