@@ -1560,7 +1560,7 @@ fn command_catalog_keeps_editor_commands_visible_in_standalone() {
         assert!(!standalone.contains(name), "retired command still visible: {name}");
     }
     for name in [
-        "find-file", "ai-agent", "ai-chat-use-external", "ai-chat-export-to-agent", "ai-chat",
+        "find-file", "ai-chat",
         "microagent", "microagent-prompt", "microagent-abort", "second-brain-status",
         "notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild",
         "markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes",
@@ -1580,7 +1580,7 @@ fn command_catalog_keeps_editor_commands_visible_in_standalone() {
         let c = client(&d);
         let attached = catalog(&mut Pty::spawn_program(&d, &c, &["--socket", &up.socket], &[]), &d);
         up.finish();
-        assert!(attached.contains("find-file") && attached.contains("ai-agent"));
+        assert!(attached.contains("find-file") && attached.contains("ai-chat"));
         assert_eq!(attached.contains("agent-session-start"), hub_enabled);
         let missing: Vec<_> = attached.difference(&standalone)
             .filter(|name| !ATTACHMENT_ONLY.contains(&name.as_str()))

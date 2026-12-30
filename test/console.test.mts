@@ -27,7 +27,6 @@ const chatStalled = Promise.withResolvers<void>(), chatStreamClosed = Promise.wi
 let openAIProviderCalls = 0;
 let openAIInput: unknown, cutInput: unknown;
 let contextInput: unknown;
-const chatInputs: unknown[] = [];
 const gateReached = Promise.withResolvers<void>(), gateRelease = Promise.withResolvers<void>();
 const sse = (x: unknown) => `data: ${JSON.stringify(x)}\n\n`;
 const provider = http.createServer((req, res) => {
@@ -38,7 +37,6 @@ const provider = http.createServer((req, res) => {
     lastRequest = { path: req.url!, model };
     lastModelMessages = input.messages;
     if (req.url === '/ai-fixture-context') contextInput = input;
-    if (req.url === '/ai-fixture-chat') chatInputs.push(input);
     if (req.url === '/ai-fixture-redirect') { res.writeHead(307, { location: '/ai-fixture-context' }); res.end(); return; }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     if (req.url === '/ai-fixture-openai' || req.url === '/ai-fixture-bad-tool') {
@@ -366,22 +364,22 @@ test('region destination displays a diff, then rejects a changed revision even a
   } finally { client.close(); }
 });
 
-test('chat destinations append deltas without reading chat text as input; missing stops stay errors', { timeout: 8000 }, async () => {
+test('a value destination keeps the partial text and reads no buffer as input; missing stops stay errors', { timeout: 8000 }, async () => {
   const c = new EditClient(dir.cfg.socket);
   await c.connect(); await c.hello();
   try {
     const result = await c.form(`(begin
       (define view (get-buffer-create "*AI fixture view*"))
       (with-current-buffer view (insert "Do not send this transcript."))
-      (define chat (ai-start "Chat view" (lambda (cancel)
+      (define cut-job (ai-start "Cut" (lambda (cancel)
         (ai-collect (ai-request (list (ai-message 'user "Only this prompt")) '()
           (ai-backend "Local fixture" 'anthropic "${origin}/ai-fixture-cut" "fixture" #f '()) '() cancel)
-          (ai-destination 'chat view)))))
-      (let ((reply (job-wait chat)))
+          (ai-destination 'value #f)))))
+      (let ((reply (job-wait cut-job)))
         (list (assq-ref reply 'text) (assq-ref reply 'reason) (not (assq-ref reply 'condition))
               (with-current-buffer view (buffer-string)))))`);
     assert.equal(result.error, undefined, JSON.stringify(result.error));
-    assert.equal(result.value, '("Hello" error #f "Do not send this transcript.\\n\\nAssistant (Local fixture):\\nHello")');
+    assert.equal(result.value, '("Hello" error #f "Do not send this transcript.")');
     assert.match(JSON.stringify(cutInput), /Only this prompt/);
     assert.doesNotMatch(JSON.stringify(cutInput), /Do not send/);
   } finally { c.close(); }
@@ -564,75 +562,30 @@ test('the session journal survives detached values, replay, compaction and a fai
   }
 });
 
-test('plain chat sends the session log, renders finalized turns and reopens read-only', { timeout: 8000 }, async () => {
-  const c = new EditClient(dir.cfg.socket, { kind: 'frame' });
-  await c.connect(); await c.hello();
-  try {
-    assert.equal((await c.form(`(begin
-      (define ui-chat-driver (ai-register-backend!
-        (ai-backend "Plain chat fixture" 'anthropic "${origin}/ai-fixture-chat" "fixture" #f '())))
-      (set! gptel-backend "Plain chat fixture"))`)).error, undefined);
-    const created = await c.call('ai-chat-new-view', ['Console chat']);
-    assert.equal(created.error, undefined, JSON.stringify(created.error));
-    const id = created.value;
-    const opened = await c.open(id);
-    assert.match(opened.text!, /AI chat.*Console chat/);
-    assert.ok(opened.meta?.readOnly);
-    for (const text of ['first prompt', 'second prompt']) {
-      const rid = c.newRid();
-      c.send({ t: 'call', cmd: 'ai-chat-send', rid, buf: id, ctx: {} });
-      const ask = await c.next(m => m.t === 'ask' && m.rid === rid);
-      assert.equal(ask.prompt, 'AI message: ');
-      c.send({ t: 'answer', rid, value: text });
-      assert.equal((await c.next(m => m.t === 'result' && m.rid === rid)).error, undefined);
-      await c.next(m => m.t === 'edits' && m.buf === id && m.ops.some((op: [number, string, string]) => op[1].includes('pending)')));
-    }
-    assert.deepEqual((await c.call('ai-chat-view-list')).value[0], id);
-    assert.equal((await c.call('ai-chat-reopen-view', [id])).value, id);
-    const rendered = await c.open(id);
-    assert.match(rendered.text!, /You:\nfirst prompt\n\nAssistant:\nHello\n\nYou:\nsecond prompt\n\nAssistant:\nHello/);
-    assert.equal((await c.edit(id, rendered.ver!, [[0, '', 'injected']])).code, 'read_only');
-    assert.match(JSON.stringify(chatInputs.at(-1)), /first prompt.*Hello.*second prompt/);
-    assert.doesNotMatch(JSON.stringify(chatInputs.at(-1)), /Assistant:|You:|pending/);
-    const exported = await c.call('ai-chat-export-markdown', [id]);
-    assert.equal(exported.error, undefined, JSON.stringify(exported.error));
-    assert.equal(exported.value, '# AI chat — Console chat\n\n## You\n\nfirst prompt\n\n## Assistant\n\nHello\n\n## You\n\nsecond prompt\n\n## Assistant\n\nHello\n');
-    await visit(id);
-    await Ed.runCommand(L.intern('ai-chat-export')); await Ed.whenIdle();
-    assert.equal(E.current.mode, 'markdown-mode');
-    assert.equal(E.current.text, exported.value);
-    assert.equal(!!E.current.readOnly, false);
-  } finally { await c.form('(set! gptel-backend "anthropic")'); c.close(); }
-});
-
-test('a turn sent from a frame that then closes still reaches its chat, and no other frame receives it', { timeout: 10000 }, async () => {
+test('a turn sent from a frame that then closes still reaches its note, and no other frame receives it', { timeout: 10000 }, async () => {
   const a = new EditClient(dir.cfg.socket, { kind: 'frame' }), b = new EditClient(dir.cfg.socket, { kind: 'frame' });
   await a.connect(); await a.hello(); await b.connect(); await b.hello();
   try {
     assert.equal((await a.form(`(begin
       (ai-register-backend! (ai-backend "Gated chat fixture" 'anthropic "${origin}/ai-fixture-chat-gate" "fixture" #f '()))
       (set! gptel-backend "Gated chat fixture"))`)).error, undefined);
-    const id = (await a.call('ai-chat-new-view', ['Gated chat'])).value;
+    const id = note('gated.md', 'gated prompt');
     await a.open(id);
-    const rid = a.newRid();
-    a.send({ t: 'call', cmd: 'ai-chat-send', rid, buf: id, ctx: {} });
-    await a.next(m => m.t === 'ask' && m.rid === rid);
-    a.send({ t: 'answer', rid, value: 'gated prompt' });
-    assert.equal((await a.next(m => m.t === 'result' && m.rid === rid)).error, undefined);
+    const sent = await a.request({ t: 'call', cmd: 'ai-chat', args: [], buf: id, ctx: { point: 13 } });
+    assert.equal(sent.error, undefined, JSON.stringify(sent.error));
     await gateReached.promise;
     a.close();
     gateRelease.resolve();
-    // The editor owner, not a frame, reads the view: the turn finished there with the frame gone.
+    // The editor owner, not a frame, holds the note: the turn finished there with the frame gone.
     const owner = new EditClient(dir.cfg.socket);
     await owner.connect(); await owner.hello();
-    const view = JSON.stringify(id.slice(5));
     let text = '';
-    for (let t0 = Date.now(); !/Assistant:\nHello/.test(text) && Date.now() - t0 < 8000; await sleep(20))
-      text = JSON.parse((await owner.form(`(with-current-buffer (get-buffer ${view}) (buffer-string))`)).value ?? '""');
+    for (let t0 = Date.now(); !/Hello/.test(text) && Date.now() - t0 < 8000; await sleep(20))
+      text = JSON.parse((await owner.request({ t: 'call', form: '(buffer-string)', buf: id, ctx: {} })).value ?? '""');
     owner.close();
-    assert.match(text, /You:\ngated prompt\n\nAssistant:\nHello/);
+    assert.equal(text, 'gated prompt\n\nHello');
     await sleep(50);
-    assert.deepEqual(b.queue.filter(m => m.buf === id), [], 'the other frame received nothing of the chat');
+    assert.deepEqual(b.queue.filter(m => m.buf === id), [], 'the other frame received nothing of the note');
   } finally {
     a.close(); b.close();
     const c = new EditClient(dir.cfg.socket);
@@ -640,15 +593,19 @@ test('a turn sent from a frame that then closes still reaches its chat, and no o
   }
 });
 
-test('closing a chat cancels its active and queued turns without logging partial output', { timeout: 8000 }, async () => {
+test('closing a session cancels its active and queued turns without logging partial output', { timeout: 8000 }, async () => {
   const c = new EditClient(dir.cfg.socket);
   await c.connect(); await c.hello();
   try {
     const created = await c.form(`(begin
       (define closing-session (ai-session "Closing fixture" #f #f))
       (define closing-backend (ai-backend "Closing fixture" 'anthropic "${origin}/ai-fixture-chat-stall" "fixture" #f '()))
-      (define closing-active (ai-chat-submit closing-session "active" closing-backend))
-      (define closing-queued (ai-chat-submit closing-session "queued" closing-backend))
+      (define (closing-turn text)
+        (ai-start text (lambda (cancel)
+          (ai-run-turn closing-session (ai-message 'user text) '() closing-backend '() #f (ai-destination 'value #f) cancel))
+          closing-session))
+      (define closing-active (closing-turn "active"))
+      (define closing-queued (closing-turn "queued"))
       (job? closing-active))`);
     assert.equal(created.value, '#t', JSON.stringify(created.error));
     await chatStalled.promise;
@@ -656,8 +613,8 @@ test('closing a chat cancels its active and queued turns without logging partial
       (ai-session-close! closing-session)
       (list (job-status closing-active) (job-status closing-queued)
             (map (lambda (m) (assq-ref m 'text)) (ai-history closing-session))
-            (with-current-buffer (ai-chat-view closing-session) (buffer-string))))`);
-    assert.equal(closed.value, '(cancelled cancelled ("active") "AI chat — Closing fixture\\n\\nYou:\\nactive\\n")', JSON.stringify(closed.error));
+            (length (ai-session-entries closing-session))))`);
+    assert.equal(closed.value, '(cancelled cancelled ("active") 1)', JSON.stringify(closed.error));
     await chatStreamClosed.promise;
   } finally { c.close(); }
 });

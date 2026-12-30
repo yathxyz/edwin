@@ -118,6 +118,30 @@ Tools are ai-tool handles explicitly made available by your Scheme configuration
                                             (symbol->string value) value) #f))))
       (else ""))))
 
+(define (ai-run-turn session prompt tools backend options resolver destination cancel)
+  "Run one prompt with a bounded tool loop. Log before dispatch and before another round."
+  (unless (%ai-loopback-backend? backend) (user-error "AI tool turns require a loopback backend"))
+  (let ((specs (map ai-tool-spec tools)))
+    (ai-append! session 'message prompt)
+    (let loop ((rounds 8) (calls-left 16))
+      (let* ((r (ai-collect (ai-request (ai-history session) specs backend options cancel) destination))
+             (why (assq-ref r 'reason))
+             (calls (assq-ref r 'calls)))
+        (ai-append! session 'reply r)
+        (cond
+         ((eq? why 'tools)
+          (if (or (<= rounds 1) (> (length calls) calls-left))
+              (begin (ai-append! session 'note "Tool budget reached; no remaining calls ran.") r)
+              (begin
+                (for-each (lambda (call)
+                            (ai-append! session 'result (ai-dispatch! session tools call resolver cancel)))
+                          calls)
+                (loop (- rounds 1) (- calls-left (length calls))))))
+         ((eq? why 'done)
+          (let ((next (and (> rounds 1) (ai-turn-next session r))))
+            (if next (begin (ai-append! session 'message next) (loop (- rounds 1) calls-left)) r)))
+         (else r))))))
+
 (define (microagent--number attrs preset key)
   (let* ((raw (assq-ref attrs key))
          (value (if raw (string->number raw) (assq-ref preset key))))

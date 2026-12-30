@@ -2336,15 +2336,6 @@ fn ai_sha256(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, m
     ret_str(scope, &mut rv, &crate::module_manager::sha256(&bytes));
 }
 
-#[cfg(target_os = "linux")]
-fn proc_pins_available(
-    scope: &mut v8::HandleScope,
-    _args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue,
-) {
-    rv.set(v8::Boolean::new(scope, true).into());
-}
-
 fn proc_start_gate_available(
     scope: &mut v8::HandleScope,
     _args: v8::FunctionCallbackArguments,
@@ -2799,25 +2790,6 @@ fn proc_spec<'s>(
     if let Some(v) = get(scope, "cwdHandle")? {
         if !v.is_uint32() { return Err("procSpawn: invalid cwdHandle".into()) }
         spec.cwd_handle = Some(v.uint32_value(scope).ok_or("procSpawn: invalid cwdHandle")?);
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(v) = get(scope, "pin")? {
-        let pin = v.try_cast::<v8::Object>().map_err(|_| "procSpawn: invalid pin")?;
-        let stamp = |scope: &mut v8::HandleScope<'s>, key: &str| -> Result<String, String> {
-            let text = opt(scope, pin, key)?
-                .and_then(|v| v.try_cast::<v8::String>().ok())
-                .ok_or_else(|| format!("procSpawn: invalid pin.{key}"))?;
-            Ok(text.to_rust_string_lossy(scope))
-        };
-        spec.pin = Some(proc::PathStamps {
-            executable: stamp(scope, "executable")?,
-            cwd: stamp(scope, "cwd")?,
-        });
-    }
-    // Darwin cannot execute the approved executable by descriptor. Never run its pathname instead.
-    #[cfg(target_os = "macos")]
-    if get(scope, "pin")?.is_some() {
-        return Err("procSpawn: reviewed process pinning is not supported on macOS".into());
     }
     if let Some(v) = get(scope, "env")? {
         let env =
@@ -3553,7 +3525,6 @@ macro_rules! natives {
             "writeHistoryRecord" write_history_record, "writeSettingsFile" write_settings_file, "waitStateWrite" wait_state_write, "stateWriting" state_writing,
             "fileStamp" file_stamp, "sameFile" same_file, "realpath" realpath, "readDir" read_dir,
             "aiFileIdentity" ai_file_identity, "aiSha256" ai_sha256,
-            #[cfg(target_os = "linux")] "procPinsAvailable" proc_pins_available,
             "procStartGateAvailable" proc_start_gate_available,
             "gitIndex" git_index,
             "gitViewOpen" git_view_open, "gitViewClose" git_view_close,
@@ -3832,35 +3803,11 @@ mod tests {
                   { get env() { fail(); } },
                   { env: { get EDWIN_TEST() { fail(); } } },
                   { env: { EDWIN_TEST: { toString: fail } } },
-                  { get pin() { fail(); } },
-                  { pin: { executable: 'test stamp', get cwd() { fail(); } } },
                 ].every(opts => {
                   try { __n.procSpawn(['/bin/true'], opts); }
                   catch (caught) { return caught === exception && __n.procList().length === before; }
                   return false;
                 });
-            "#).unwrap();
-            let value = v8::Script::compile(scope, body, None).unwrap().run(scope).unwrap();
-            assert!(value.is_true());
-        });
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn proc_spawn_refuses_reviewed_pins_without_launching() {
-        on_v8(|| {
-            let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
-            let scope = &mut v8::HandleScope::new(isolate);
-            let context = v8::Context::new(scope, Default::default());
-            let scope = &mut v8::ContextScope::new(scope, context);
-            super::install(scope, context);
-            let body = v8::String::new(scope, r#"
-                const before = __n.procList().length;
-                let error;
-                try { __n.procSpawn(['/bin/true'], { cwd: '/', pin: { executable: 'stamp', cwd: 'stamp' } }); }
-                catch (caught) { error = caught.message; }
-                error === 'procSpawn: reviewed process pinning is not supported on macOS' &&
-                  __n.procList().length === before;
             "#).unwrap();
             let value = v8::Script::compile(scope, body, None).unwrap().run(scope).unwrap();
             assert!(value.is_true());

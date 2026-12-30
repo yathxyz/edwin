@@ -189,7 +189,6 @@ pub const SCM: &[(&str, &str)] = &[
     ("session-timeline.scm", include_str!("../../scm/session-timeline.scm")),
     ("session-context.scm", include_str!("../../scm/session-context.scm")),
     ("prompt-window.scm", include_str!("../../scm/prompt-window.scm")),
-    ("ai-agent.scm", include_str!("../../scm/ai-agent.scm")),
     ("microagent.scm", include_str!("../../scm/microagent.scm")),
     ("ai-commands.scm", include_str!("../../scm/ai-commands.scm")),
     ("ai.scm", include_str!("../../scm/ai.scm")),

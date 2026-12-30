@@ -6555,7 +6555,7 @@ function withDefault(prompt: string, def?: string) { return def ? prompt.replace
 const specCodes: Record<string, () => Promise<SchemeValue[]>> = {};
 type BoundDebuggerCommand = () => SchemeValue | Promise<SchemeValue>;
 type BindSelectedCommand = (def: SchemeValue, confirmed: boolean) => BoundDebuggerCommand | undefined;
-async function specArgs(spec: string, typed?: (text: string) => void, selected?: (def: SchemeValue, confirmed: boolean) => void) {
+async function specArgs(spec: string, selected?: (def: SchemeValue, confirmed: boolean) => void) {
   const out: SchemeValue[] = [];
   let s = spec;
   while (s && '*^@'.includes(s[0])) { if (s[0] === '*') checkRO(E.current); s = s.slice(1); }
@@ -6577,7 +6577,7 @@ async function specArgs(spec: string, typed?: (text: string) => void, selected?:
       case 'd': out.push(E.current.pt + 1); break;
       case 'm': if (E.current.mark === null) signal('error', 'The mark is not set now'); out.push(E.current.mark! + 1); break;
       case 'i': out.push(false); break;
-      case 's': case 'M': { const text = await readMini(prompt, ''); typed?.(text); out.push(text); break; }
+      case 's': case 'M': out.push(await readMini(prompt, '')); break;
       case 'n': { const v = await readMini(prompt, ''); const n = Number(v); if (v.trim() === '' || isNaN(n)) signal('error', 'Please enter a number.'); out.push(n); break; }
       case 'N': if (E.prefixArg !== null) out.push(prefixNumeric(E.prefixArg)); else { const v = await readMini(prompt, ''); out.push(Number(v) || 0); } break;
       case 'x': out.push(L.read(await readMini(prompt, ''))); break;
@@ -6761,17 +6761,15 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   const localAi = f.where === 'server' ? hooks.localAi : undefined;
   const initiatingFrame = localAi && E.frame;
   const canWait = !!L.prop(f, 'cooperative-command');
-  let typed: string | null = null;
   let args: SchemeValue[];
   let selected: BoundDebuggerCommand | undefined;
   if (typeof spec === 'function' && (spec as SchemeProcedure).jsSpec) args = await (spec as () => Promise<SchemeValue[]>)();
   else {
     if (typeof spec === 'function') {
-      spec = localAi ? localAi.run(spec as SchemeProcedure, [], null) : commandProcedure(spec as SchemeProcedure, [], canWait, lifecycle);
+      spec = localAi ? localAi.run(spec as SchemeProcedure, []) : commandProcedure(spec as SchemeProcedure, [], canWait, lifecycle);
       if (spec && typeof (spec as Promise<SchemeValue>).then === 'function') spec = await spec;
     }
-    if (typeof spec === 'string') args = await specArgs(spec, localAi && (text => { typed = text; }),
-      bindSelected && ((def, confirmed) => { selected = bindSelected(def, confirmed); }));
+    if (typeof spec === 'string') args = await specArgs(spec, bindSelected && ((def, confirmed) => { selected = bindSelected(def, confirmed); }));
     else if (spec === false || spec === undefined || spec === L.UNSPEC) args = [];
     else args = arr(spec);
   }
@@ -6798,7 +6796,7 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   requireInputTarget(input);
   L.resetOps();
   if (selected) return selected();
-  const r = localAi ? localAi.run(f, args, typed) : commandProcedure(f, args, canWait, lifecycle, key);
+  const r = localAi ? localAi.run(f, args) : commandProcedure(f, args, canWait, lifecycle, key);
   const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
   if (said) said();
   return v;

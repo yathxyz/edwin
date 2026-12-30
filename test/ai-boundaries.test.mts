@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { AcpPeer } from '../server/ai-acp-protocol.mts';
 import { EDWIN, EditClient, makeDir, startEdwind, stopEdwind } from './edit-client.mts';
 import type { EdwindChild, Msg, TestDir } from './edit-client.mts';
 
@@ -299,24 +298,6 @@ test('inline completion sends a bounded current-file window and only explicitly 
   }
 });
 
-test('an answer that is complete stays where it is in the chat, so that its reader keeps his place', async t => {
-  const frame = await connect(t, 'frame'), id = value(await frame.call('ai-chat-new-view', ['Kept place']));
-  await frame.open(id);
-  assert.equal(await form(frame, `(assq-ref (job-wait (ai-chat-submit (ai-chat-session) "Fresh question" ${backend('kept-place')})) 'reason)`, id), 'done');
-  const ops = frame.queue.filter(m => m.t === 'edits' && m.buf === id).flatMap(m => m.ops as [number, string, string][]);
-  assert.ok(ops.some(([, , ins]) => ins.includes('Recorded reply'))); assert.ok(!ops.some(([, del]) => del.includes('Recorded reply')), q(ops));
-  assert.match((await frame.open(id)).text!, /\nAssistant:\nRecorded reply\n$/);
-});
-
-test('a chat shows its new summary, also when that shares half an emoji with what it replaces', async t => {
-  const c = await connect(t), id = value(await c.call('ai-chat-new-view', ['Emoji']));
-  for (const [first, summary] of [['one 🤔', 'both 🔔'], ['first', 'both 😀'], ['second', 'both 😁']]) {
-    await form(c, `(let* ((s (ai-chat-session)) (cut (ai-append! s 'message (ai-message 'user ${q(first)}))))
-      (ai-append! s 'message (ai-message 'user "kept")) (ai-compact! s cut ${q(summary)}))`, id);
-    assert.equal((await c.open(id)).text, `AI chat — Emoji\n\nContext:\n${summary}\n\nYou:\nkept\n`);
-  }
-});
-
 test('Microagent sends scratch once to the displayed remote recipient and only takes the selected text', async t => {
   const frame = await connect(t, 'frame'), other = await connect(t, 'frame');
   await form(frame, `(begin (ai-register-backend! ${backend('scratch-remote')}) (set! gptel-backend "Boundary fixture"))`);
@@ -338,38 +319,11 @@ test('a failed round drops the streamed reply but retains its input in replayed 
     (define boundary-failed-session
       (ai-session "Failed chat" #f (lambda (entry)
         (set! boundary-journal (cons entry boundary-journal)) #t)))
-    (guard (e (else 'failed))
-      (job-wait (ai-chat-submit boundary-failed-session "Retained input" ${local}))))`), 'failed');
+    (assq-ref (job-wait (ai-start "Failed turn" (lambda (cancel)
+      (ai-run-turn boundary-failed-session (ai-message 'user "Retained input") '() ${local} '() #f
+                   (ai-destination 'value #f) cancel)) boundary-failed-session)) 'reason))`), 'error');
   assert.equal(records('broken').length, 1);
-  assert.equal(await form(c, `(map (lambda (entry) (assq-ref entry 'kind)) boundary-journal)`), '(message)');
+  assert.equal(await form(c, `(map (lambda (entry) (assq-ref entry 'kind)) boundary-journal)`), '(reply message)');
   assert.equal(await form(c, `(map (lambda (m) (assq-ref m 'text))
     (ai-history (ai-session-replay "Replayed failure" (reverse boundary-journal))))`), '("Retained input")');
-});
-
-test('ACP refuses editor file, terminal, and browser RPCs without dispatching them', async t => {
-  const outbound: Msg[] = [], inbound: Msg[] = [];
-  const refused = ['fs/read_text_file', 'fs/write_text_file', 'terminal/create', 'terminal/output',
-    'terminal/wait_for_exit', 'terminal/kill', 'terminal/release', 'browser/open'];
-  const peer = new AcpPeer({
-    write(line) {
-      const m = JSON.parse(line);
-      outbound.push(m);
-      const result = (r: Msg) => inbound.push({ jsonrpc: '2.0', id: m.id, result: r });
-      if (m.method === 'initialize') result({ protocolVersion: 1 });
-      if (m.method === 'session/new') result({ sessionId: 'fixture' });
-      if (m.method === 'session/prompt') {
-        refused.forEach((method, i) => inbound.push({ jsonrpc: '2.0', id: `peer-${i}`, method, params: {} }));
-        result({ stopReason: 'end_turn' });
-      }
-    },
-    async next() { const m = inbound.shift(); return m ? q(m) + '\n' : null; },
-    close() {},
-  });
-  t.after(() => peer.close());
-  assert.equal((await peer.call('initialize', { protocolVersion: 1 }).next()).done, true);
-  assert.equal((await peer.call('session/new', { cwd: dir.dirs.notes, mcpServers: [] }).next()).done, true);
-  const turn = peer.call('session/prompt', { sessionId: 'fixture', prompt: [{ type: 'text', text: 'Typed question' }] });
-  assert.deepEqual(await turn.next(), { done: true, value: { stopReason: 'end_turn' } });
-  assert.deepEqual(outbound.slice(3), refused.map((_, i) => ({ jsonrpc: '2.0', id: `peer-${i}`,
-    error: { code: -32601, message: 'Method not found' } })));
 });

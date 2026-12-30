@@ -533,7 +533,6 @@ const deliver: EdNativeProcHandler = (id, kind, data) => {
   on(kind, data);
 };
 const proc: EdHostProc = {
-  pinnedLaunches: N.procPinsAvailable?.() === true,
   supportsStartGate: N.procStartGateAvailable?.() === true,
   vcProgram: N.vcProgram,
   ...(N.gitViewOpen && N.gitViewClose ? { gitView(common: string, object: string, refs: string, data: string) {

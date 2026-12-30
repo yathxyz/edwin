@@ -19,7 +19,7 @@ const signals = new Set(['TERM', 'KILL', 'INT', 'HUP', 'QUIT', 'STOP', 'CONT', '
 
 export type ProcExit = { code: number | null; signal: string | null; timedOut: boolean; truncated: boolean; stdoutComplete?: boolean; groupComplete?: boolean; error?: string };
 export type ProcHandler = (kind: 'prepared' | 'out' | 'err' | 'exit', data: string | ProcExit) => void;
-export interface SpawnOptions { cwd?: string; cwdHandle?: number; startGate?: boolean; waitGroup?: boolean; pin?: { executable: string; cwd: string }; env?: Record<string, string | null>; clearEnv?: boolean; timeout?: number; maxBytes?: number; lossy?: boolean; rawStdout?: boolean; merge?: boolean; pty?: [number, number] }
+export interface SpawnOptions { cwd?: string; cwdHandle?: number; startGate?: boolean; waitGroup?: boolean; env?: Record<string, string | null>; clearEnv?: boolean; timeout?: number; maxBytes?: number; lossy?: boolean; rawStdout?: boolean; merge?: boolean; pty?: [number, number] }
 export interface FakeProc {
   supportsStartGate: true;
   gitIndex: ReturnType<typeof gitIndexHost>;
@@ -201,7 +201,6 @@ export function fakeProc(): FakeProc {
     executable: file => runnable(file) ? realpathSync(file) : null,
     running: () => [...kids.keys()],
     spawn(argv, opts, on) {
-      if (opts.pin) throw new Error('The pathname-based test host cannot launch pinned processes');
       const cwdPin = opts.cwdHandle === undefined ? undefined : cwds.get(opts.cwdHandle);
       if (opts.cwdHandle !== undefined && (!cwdPin?.valid() || opts.cwd !== undefined)) throw new Error('Compile directory changed');
       if (opts.startGate && (!cwdPin || argv.length !== 3 || argv[0] !== 'sh' || argv[1] !== '-c' ||

@@ -129,43 +129,6 @@
          (item (completing-read (if session? "Microagent: " "AI chat: ") (map car choices) #f #t)))
     (call-interactively (cdr (assoc item choices)))))
 
-(define-command (ai-agent text)
-  "Run a scoped local tool turn. From a file buffer, only that buffer is shared."
-  (interactive (begin (%ai-agent-preset ai-agent-preset) "sAI agent message: ")) (:where 'server)
-  (ai-agent--submit text))
-
-(define-command (ai-chat-send text)
-  "Submit TEXT to the selected driver in this plain chat view."
-  (interactive (begin (%ai-chat-send-ready) "sAI message: ")) (:where 'server)
-  (%ai-chat-send text)
-  #f)
-
-(define-command (ai-chat-use-external)
-  "Select the configured external agent for this chat without sending its history."
-  (interactive) (:where 'server)
-  (unless ai-chat-external-driver
-    (user-error "External ACP needs a configured ai-agent-client driver and a native frame that supports reviewed launches (see docs/ai-external.md)"))
-  (%ai-chat-driver ai-chat-external-driver)
-  (message "External AI selected; the next message starts a fresh agent session"))
-
-(define-command (ai-chat-use-local)
-  "Return this chat to its model backend without replaying the external conversation."
-  (interactive) (:where 'server)
-  (%ai-chat-driver #f)
-  (message "Local AI driver selected"))
-
-(define-command (ai-chat-export-to-agent)
-  "Review and send original typed messages as a separate external agent turn."
-  (interactive) (:where 'server)
-  (%ai-chat-export-to-agent)
-  #f)
-
-(define-command (ai-chat-close-session)
-  "Cancel work and close this plain chat session, retaining its log for inspection."
-  (interactive) (:where 'server)
-  (%ai-chat-close-session)
-  #f)
-
 (define-derived-mode microagent-mode markdown-mode "Microagent"
   "A Markdown conversation with the model, preset and tokens in its mode line."
   (%microagent-refresh))

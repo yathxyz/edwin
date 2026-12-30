@@ -4,6 +4,14 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
+/// One turn with tools on the loopback model.
+const TURN: &str = r#"
+(define (fixture-turn session text tools options)
+  (ai-start "Fixture turn" (lambda (cancel)
+    (ai-run-turn session (ai-message 'user text) tools (%backend "openai") options
+                 (lambda (tool args scope) '(allow)) (ai-destination 'value #f) cancel)) session))
+"#;
+
 struct Provider {
     home: PathBuf,
     child: Child,
@@ -40,9 +48,13 @@ impl Provider {
         Pty::spawn(&self.home, args, &[("CREDENTIALS_DIRECTORY", credentials.to_str().unwrap())])
     }
 
-    fn brain_editor(&self) -> Pty {
+    fn init(&self, source: &str) {
         let init = self.home.join("config/edwin/init.scm");
-        let source = read(&init) + r#"
+        std::fs::write(&init, read(&init) + TURN + source).unwrap();
+    }
+
+    fn brain_editor(&self) -> Pty {
+        self.init(r#"
 (define memory-fixture-session (ai-session "Brain fixture" #f #f))
 (define memory-fixture-job #f)
 (define memory-fixture-sourced #f)
@@ -53,8 +65,7 @@ impl Provider {
 (define-command (memory-fixture text)
   (interactive "sBrain fixture: ") (:where 'server)
   (set! memory-fixture-job
-    (ai-agent-submit memory-fixture-session text (ai-brain-tools) (%backend "openai") '()
-      (lambda (tool args scope) '(allow))))
+    (fixture-turn memory-fixture-session text (ai-brain-tools) '()))
   #f)
 (define-command (memory-fixture-provenance)
   (interactive) (:where 'server)
@@ -65,8 +76,7 @@ impl Provider {
   (job-cancel! memory-fixture-job)
   (message "Brain fixture job cancelled")
   #f)
-"#;
-        std::fs::write(init, source).unwrap();
+"#);
         self.editor(&["-nw"])
     }
 
@@ -110,27 +120,24 @@ fn chat_request(request: &Value) -> &Value {
 }
 
 #[test]
-fn standalone_ai_chat_streams_from_a_loopback_model() {
+fn standalone_ai_chat_writes_the_whole_reply_when_it_is_done() {
     let provider = Provider::start("standalone-ai-chat", true);
     let mut t = provider.editor(&["-nw"]);
-    t.ready().keys_until("\x1bxai-chat-new-log\r", b"AI chat topic:");
-    t.keys("Offline fixture\r")
-        .keys_until("\x1bxai-chat-send\r", b"AI message:");
+    t.ready().keys("iAsk the local fixture");
     let sent = t.out.len();
-    t.keys("Ask the local fixture\r");
-    t.wait_for(sent, b"chat-head-marker");
-    assert!(!contains(&t.out[sent..], b"chat-tail-marker"), "first chunk must paint before the response is released");
-
-    let requests = provider.requests();
+    t.keys("\x1bxai-chat\r");
+    let requests = provider.wait_for_requests(&mut t, 1);
     assert_eq!(requests.len(), 1);
+    assert!(!contains(&t.out[sent..], b"chat-head-marker"), "a part of the reply was written");
     let body = chat_request(&requests[0]);
     assert_eq!(body["messages"], json!([{ "role": "user", "content": "Ask the local fixture" }]));
     assert!(body["tools"].is_null() || body["tools"] == json!([]), "plain chat advertised tools: {body}");
 
     let release = t.out.len();
     std::fs::write(provider.home.join("chat-continue"), "").unwrap();
-    t.wait_for(release, b"chat-tail-marker");
-    t.keys("\x18\x03");
+    t.wait_for(release, b"chat-head-marker chat-tail-marker");
+    t.keys_until("\x18\x03", b"discard unsaved changes");
+    t.keys("y");
     assert_eq!(t.exit(), 0);
 }
 
@@ -242,6 +249,13 @@ fn standalone_ai_inline_completion_only_edits_when_accepted() {
 #[test]
 fn standalone_ai_agent_reviews_scoped_edits_before_execution() {
     let provider = Provider::start("standalone-ai-agent", false);
+    provider.init(r#"
+(define-command (tool-fixture text)
+  (interactive "sTool fixture: ") (:where 'server)
+  (fixture-turn (ai-session "Tool fixture" #f #f) text (ai-editor-tools)
+                (list (cons 'resources (list (current-buffer)))))
+  #f)
+"#);
     let file = provider.home.join("tool.txt");
     let mut t = provider.editor(&["-nw", "tool.txt"]);
     t.ready();
@@ -250,7 +264,7 @@ fn standalone_ai_agent_reviews_scoped_edits_before_execution() {
         ("Approve this fixture edit", true),
     ];
     for (round, (prompt, approve)) in reviews.into_iter().enumerate() {
-        t.keys_until("\x1bxai-agent\r", b"AI agent message:");
+        t.keys_until("\x1bxtool-fixture\r", b"Tool fixture:");
         t.keys_until(&format!("{prompt}\r"), b"M-x ai-review-tool");
         let review = t.out.len();
         t.keys_until("\x1bxai-review-tool\r", b"Approve this exact AI operation?");
@@ -299,19 +313,18 @@ fn standalone_ai_agent_reviews_scoped_edits_before_execution() {
 #[test]
 fn standalone_ai_tools_start_programs_as_an_agent() {
     let provider = Provider::start("standalone-ai-agent-mark", false);
-    let init = provider.home.join("config/edwin/init.scm");
-    std::fs::write(&init, read(&init) + r#"
+    provider.init(r#"
 (define (fixture-mark)
   (vector-ref (local-process-run '("sh" "-c" "printf 'mark=%s;' \"$BRAIN_AGENT\"")) 2))
 (define-command (fixture-by-hand) (:where 'server)
   (message (string-append "By hand " (fixture-mark))) #f)
 (define-command (fixture-by-agent) (:where 'server)
-  (ai-agent-submit (ai-session "Mark" #f #f) "Run the fixture tool"
+  (fixture-turn (ai-session "Mark" #f #f) "Run the fixture tool"
     (list (ai-tool 'edit_buffer "Fixture" '((name . string) (old . string) (new . string)) 'read
       (lambda (args scope cancel) (message (string-append "By agent " (fixture-mark))) "done")))
-    (%backend "openai") '() (lambda (tool args scope) '(allow)))
+    '())
   #f)
-"#).unwrap();
+"#);
     let mut t = provider.editor(&["-nw"]);
     t.ready();
     t.keys_until("\x1bxfixture-by-agent\r", b"By agent mark=1;");
@@ -438,6 +451,3 @@ fn standalone_ai_brain_cancellation_closes_the_request() {
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }
-
-#[path = "../standalone_external/mod.rs"]
-mod standalone_external;

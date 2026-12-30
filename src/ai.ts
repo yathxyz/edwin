@@ -891,8 +891,6 @@ function parseChat(text: string) {
   }
   return turns.map(t => ({ role: t.role, content: t.lines.join('\n').trim() })).filter(t => t.content);
 }
-D('%ai-chat-markdown', 'text final?', 'Keep streamed Markdown from creating another chat turn.', ([text, final]: SchemeValue[]) =>
-  chatMarkdown(str(text), final === true));
 D('%ai-note-close-fence', 'text', 'The closing fence for the unmatched Markdown fence in TEXT, or an empty string.', ([text]: SchemeValue[]) =>
   openFence(str(text)));
 const priorLine = Ed.hooks.modeLine;
@@ -1462,7 +1460,7 @@ async function chatRpc(cmd: string, args: unknown[] = []): Promise<unknown> {
   if (result.error) return signal('user-error', result.error.report);
   return result.value;
 }
-const block = Ed.blockingEditorPrimitive, MOST = 64;
+const block = Ed.blockingEditorPrimitive;
 const here = () => E.frame ?? E.implicit;
 const frameLive = (f: object) => f === E.implicit || E.frames.includes(f as EdFrame);
 const label = (x: unknown) => Ed.display.cut(String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' '), 256);
@@ -1475,66 +1473,6 @@ function inFrame() {
   const frame = here();
   return Object.assign(() => { if (here() !== frame || !frameLive(frame)) signal('user-error', 'The frame changed; nothing more was done'); }, { frame });
 }
-/* WINDOW must be the selected window before anything is asked of the owner. */
-const selected = (w: SchemeValue) => { if (E.sel !== w) signal('user-error', 'A chat view is shown only in the selected window; this is a window that is not selected'); };
-interface ChatView { frame: object; id: string; __print(): string }
-const chatViews = new WeakSet<object>();
-function viewOf(x: SchemeValue): string {
-  if (!chatViews.has(x as object)) return signal('wrong-type-argument', 'Expected an AI chat view handle', x) as never;
-  const h = x as unknown as ChatView;
-  if (h.frame !== here() || !frameLive(h.frame)) return signal('user-error', 'This AI chat view handle belongs to another frame') as never;
-  return h.id;
-}
-D('%ai-chat-ready', '', 'Signal, telling which, when no editor owner keeps plain chats here or it is disconnected; else #t.', () => { requireChatOwner(); return true; });
-interface ChatListing { frame: object; records: [ChatView, string][]; __print(): string }
-const chatListings = new WeakSet<object>();
-block('%ai-chat-listing', '', 'The plain chats, newest first, taken from the owner once: a LISTING of at most 1024 for %ai-chat-views.', async () => {
-  const check = inFrame(), ids = await chatRpc('ai-chat-view-list');
-  check();
-  const list = (Array.isArray(ids) ? ids : []).filter((id): id is string => typeof id === 'string' && id.startsWith('name:'));
-  const records = [...new Set(list)].slice(0, 1024).map((id): [ChatView, string] => {
-    const h: ChatView = { frame: here(), id, __print: () => '#<ai-chat-view>' }; chatViews.add(h);
-    return [h, label(id.slice(5))];
-  });
-  const listing: ChatListing = { frame: here(), records, __print: () => '#<ai-chat-listing>' }; chatListings.add(listing);
-  return listing as unknown as SchemeValue;
-});
-D('%ai-chat-views', 'LISTING FROM COUNT', 'Up to 64 records of LISTING from index FROM, each #(VIEW LABEL); empty past its end.', ([x, from, n]: SchemeValue[]) => {
-  if (!chatListings.has(x as object)) return signal('wrong-type-argument', 'Expected an AI chat listing', x);
-  const listing = x as unknown as ChatListing, start = count(from);
-  if (listing.frame !== here()) return signal('user-error', 'This AI chat listing belongs to another frame');
-  return listOf(listing.records.slice(start, start + Math.min(count(n), MOST)) as unknown as SchemeValue[]);
-});
-const showKinds: Record<string, [cmd: string, what: string]> = {
-  new: ['ai-chat-new-view', 'A chat topic'], reopen: ['ai-chat-reopen-view', ''] };
-block('%ai-chat-show', 'KIND ARG WINDOW', 'Open a plain chat view: KIND new with a topic, or reopen with a VIEW. Show it in WINDOW while it is still selected; returns the buffer, or #f when WINDOW is no longer selected.', async ([kind, arg, w]) => {
-  const [cmd, what] = (kind instanceof Sym && Object.hasOwn(showKinds, kind.name) ? showKinds[kind.name] : signal('wrong-type-argument', 'Expected new or reopen', kind)) as [string, string];
-  const value = what ? bounded(arg, 256, what) : viewOf(arg), check = inFrame();
-  selected(w);
-  const id = await chatRpc(cmd, [value]);
-  if (typeof id !== 'string') return signal('user-error', 'Could not open the AI chat view');
-  const made = what ? `AI chat ${label(id.slice(5))} was started but not shown` : `AI chat ${label(id.slice(5))} was not shown`;
-  const where = (why: string) => `${made}: ${why}; M-x ai-chat-open reopens it`;
-  if (here() !== check.frame || !frameLive(check.frame)) return signal('user-error', where('the frame changed'));
-  const b = !Ed.sync?.started && Ed.hooks.localAi ? Ed.hooks.localAi.buffer(id) : await Ed.sync.open(id);
-  if (here() !== check.frame || !frameLive(check.frame)) return signal('user-error', where('the frame changed'));
-  if (!b || !alive(b)) return signal('user-error', 'Could not open the AI chat view');
-  if (E.sel !== w) { Ed.message(where('another window was chosen')); return false; }
-  Ed.setWindowBuffer(b, w as unknown as EdWindow); E.current = b; Ed.scheduleRender();
-  return b as unknown as SchemeValue;
-});
-block('%ai-chat-export', 'BUFFER WINDOW', 'An editable Markdown copy of the plain chat BUFFER views, shown in WINDOW while it is still selected. Returns the copy.', async ([x, w]) => {
-  const source = Ed.toBuffer(x), check = inFrame();
-  selected(w);
-  const text = await chatRpc('ai-chat-export-markdown', [source.shared ? source.id : `name:${source.name}`]); check();
-  if (typeof text !== 'string') return signal('user-error', 'The editor owner gave no Markdown for this chat');
-  const draft = Ed.getBufferCreate(L.call('generate-new-buffer-name', [`${source.name.slice(1, -1)}.md`]) as string);
-  draft.mode = 'markdown-mode';
-  draft.text = text;
-  if (E.sel === w) Ed.setWindowBuffer(draft, w as unknown as EdWindow);
-  else Ed.message(`The Markdown copy is in the buffer ${label(draft.name)}: another window was chosen`);
-  return draft as unknown as SchemeValue;
-});
 const visitNote = async (visit: ReturnType<typeof Ed.visit> | ReturnType<typeof visitGptelNote>, check: () => void) => {
   const b = await visit; check();
   return b && alive(b) ? b as unknown as SchemeValue : false;

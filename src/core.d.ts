@@ -1694,7 +1694,7 @@ interface EdHooks {
     buffer(id: string): EdBuffer | null;
     cancel(ticket: string, frame: EdFrame): void;
     fileBuffer(buffer: EdBuffer): boolean;
-    run(command: SchemeProcedure, args: SchemeValue[], typed: string | null): Promise<SchemeValue>;
+    run(command: SchemeProcedure, args: SchemeValue[]): Promise<SchemeValue>;
   };
   aiReview?: (kind: string, prompt: string, preview: string, cancel: EdPromptCancel) => Promise<{ review: true; approved: boolean }>;
   /* before the command NAME runs from the command loop with ARGS: when it saves buffers in format-on-save-mode,
@@ -2373,10 +2373,6 @@ interface EdProcResult extends EdProcExit {
   out: string;
   err: string;
 }
-interface EdReviewedAiLaunch {
-  approve(cancel: EdPromptCancel): Promise<boolean>;
-  start(output: { onOut(text: string): void; onErr(text: string): void }): EdProc | 'not-approved' | 'launch-changed' | 'launch-failed';
-}
 interface EdProcApi {
   /* true where a child can start now: in the desktop program, and not while the image replays */
   available(): boolean;
@@ -2384,8 +2380,6 @@ interface EdProcApi {
   refusal(): string | null;
   spawn(argv: string[], opts?: EdProcOptions): EdProc;
   run(argv: string[], opts?: EdProcSpawnOptions & { input?: string }): Promise<EdProcResult>;
-  reviewedAiLaunchAvailable(): boolean;
-  reviewedAiLaunch(launch: EdAiLaunch, stdin: string | null, alive: () => boolean, relay: boolean): EdReviewedAiLaunch;
   /* the environment changes a child run in DIR gets: what direnv exports for an allowed .envrc above it; C-g
      stops the wait and direnv, unless QUIT is false. CANCEL owns a private cancellable lookup. */
   envFor(dir: string, opts?: EdEnvOptions): Promise<Record<string, string | null>>;
@@ -2629,7 +2623,6 @@ type EdEnvOptions = { quit?: boolean; cancel?: EdPromptCancel; checkedCwd?: neve
 /* native: child processes (host-native.ts, over the natives of native/src/proc.rs). The core reaches them
    through Ed.proc only (proc.ts), which refuses what this does not. spawn throws when the child cannot run. */
 interface EdHostProc {
-  pinnedLaunches?: boolean;
   supportsStartGate?: boolean;
   openCwd?(path: string | null): EdCheckedCwd;
   environment?(key: string): string | null | undefined;
@@ -3762,7 +3755,6 @@ interface EdNatives extends EdNativeFileDecoder {
   procCwdValid?(id: number): boolean;
   procCwdRevision?(id: number): string | null;
   procCloseCwd?(id: number): void;
-  procPinsAvailable?(): boolean;
   procStartGateAvailable?(): boolean;
   procPid?(id: number): number | null;
   procWrite?(id: number, text: string): boolean;
@@ -3798,7 +3790,6 @@ interface EdProcSpawnOptions {
   cwdHandle?: number;
   startGate?: boolean;  // hold a checked compile until one write('go\n') followed by closeStdin()
   waitGroup?: boolean;  // verify process-group cleanup before reporting exit
-  pin?: { executable: string; cwd: string };
   env?: Record<string, string | null>;
   clearEnv?: boolean;
   timeout?: number;

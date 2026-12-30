@@ -485,7 +485,6 @@ export class Models {
     L.defvar('gptel-backend', this.provider.preferred, 'Name of the backend gptel uses.');
     L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));
     L.evalText(fs.readFileSync(COMMANDS_FILE, 'utf8'));
-    L.evalText(fs.readFileSync(path.join(HERE, '..', 'scm', 'ai-agent.scm'), 'utf8'));
     L.evalText(fs.readFileSync(path.join(HERE, '..', 'scm', 'microagent.scm'), 'utf8'));
     /* The frame-side default names no server backend: point gptel at the configured one (R12.3). */
     const cur = L.get('gptel-backend');

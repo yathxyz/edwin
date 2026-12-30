@@ -72,6 +72,13 @@ before(async () => {
       return { code: 200, answer: request.body ? { id: request.body.id, change: 1 } : { found: [{ title: 'Saturday hike', internal_fixture: 'not disclosed' }] } };
     };`);
   child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: undefined, NODE_OPTIONS: `--import=${pathToFileURL(mock).href}` } });
+  const c = await connect();
+  assert.equal((await c.form(`(define (submit-turn session text tools backend options resolver)
+    (ai-start "Tool turn" (lambda (cancel)
+      (let* ((r (ai-run-turn session (ai-message 'user text) tools backend options resolver (ai-destination 'value #f) cancel))
+             (c (assq-ref r 'condition)))
+        (if c (error (condition/report-string c)) r))) session))`)).error, undefined);
+  c.close();
 });
 after(async () => {
   if (child) await stopEdwind(child);
@@ -100,7 +107,7 @@ for (const adapter of ['anthropic', 'openai-chat'] as const) {
         (add-hook! 'ai-before-tool-hook 'fixture-tool-before)
         (add-hook! 'ai-after-tool-hook 'fixture-tool-after)
         (define fixture-tool-session (ai-session "Tools" #f #f))
-        (define fixture-tool-job (ai-agent-submit fixture-tool-session "Count test words" (list fixture-tally)
+        (define fixture-tool-job (submit-turn fixture-tool-session "Count test words" (list fixture-tally)
           ${backend(adapter, route)} '() (lambda (tool args scope) '(allow))))
         (let ((r (job-wait fixture-tool-job)))
           (list (assq-ref r 'text) fixture-calls (map (lambda (e) (assq-ref e 'kind)) (ai-session-entries fixture-tool-session)))))`);
@@ -160,7 +167,7 @@ test('write approval is exact, frame-owned and invalidated by a change then undo
     for (const action of ['no', 'stale', 'yes']) {
       value(await form(frame, `(begin
         (define edit-fixture-session (ai-session "Edit" #f #f))
-        (define edit-fixture-job (ai-agent-submit edit-fixture-session "Replace Before with After" (ai-editor-tools)
+        (define edit-fixture-job (submit-turn edit-fixture-session "Replace Before with After" (ai-editor-tools)
           ${backend('anthropic', '/anthropic/edit')}
           (list (cons 'project ${JSON.stringify(root)}) (cons 'resources (list (current-buffer))))
           (lambda (t a s) '(allow))))
@@ -199,7 +206,7 @@ test('second-brain calls are separately reviewed against the service; only appro
     for (const [operation, approved] of [['search', false], ['search', true], ['add', false], ['add', true]] as const) {
       value(await frame.form(`(begin
         (define memory-session (ai-session "Memory fixture" #f #f))
-        (define memory-job (ai-agent-submit memory-session "Search memory" (ai-brain-tools)
+        (define memory-job (submit-turn memory-session "Search memory" (ai-brain-tools)
           ${backend('anthropic', `/anthropic/memory-${operation}`)} '() (lambda (t a s) '(allow))))
         (job? memory-job))`));
       const wait = cli.form('(job-wait memory-job)');
@@ -314,7 +321,7 @@ test('file denies win before editor tool access and again before a recorded resu
     assert.match(value(await form(c, `(begin
       (define (run-source b)
         (let ((s (ai-session "Source fixture" #f #f)))
-          (job-wait (ai-agent-submit s "Read scoped text" (ai-editor-tools) b
+          (job-wait (submit-turn s "Read scoped text" (ai-editor-tools) b
             (list (cons 'project ${root}) (cons 'resources (list (current-buffer)))) (lambda (t a s) '(allow))))
           s))
       (define source-denied (run-source ${denied}))

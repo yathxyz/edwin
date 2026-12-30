@@ -34,10 +34,3 @@ interface EdAIBackendRegistry {
 }
 
 declare var EdAIBackends: EdAIBackendRegistry;
-
-interface EdAiLaunch {
-  argv: readonly string[];
-  cwd: string;
-  recipient: string;
-  mode: 'acp' | 'program';
-}

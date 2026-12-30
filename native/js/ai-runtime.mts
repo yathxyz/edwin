@@ -2,7 +2,6 @@
 import { installAi } from '../../server/ai.mts';
 import { brainConfig, brainMemoryPlan } from '../../server/ai-brain-memory.mts';
 import type { BrainConfig } from '../../server/ai-brain-memory.mts';
-import { installAiExternal } from '../../server/ai-external.mts';
 import { piRound, piCatalog, piFileName, connectPi } from './pi-provider.mts';
 import { byteLength } from '../../server/ai-owner.mts';
 import type { AiBuffer, AiClient, AiFrame, AiModels, AiOwner, AiThread, AiThreadOptions } from '../../server/ai-owner.mts';
@@ -18,7 +17,6 @@ import type { SchemeGen } from '../../server/threads.mts';
 import { merge3 } from '../../src/disk-merge.mts';
 import { installStandaloneAnchors } from './anchors-runtime.mts';
 import { installStandaloneAgentHub } from './agent-hub-runtime.mts';
-import { standaloneExternal } from './ai-external-runtime.mts';
 import { installStandaloneBoard } from './board-runtime.mts';
 import { installStandaloneHistory } from './history-runtime.mts';
 import { installStandaloneImage } from './image-runtime.mts';
@@ -325,7 +323,7 @@ function install() {
   }
 
   let current: AiThread | null = null;
-  function spawn(body: (thread: AiThread) => SchemeGen, opts: AiThreadOptions, command = false, typed: string | null = null): AiThread {
+  function spawn(body: (thread: AiThread) => SchemeGen, opts: AiThreadOptions, command = false): AiThread {
     const client = opts.client ?? null, frame = client ? frames.get(client)! : null;
     const writer = opts.by?.kind === 'agent' ? `agent:${opts.by.agent}` : null;
     const ts = new S.ThreadState(opts.name ?? 'AI');
@@ -335,10 +333,6 @@ function install() {
     const result = Promise.withResolvers<SchemeValue>();
     const thread: AiThread = {
       client, frame, rid: null, ts, done: result.promise, ask: null,
-      takePromptedText(text) {
-        if (!frame || frame.closed || typed !== text) return false;
-        typed = null; return true;
-      },
       kill() { return thread.interrupt(new Aborted()); },
       interrupt(error) {
         if (done || ts.unwinding) return false;
@@ -398,28 +392,22 @@ function install() {
     get current() { return current; },
     spawn: (body, opts) => spawn(body, opts),
   });
-  const external = standaloneExternal();
 
   const owner: AiOwner = {
     Ed, L, log, sha256: N.aiSha256, randomUUID: () => crypto.randomUUID(),
     isLoopback: url => models.isLoopback(url),
     recipient(endpoint) { const u = N.aiHttpUrl(endpoint); return u ? u.origin + u.pathname : null; },
     brainMemory,
-    installExternal: api => installAiExternal(owner, api, external),
     threads: {
       get current() { return current; }, spawn,
-      *askReview(thread, kind, prompt, preview, launch) {
+      *askReview(thread, kind, prompt, preview) {
         const frame = E.frame;
         if (!frame || thread.frame?.id !== frame.id || thread.frame.closed) return { review: true, approved: false };
         const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
         thread.ask = cancel;
         try {
-          const review = kind === 'ai-launch' && launch
-            ? external.review(launch, preview, cancel)
-            : Ed.hooks.aiReview!(kind, prompt, preview, cancel);
-          return yield new S.Block(review, 'AI review');
-        }
-        finally { thread.ask = null; cancel.cancelled = true; cancel.onCancel?.(); }
+          return yield new S.Block(Ed.hooks.aiReview!(kind, prompt, preview, cancel), 'AI review');
+        } finally { thread.ask = null; cancel.cancelled = true; cancel.onCancel?.(); }
       },
     },
     files: {
@@ -434,18 +422,6 @@ function install() {
     },
     buffers: {
       ofEd, live: id => { const b = live(id); return b ? ofEd(b) : null; },
-      createChat(id, name, text) {
-        const b = Ed.getBufferCreate(name);
-        b.mode = 'special-mode'; b.text = text; b.modified = false; b.readOnly = true;
-        byId.set(id, b);
-        return b;
-      },
-      editChat(b, at, remove, text) {
-        Ed.applyOps(b, [[at, b.rope.slice(at, at + remove), text]], 'ai-chat');
-        b.modified = false;
-        Ed.scheduleRender();
-      },
-      mayExport: (_client, b) => E.current === b,
       onKilled(fn) {
         const prev = Ed.hooks.bufferKilled;
         Ed.hooks.bufferKilled = b => {
@@ -524,7 +500,7 @@ function install() {
   L.defvar('gptel-tiers', jsonToScheme(S, models.backends.get(models.preferred || '')?.tiers || {}), 'Alist of tier name to model for the default backend (R12.6).');
   defineModelAccounting(S, accounting, (name, args, doc, fn) => L.D(name, args, doc, fn));
   installGptel(owner, sharedModels, boundary);
-  for (const name of ['models.scm', 'microagent-commands.scm', 'ai-agent.scm', 'microagent.scm']) L.evalText(N.shippedConfig(name)!);
+  for (const name of ['models.scm', 'microagent-commands.scm', 'microagent.scm']) L.evalText(N.shippedConfig(name)!);
   Ed.hooks.localAi = {
     async call(cmd, args, buffer) {
       try {
@@ -538,9 +514,9 @@ function install() {
       const client = clients.get(frame);
       if (client) handlers.get('ai-inline-cancel')?.(client, { t: 'ai-inline-cancel', ticket });
     },
-    run(proc, args, typed) {
+    run(proc, args) {
       const client = clientFor(E.frame) ?? undefined;
-      return spawn(() => S.applyG(proc, args), { client, name: L.cmdName(proc), buffer: E.current }, true, typed).done;
+      return spawn(() => S.applyG(proc, args), { client, name: L.cmdName(proc), buffer: E.current }, true).done;
     },
   };
   return configDir;

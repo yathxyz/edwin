@@ -136,7 +136,6 @@ lib.mapAttrs (name: check:
   edwin-headless = suite "headless" [
     "headless.test.mts"
     "evil-referee.test.mts"
-    "ai-commands-scheme.test.mts"
     "shipped-scheme.test.mts"
     "search-matches.test.mts"
     "fuzzy.test.mts"
@@ -943,7 +942,6 @@ lib.mapAttrs (name: check:
 
   edit-agent = suite "agent" [ "ai-tools.test.mts" "microagent.test.mts" "pi-provider.test.mts" ];
   edit-ai-completion = suite "ai-completion" [ "ai-completion.test.mts" ];
-  edit-ai-external = suite "ai-external" [ "ai-external.test.mts" ];
   edit-ai-boundaries = suite "ai-boundaries" [ "ai-boundaries.test.mts" ];
 
   # edwin --daemon from the package (test/daemon.test.mts): a start returns once the socket answers, two starts at

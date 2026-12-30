@@ -3,7 +3,6 @@ import type { Ed, EdBuffer, Lisp, Log, SchemeValue } from './main.mts';
 import type { CallCtx, CallResult, WireMessage } from './proto.mts';
 import type { SchemeGen, ThreadOptions } from './threads.mts';
 import type { Models } from './models.mts';
-import type { ExternalReview, installAiExternal } from './ai-external.mts';
 import type { BrainMemoryAdapter } from './ai-brain-memory.mts';
 
 export type AiModels = Pick<Models, 'provider' | 'backendNamed' | 'infillBackend' | 'resolve' | 'singleRoundG' | 'infillG'>;
@@ -30,7 +29,6 @@ export interface AiThread {
   ask: unknown;
   kill(): unknown;
   interrupt(condition: SchemeValue): unknown;
-  takePromptedText(text: string): boolean;
 }
 export type AiThreadOptions = Pick<ThreadOptions, 'name' | 'buffer' | 'by' | 'debugOnError'> & { client?: AiClient };
 export type FileIdentity = { file: string; key: string };
@@ -41,7 +39,7 @@ export interface AiOwner {
   threads: {
     readonly current: AiThread | null;
     spawn(body: (thread: AiThread) => SchemeGen, options: AiThreadOptions): AiThread;
-    askReview(thread: AiThread, kind: string, prompt: string, preview: string, launch?: Extract<ExternalReview, { kind: 'ai-launch' }>['launch']): SchemeGen;
+    askReview(thread: AiThread, kind: string, prompt: string, preview: string): SchemeGen;
   };
   files: {
     identity(path: string, directory: boolean): FileIdentity | null;
@@ -61,9 +59,6 @@ export interface AiOwner {
   buffers: {
     ofEd(buffer: EdBuffer): AiBuffer | undefined | null;
     live(id: string): AiBuffer | undefined | null;
-    createChat(id: string, name: string, text: string): EdBuffer;
-    editChat(buffer: EdBuffer, start: number, remove: number, text: string): void;
-    mayExport(client: AiClient, buffer: EdBuffer): boolean;
     onKilled(listener: (buffer: EdBuffer) => void): void;
     flush(buffer: EdBuffer): Promise<unknown> | null;
   };
@@ -72,7 +67,6 @@ export interface AiOwner {
   onDisconnect(fn: (client: AiClient) => void): void;
   conditionOf(error: unknown): NonNullable<CallResult['error']>;
   brainMemory?: BrainMemoryAdapter;
-  installExternal?(api: Parameters<typeof installAiExternal>[1]): ReturnType<typeof installAiExternal>;
 }
 
 export function byteLength(text: string): number {
