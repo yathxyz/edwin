@@ -20,7 +20,7 @@ frames. A tool runs where the accounts are: in edwind for an attached frame.
 
 A request offers tools by name: `(ai-send messages '() '(count_words) procedure)`, or
 `ai-chat-tools` for [`ai-chat`](ai-chat.md), which a preset can set. They work with every chat
-provider. The model can only call what the request offered. It may ask for tools
+provider. `(ai-tools)` lists the tools there are. The model can only call what the request offered. It may ask for tools
 `ai-tool-round-limit` times in one request (20).
 
 ## The question before a tool runs

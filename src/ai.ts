@@ -283,6 +283,9 @@ D('%ai-read-files', 'BACKEND FILES PROCEDURE', 'Read FILES for BACKEND, #f for t
 Ed.blockingEditorPrimitive('ai-models', '', 'What can be asked now: a list of alists, each with the name of a backend and its models. The first of them is the default.', async () =>
   listOf((await askOwner('ai-models') as { name: string; models: string[] }[]).map(({ name, models }) =>
     listOf([L.cons(intern('name'), name), L.cons(intern('models'), listOf(models))]))));
+Ed.blockingEditorPrimitive('ai-tools', '', 'The tools a request can offer: a list of alists with name and tier, symbols, and description.', async () =>
+  listOf((await askOwner('ai-tools') as { name: string; description: string; tier: string }[]).map(({ name, description, tier }) =>
+    listOf([L.cons(intern('name'), intern(name)), L.cons(intern('tier'), intern(tier)), L.cons(intern('description'), description)]))));
 D('%ai-cancel-login', '', 'Cancel a sign-in that waits. #f when none does.', () => Ed.hooks.cancelPiLogin?.() ?? false);
 
 /* ---------- questions about tools ---------- */

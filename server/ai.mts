@@ -274,6 +274,7 @@ export function installAi(server: AiOwner, models: AiModels): void {
       return { value: rows.sort((a, b) => Number(b.name === first) - Number(a.name === first)) };
     } catch (e) { return { error: server.conditionOf(e) }; }
   });
+  server.defineCommand('ai-tools', () => ({ value: tools.list() }));
   D('%ai-recipient', 'backend model', 'The model and recipient of a request, without credentials or URL query.', ([backend, model]) => {
     const b = models.backendNamed(backend, 'AI');
     return `${b.name} · ${modelOf(b, model)} · ${server.recipient(b.endpoint) ?? 'unknown endpoint'}`;

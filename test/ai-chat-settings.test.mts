@@ -249,6 +249,14 @@ test('tools are written into the buffer when that is wished, and are read again'
   assert.deepEqual(sent().tools ?? [], []);
 });
 
+test('the tools and models there are can be listed from a frame', async () => {
+  ai.frame(`(begin (define listed #f)
+    (define-command (list-them) (interactive) (set! listed (list (find (lambda (tool) (eq? (assq-ref tool 'name) 'lookup)) (ai-tools)) (car (ai-models)))))
+    (set-command-cooperative! 'list-them) (call-interactively 'list-them))`);
+  await until(() => write('listed') !== '#f', 'the lists');
+  assert.equal(write('listed'), '(((name . lookup) (tier . read) (description . "Story fact")) ((name . "Local") (models "local-model")))');
+});
+
 test('a buffer knows what the model does, whom it asked last and what that took', async () => {
   await show('Ask');
   assert.equal(write('(list (ai-chat-state) (ai-chat-info) (ai-chat-tokens))'), '(ready () (0 . 0))');

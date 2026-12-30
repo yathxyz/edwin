@@ -135,5 +135,5 @@ export function installAiTools(server: AiOwner, D: Define) {
         } });
       return intern(name);
     });
-  return { make, specs, run };
+  return { make, specs, run, list: () => [...tools.values()].map(({ name, description, tier }) => ({ name, description, tier })) };
 }
