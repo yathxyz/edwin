@@ -51,7 +51,6 @@ export function installAi(server: AiOwner, models: AiModels): void {
   const context = installAiContext(server);
   const tools = installAiTools(server, D);
   installAiEditorTools(server, tools.make, context.checkFile);
-  L.defvar(ROUND_LIMIT, 20, 'How many times in one request a model may ask for tools. Read on the editor owner.');
 
   /* Run BODY in a thread of its own that ends with its job. */
   function start(name: string, quiet: boolean, body: () => SchemeGen): EdJob<SchemeValue> {

@@ -429,7 +429,6 @@ export class Models {
       open: async r => openNodeHttp(r, new URL(r.url), new TextDecoder('utf-8', { ignoreBOM: true })),
     }, 'server');
 
-    D('%backend-usable?', 'name-or-backend', '#t when the backend can be used now (R12.4).', ([x]) => this.usable(this.backendNamed(x)));
     D('%pi-refresh', '', 'Read newly connected Pi accounts.', () => { this.provider.discoverPi(); return false; });
     D('%pi-logins', '', 'Pi sign-in methods.', () => S.listOf(piLoginChoices(piCatalog)));
     D('%ai-login', 'choice', 'Select a Pi login on this owner.', ([choice]) => {

@@ -216,8 +216,7 @@ def main():
 (set! ai-chat-backend "openai")
 (set! ai-inline-controller
   (ai-inline
-    (ai-register-backend!
-      (ai-backend "Fixture fill" 'llama-infill "{origin}/infill" "fixture-fill" #f '()))
+    (ai-make-backend "Fixture fill" 'llama-infill :url "{origin}/infill" :models '("fixture-fill"))
     '() '()))
 '''
             )

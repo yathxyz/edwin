@@ -142,10 +142,10 @@ async function ask(text: string, backend: string, settings: Msg = {}, d = dir) {
   } finally { f.close(); }
 }
 const register = (name: string, adapter: string, url: string, credential: string, model = 'tier-default') =>
-  `(ai-register-backend! (ai-backend "${name}" '${adapter} ${JSON.stringify(url)} "${model}" ${credential} '()))`;
+  `(ai-make-backend "${name}" '${adapter} :url ${JSON.stringify(url)} :key ${credential} :models '("${model}"))`;
 /* What the owner says of a registered backend: its adapter, endpoint, credential's name, models and whether it can be used now. */
 const described = (name: string) => `(let ((b (ai-backend-info "${name}")))
-  (list (assq-ref b 'name) (assq-ref b 'adapter) (assq-ref b 'endpoint) (credential-name (assq-ref b 'credential)) (assq-ref b 'models) (%backend-usable? "${name}")))`;
+  (list (assq-ref b 'name) (assq-ref b 'adapter) (assq-ref b 'endpoint) (credential-name (assq-ref b 'credential)) (assq-ref b 'models) (assq-ref b 'usable)))`;
 const ANTHROPIC_KEY = '(credential "anthropic-api-key")';
 const note = (name: string, text: string) => { fs.writeFileSync(path.join(dir.dirs.notes, name), text); return name; };
 
@@ -157,7 +157,7 @@ test('R12.3, R12.4, R15.11: the default backend comes from edit.json models; sta
     `("anthropic" anthropic "${A.origin}/v1/messages" "anthropic-api-key" ("tier-default" "tier-quick") #t)`);
   assert.equal(await value(c, 'ai-chat-backend'), '"anthropic"');
   assert.equal(await value(c, '(ai-backends)'), '("anthropic")');
-  assert.equal(await value(c, '(%backend-usable? ai-chat-backend)'), '#t');
+  assert.equal(await value(c, "(assq-ref (ai-backend-info ai-chat-backend) 'usable)"), '#t');
   assert.equal((await c.call('sample-limits')).value.maxPromptBytes, 4 * 1024 * 1024);
   assert.deepEqual((await c.call('sample-limits')).value, { maxPromptBytes: 4194304, images: true, tools: true });
   c.close();
@@ -268,17 +268,15 @@ test('R12.1, R12.2: Scheme defines backends with credential handles only; a loca
   }
   e = await failure(c, register('wrong', 'anthropic', A.origin + '/v1/messages', '(credential "spare-key")'));
   assert.equal(e.condition, 'credential-origin');
-  assert.equal(await value(c, register('local', 'openai-chat', A.origin + '/v1/chat/completions', '#f', 'm1')), '#<ai-backend local>');
+  assert.equal(await value(c, register('local', 'openai-chat', A.origin + '/v1/chat/completions', '#f', 'm1')), '"local"');
   assert.equal(await value(c, '(ai-backends)'), '("anthropic" "local")');
-  assert.equal(await value(c, `(begin (ai-backend "local" 'openai-chat "${B.origin}" "m2" #f '()) (assq-ref (ai-backend-info "local") 'endpoint))`),
-    JSON.stringify(A.origin + '/v1/chat/completions'), 'making a backend does not register it');
   const r = await ask('hi there', 'local');
   assert.equal(r.text, 'Local'); assert.equal(r.events.find(e => e.kind === 'usage')!.input, 5);
   const last = A.requests[A.requests.length - 1];
   assert.equal(last.path, '/v1/chat/completions'); assert.equal(last.headers.authorization, undefined);
   assert.equal(last.body.model, 'm1'); assert.deepEqual(last.body.messages, [{ role: 'user', content: 'hi there' }]); assert.deepEqual(last.body.stream_options, { include_usage: true });
   /* A credential of another kind's header: the anthropic backend's own request uses x-api-key. */
-  assert.equal(await value(c, register('again', 'anthropic', A.origin + '/v1/messages', ANTHROPIC_KEY)), '#<ai-backend again>');
+  assert.equal(await value(c, register('again', 'anthropic', A.origin + '/v1/messages', ANTHROPIC_KEY)), '"again"');
   assert.equal((await ask('hello', 'again')).text, 'Hello');
   assert.equal(A.requests[A.requests.length - 1].headers['x-api-key'], KEY);
   assert.equal((await ask('hello', 'anthropic', { model: 'tier-quick' })).text, 'Hello');
@@ -511,9 +509,8 @@ async function withInit(init: string, run: (c: EditClient, d: TestDir, e: Edwind
     for (const m of seen) assert.ok(!m.includes(INIT_KEY) && !m.includes(KEY), `a protocol message holds key bytes: ${m.slice(0, 200)}`);
   } finally { await stopEdwind(e); fs.rmSync(d.root, { recursive: true, force: true }); }
 }
-const LOCAL_INIT = (origin: string) => `(when (featurep 'models)
-  (ai-register-backend! (ai-backend "local" 'openai-chat "${origin}/v1/chat/completions" "m-init" (credential "local-key") '()))
-  (set! ai-chat-backend "local"))
+const LOCAL_INIT = (origin: string) => `(set! ai-chat-backend
+  (ai-make-backend "local" 'openai-chat :url "${origin}/v1" :key (credential "local-key") :models '("m-init")))
 `;
 
 test('R4.11: a backend init.scm declares with a LoadCredential name is listed, current, and used against its endpoint', async () => {
@@ -536,7 +533,7 @@ test('R4.11: an error in init.scm is reported in *Messages* and the log, the oth
   /* A credential name edit.json does not bind to an origin: no form may bind one (R14.4), so the form fails. */
   const init = `${LOCAL_INIT(A.origin!)}
 (define init-reached #t)
-(when (featurep 'models) ${register('rogue', 'openai-chat', B.origin + '/v1/chat/completions', '(credential "not-declared")', 'm')})
+${register('rogue', 'openai-chat', B.origin + '/v1/chat/completions', '(credential "not-declared")', 'm')}
 (define init-after #t)
 `;
   await withInit(init, async (c, d, e) => {

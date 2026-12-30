@@ -119,8 +119,8 @@ export async function until(what: () => unknown, why: string) {
 }
 
 /* edwind with the backends "anthropic", which is not on this machine as far as edwind knows, and "Local", an
-   openai-chat one on loopback; and one attached frame. PRELOAD is more code for edwind's process. */
-export async function startAi({ config = {}, preload = '' }: { config?: Record<string, unknown>; preload?: string } = {}): Promise<AiFixture> {
+   openai-chat one on loopback; and one attached frame. PRELOAD is more code for edwind's process, INIT is init.scm. */
+export async function startAi({ config = {}, preload = '', init }: { config?: Record<string, unknown>; preload?: string; init?: string } = {}): Promise<AiFixture> {
   const provider = new Provider();
   await provider.start();
   const dir = makeDir({ models: { anthropic: { baseUrl: REMOTE, credential: 'model-key' }, tiers: { default: 'model-one', quick: 'model-two' } }, ...config });
@@ -136,6 +136,7 @@ export async function startAi({ config = {}, preload = '' }: { config?: Record<s
       return actual(url.replace(${JSON.stringify(REMOTE)}, ${JSON.stringify(provider.origin)}), init);
     };
     ${preload}`);
+  if (init) fs.writeFileSync(path.join(dir.dirs.config, 'init.scm'), init);
   const child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: secrets, NODE_OPTIONS: `--import=${pathToFileURL(mock).href}` } });
   const cli = new EditClient(dir.cfg.socket);
   await cli.connect(); await cli.hello();
@@ -144,7 +145,7 @@ export async function startAi({ config = {}, preload = '' }: { config?: Record<s
     assert.equal(r.error, undefined, JSON.stringify(r.error));
     return r.value as string;
   };
-  await owner(`(ai-register-backend! (ai-backend "Local" 'openai-chat "${provider.origin}/openai" "local-model" #f '()))`);
+  await owner(`(ai-make-backend "Local" 'openai-chat :url "${provider.origin}/openai" :models '("local-model"))`);
   const Ed = loadEdwin(createHost({ workers: false })), L = (globalThis as unknown as { L: Edwin }).L;
   const connect = transport(dir.cfg.socket);
   let socket: FakeSocket | undefined;

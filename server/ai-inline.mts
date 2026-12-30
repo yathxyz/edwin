@@ -29,9 +29,6 @@ export function installAiInline(server: AiOwner, models: AiModels, { D, start, r
   const sym = (name: string) => S.intern(name);
   const error = (message: string) => new S.SchemeError('user-error', message, []);
   const alist = (rows: [string, SchemeValue][]) => S.listOf(rows.map(([key, value]) => Object.freeze(S.cons(sym(key), value))));
-  L.defvar('ai-inline-controller', false, 'Default inline completion controller, or #f to disable requests.');
-  L.defvar(SUPPRESS, S.NIL, 'Suppress an inline request before gathering text. Each hook gets the point snapshot and manual or automatic.');
-  L.defvar(ACCEPT, S.NIL, 'Veto an inline insertion with (deny reason). Each hook gets the point snapshot, item, exact slice and all, line or word.');
 
   function capture(client: AiClient | null | undefined, buf: AiBuffer | null | undefined, point: unknown, rid: string | null): Point {
     if (!client || client.kind !== 'frame' || client.closed || !buf?.file || !client.buffers.has(buf)
@@ -76,7 +73,7 @@ export function installAiInline(server: AiOwner, models: AiModels, { D, start, r
       if (active.get(anchor.client) !== ghost) return false;
       if (!controller) {
         if (reason === 'automatic') { clear(ghost); return false; }
-        throw error('Inline completion has no model controller. Set `ai-inline-controller` in the editor owner’s init.scm with a registered llama-infill backend (see docs/ai-completion.md).');
+        throw error('Inline completion has no model controller. Set `ai-inline-controller` in init.scm with a llama-infill backend (see docs/ai-completion.md).');
       }
       for (const hook of L.hookFns(SUPPRESS)) {
         const answer = yield* S.applyG(L.toFn(hook), [anchor.value, sym(reason)]);

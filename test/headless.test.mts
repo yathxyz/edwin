@@ -340,8 +340,8 @@ test('a review in a narrow frame shows invisible characters, pages to its last l
 test('a page without an editor owner has no AI commands and takes no backend', () => {
   for (const name of ['ai-chat', 'microagent', 'microagent-model']) assert.equal(ed.L.isCommand(ed.L.intern(name)), false, name);
   assert.equal(ed.eval('(ai-backends)'), ed.L.NIL);
-  assert.throws(() => ed.eval(`(ai-register-backend! (ai-backend "page" 'openai-chat "http://127.0.0.1/v1" "m" #f '()))`),
-    e => /belong to the editor owner/.test(ed.Ed.errorText(e)));
+  assert.throws(() => ed.eval(`(ai-make-backend "page" 'openai-chat :url "http://127.0.0.1/v1" :models '("m"))`),
+    e => /no editor for AI in this view/.test(ed.Ed.errorText(e)));
 });
 
 // A one-line body followed by another heading: both endpoints are newline offsets.

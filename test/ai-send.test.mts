@@ -345,8 +345,8 @@ test('the buffer tools reach the named buffers, show the change, and make only t
 test('a tool does not read a file with secrets, nor one that the rules of the backend keep back', async () => {
   const names = [note('secrets.txt', 'Hidden one'), note('other.txt', 'Hidden two'), note('open.txt', 'Open')];
   for (const name of names) assert.equal((await ai.cli.open(name)).error, null);
-  await ai.owner(`(ai-register-backend! (ai-backend "Ruled" 'openai-chat "${ai.provider.origin}/openai" "local-model" #f
-    '(((project . ${q(ai.dir.dirs.notes)}) (deny "other.txt")))))`);
+  await ai.owner(`(ai-make-backend "Ruled" 'openai-chat :url "${ai.provider.origin}/openai" :models '("local-model")
+    :file-rules '(((project . ${q(ai.dir.dirs.notes)}) (deny "other.txt"))))`);
   const arrived = ai.provider.next(), r = ai.send(said('Read'), `'((backend . "Ruled") (resources . (${names.map(name => q(name)).join(' ')})))`, "'(read_buffer)");
   const x = await arrived, next = ai.provider.next();
   names.forEach((name, i) => x.call(`s${i}`, 'read_buffer', { name }));

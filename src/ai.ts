@@ -11,6 +11,15 @@ const strOf = (x: SchemeValue) => x instanceof Sym ? x.name : typeof x === 'stri
 
 L.defvar('ai-chat-backend', false, 'Name of the backend an AI chat uses (see ai-backends).');
 L.defvar('ai-chat-model', false, 'Model of ai-chat-backend, or #f for the first one it lists.');
+/* Read on the editor owner. Here too, because an attached frame evaluates the same init.scm. */
+L.defvar('ai-tool-round-limit', 20, 'How many times in one request a model may ask for tools.');
+L.defvar('ai-chat-pre-tool-call-functions', NIL, 'Procedures (name arguments tier), run before a tool. #f lets the call be, an alist replaces its arguments and (deny "reason") refuses it. They run on the editor owner.');
+L.defvar('ai-chat-post-tool-call-functions', NIL, 'Procedures (name arguments outcome text), run after a tool, also a denied one. A string replaces what the model reads. They run on the editor owner.');
+L.defvar('ai-transport-before-hook', NIL, 'Procedures (recipient direction envelope), run on the editor owner before each send and each answer. The envelope has counts, no text. (deny reason) stops a send, as does an error.');
+L.defvar('ai-transport-after-hook', NIL, 'Procedures (recipient direction envelope outcome), run on the editor owner after each send and each answer. What they return is ignored.');
+L.defvar('ai-inline-controller', false, 'Default inline completion controller, or #f to disable requests.');
+L.defvar('ai-completion-suppress-hook', NIL, 'Suppress an inline request before gathering text. Each hook gets the point snapshot and manual or automatic.');
+L.defvar('ai-completion-accept-hook', NIL, 'Veto an inline insertion with (deny reason). Each hook gets the point snapshot, item, exact slice and all, line or word.');
 
 /* ---------- backend data and registry, shared with edwind ---------- */
 const httpDefaults = Object.freeze({
@@ -72,9 +81,8 @@ class Backend<A extends string, C> implements EdAIBackend<A, C> {
   declare readonly tiers: Readonly<Record<string, string>>;
   constructor(name: string, adapter: A, endpoint: string, model: string | false, credential: C,
       fileRules: unknown, models?: readonly string[], tiers: Record<string, string> = {}) {
-    if (!name || !adapter || !endpoint) signal('user-error', 'ai-backend needs a name, adapter and endpoint');
-    if (adapter === 'openai-chat' || adapter === 'anthropic' || adapter === 'llama-infill')
-      checkEndpoint(endpoint, true);
+    if (!name) signal('user-error', 'An AI backend needs a name');
+    checkEndpoint(endpoint, true);
     this.name = name; this.adapter = adapter; this.endpoint = endpoint;
     this.model = model; this.credential = credential; this.fileRules = fileRules;
     this.models = Object.freeze(models ? [...models] : model === false ? [] : [model]);
@@ -86,7 +94,7 @@ class Backend<A extends string, C> implements EdAIBackend<A, C> {
   toJSON() { return this.__print(); }
 }
 const backends = new Map<string, AIBackend>();
-const ownerOnly = () => signal('user-error', 'AI backends belong to the editor owner; guard this form with (featurep \'models)');
+const ownerOnly = () => signal('user-error', 'There is no editor for AI in this view, so it takes no backend');
 let backendHost: EdAIBackendHost = { credential: ownerOnly, bind: ownerOnly, usable: () => false };
 function register<B extends AIBackend>(backend: B): B {
   backendHost.bind(backend);
@@ -99,43 +107,27 @@ globalThis.EdAIBackends = {
   is: (value): value is AIBackend => value instanceof Backend,
   useHost: host => { backends.clear(); backendHost = host; },
 };
-function backendRef(value: SchemeValue, who: string): AIBackend {
-  if (value instanceof Backend) return value;
-  const name = strOf(value);
-  const b = name === null ? undefined : backends.get(name);
-  if (!b) return signal('user-error', `${who}: no such backend (ai-backends lists them)`);
-  return b;
-}
-function rulesOf(v: SchemeValue) {
-  if (!L.isList(v)) return signal('wrong-type-argument', 'ai-backend: file-rules must be a proper list');
-  return v;
-}
-D('ai-backend', 'name adapter endpoint model credential file-rules', 'Construct backend data without registering or contacting it.', ([name, adapter, endpoint, model, credential, rules]: SchemeValue[]) =>
-  new Backend(str(name), strOf(adapter) ?? str(adapter), str(endpoint), str(model), backendHost.credential(credential), rulesOf(rules)));
-D('ai-register-backend!', 'backend', 'Register BACKEND on this editor owner. A name replaces its previous registration.', ([b]: SchemeValue[]) => {
-  if (!(b instanceof Backend)) return signal('wrong-type-argument', 'ai-register-backend!: expected a backend');
-  return register(b);
-});
-D('ai-make-backend', 'name adapter . options',
-  'Register your own endpoint for ai-chat-backend. ADAPTER is openai-chat, anthropic or llama-infill. OPTIONS are :url, :key (a (credential NAME), or left out for a local server) and :models (a list; the first is the default). A URL that ends at the host or at /v1 gets the adapter\'s path.',
+D<SchemeProcedure>('ai-make-backend', 'name adapter . options',
+  'Register your own endpoint and return NAME, for ai-chat-backend. A name replaces its previous endpoint. ADAPTER is openai-chat, anthropic or llama-infill. OPTIONS are :url, :key (a (credential NAME), or left out for a local server), :models (a list; the first is the default) and :file-rules (which files the tools and inline completion may show it). A URL that ends at the host or at /v1 gets the adapter\'s path.',
   ([name, adapter, ...options]: SchemeValue[]) => {
     const fail = (why: string) => signal('user-error', 'ai-make-backend: ' + why), kind = strOf(adapter);
     if (kind !== 'openai-chat' && kind !== 'anthropic' && kind !== 'llama-infill') return fail('the adapter is openai-chat, anthropic or llama-infill');
-    const given: Record<string, SchemeValue> = { ':url': '', ':key': false, ':models': NIL };
+    const given: Record<string, SchemeValue> = { ':url': '', ':key': false, ':models': NIL, ':file-rules': NIL };
     for (let i = 0; i < options.length; i += 2) {
       const key = strOf(options[i]) ?? '';
-      if (!Object.hasOwn(given, key) || i + 1 === options.length) return fail('expected :url, :key and :models, each with a value');
+      if (!Object.hasOwn(given, key) || i + 1 === options.length) return fail('expected :url, :key, :models and :file-rules, each with a value');
       given[key] = options[i + 1];
     }
     const url = str(given[':url']), base = url.replace(/\/(?:v1\/?)?$/, '');
     const models = L.isList(given[':models']) ? L.arr(given[':models']).map(m => strOf(m) ?? '') : [''];
     if (models.includes('') || !models.length && kind !== 'llama-infill') return fail(':models is a list of model names');
+    if (!L.isList(given[':file-rules'])) return fail(':file-rules is a list of rules');
     const endpoint = kind !== 'llama-infill' && (base !== url || /^https?:\/\/[^/]+$/i.test(url)) ? endpointFor(kind, base) : url;
-    return register(new Backend(str(name), kind, endpoint, models[0] ?? '', backendHost.credential(given[':key']), NIL, models));
-  });
-D('ai-backend-ref', 'name', 'Look up a registered backend by NAME.', ([name]: SchemeValue[]) => backendRef(name, 'ai-backend-ref'));
-D('ai-backend-info', 'backend', 'Backend data as an alist, with no transport options or secret bytes.', ([x]: SchemeValue[]) => {
-  const b = backendRef(x, 'ai-backend-info');
+    return register(new Backend(str(name), kind, endpoint, models[0] ?? '', backendHost.credential(given[':key']), given[':file-rules'], models)).name;
+  }).where = 'server';
+D('ai-backend-info', 'name', 'What is known of the backend NAME as an alist, with no transport options or secret bytes. usable says whether it can be asked now.', ([name]: SchemeValue[]) => {
+  const b = backends.get(strOf(name) ?? '');
+  if (!b) return signal('user-error', 'ai-backend-info: no such backend (ai-backends lists them)');
   return listOf([
     L.cons(intern('name'), b.name), L.cons(intern('adapter'), intern(b.adapter)), L.cons(intern('endpoint'), b.endpoint),
     L.cons(intern('model'), b.model), L.cons(intern('credential'), b.credential as SchemeValue), L.cons(intern('file-rules'), b.fileRules as SchemeValue),

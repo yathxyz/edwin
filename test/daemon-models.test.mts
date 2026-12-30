@@ -94,7 +94,7 @@ test('the fragment the module evaluated to is merged into the edwind.json the da
   assert.equal(leaks(JSON.stringify(written)).length, 0, 'the config names credentials, never holds one');
   const c = await client();
   const first = await c.form(`(let ((name (car (ai-backends))))
-    (list name (credential-name (assq-ref (ai-backend-info name) 'credential)) (%backend-usable? name)))`);
+    (list name (credential-name (assq-ref (ai-backend-info name) 'credential)) (assq-ref (ai-backend-info name) 'usable)))`);
   assert.equal(first.value, `("anthropic" "${FRAGMENT.models.anthropic.credential}" #t)`, 'edwind reads the credential');
   assert.deepEqual((await c.call('status')).value.models, FRAGMENT.models.tiers);
   c.close();

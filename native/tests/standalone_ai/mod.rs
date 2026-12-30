@@ -145,7 +145,7 @@ fn standalone_ai_cancel_and_exit_end_the_request_at_the_provider() {
         }
     };
     t.ready().keys("iAsk here").keys_until("\x1bxai-chat\r", b"chat-head-marker");
-    t.keys_until("\x1bxmicroagent-abort\r", b"Microagent stopped");
+    t.keys_until("\x1bxai-chat-abort\r", b"Microagent stopped");
     closed(1);
     t.keys_until("\x18\x13", b"Wrote cancel.txt");
     assert_eq!(read(&file), "Ask here\n\nchat-head-marker\n", "the part that came stays");
@@ -210,7 +210,7 @@ esac
     t.keys_until("Connect provider\r", b"Connect provider:");
     t.keys_until("openai-codex / OAuth\r", b"Finish sign-in");
     t.wait_until("browser handed a Pi authorization URL", |_| home.join("browser").exists().then_some(()));
-    t.keys_until("\x1bxmicroagent-abort\r", b"Sign-in cancelled");
+    t.keys_until("\x1bxai-chat-abort\r", b"Sign-in cancelled");
     assert!(!home.join(".pi/agent/auth.json").exists());
     t.esc().keys(":qa!\r");
     assert_eq!(t.exit(), 0);

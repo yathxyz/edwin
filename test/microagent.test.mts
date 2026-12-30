@@ -163,14 +163,14 @@ test('invalid input and an unpaired call never reach a provider', async () => {
   assert.equal(ai.provider.requests.length, n);
 });
 
-test('microagent-abort keeps what was written, in a block that is closed, and frees the buffer', async () => {
+test('ai-chat-abort keeps what was written, in a block that is closed, and frees the buffer', async () => {
   const start = '<!-- ai:user -->\nGo\n<!-- ai:end -->', b = await show('cancel.md', start), arrived = ai.provider.next();
   ai.frame('(ai-chat)');
   const x = await arrived;
   assert.throws(() => ai.frame('(ai-chat)'), /already running/);
   x.text('Half');
   await until(() => b.text.endsWith('Half'), 'the beginning');
-  ai.frame('(microagent-abort)');
+  ai.frame('(ai-chat-abort)');
   await x.closed; await over();
   assert.equal(b.text, start + '\n\n<!-- ai:assistant -->\nHalf\n<!-- ai:end -->');
 });
@@ -232,7 +232,7 @@ test('a read-only buffer, an empty one and an idle one', async () => {
   assert.throws(() => ai.frame('(ai-chat)'), /writable buffer/);
   await show('*empty*', '');
   assert.throws(() => ai.frame('(ai-chat)'), /Type a prompt/);
-  ai.frame('(microagent-abort)');
+  ai.frame('(ai-chat-abort)');
   assert.match(ai.Ed.getBuffer('*Messages*').text, /No active request here\s*$/);
   assert.equal(ai.provider.requests.length, n);
 });

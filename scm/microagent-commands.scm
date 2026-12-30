@@ -168,7 +168,7 @@ Each of transforms takes the messages of ai-send and gives those to send. Tools 
 
 (define-command (ai-chat)
   "Ask here. Use the region, conversation up to point, or marked Markdown.
-The reply is written behind it as it comes; microagent-abort stops it."
+The reply is written behind it as it comes; ai-chat-abort stops it."
   (interactive)
   (microagent--check-buffer)
   (let* ((range (%ai-send-range))
@@ -197,7 +197,7 @@ The reply is written behind it as it comes; microagent-abort stops it."
                      (microagent--writer (current-buffer) (vector-ref prompt 3) plain?))))
     #f))
 
-(define-command (microagent-abort)
+(define-command (ai-chat-abort)
   "Cancel the current buffer's request."
   (interactive)
   (cond (microagent--ticket (ai-cancel microagent--ticket))
@@ -288,7 +288,8 @@ The reply is written behind it as it comes; microagent-abort stops it."
                        (map (lambda (model)
                               (list (string-append name " / " model) name model))
                             (assq-ref (ai-backend-info name) 'models)))
-                     (filter %backend-usable? (ai-backends))))))
+                     (filter (lambda (name) (assq-ref (ai-backend-info name) 'usable))
+                             (ai-backends))))))
     (when (null? rows) (user-error "No account for a model. Sign in with M-x ai-login"))
     rows))
 
@@ -310,7 +311,7 @@ The reply is written behind it as it comes; microagent-abort stops it."
   (%microagent-refresh)
   (message "Preset: ~a" name))
 
-(define-command (microagent-menu)
+(define-command (ai-chat-menu)
   "Select a Microagent action."
   (interactive)
   (let* ((session? (derived-mode-p 'microagent-mode))
@@ -319,7 +320,7 @@ The reply is written behind it as it comes; microagent-abort stops it."
                           (if session? '() '(("Open Microagent" . microagent)))
                           (if (derived-mode-p 'markdown-mode)
                               '(("Set topic" . ai-chat-set-topic) ("Mark prompt" . microagent-prompt)) '())
-                          '(("Cancel" . microagent-abort))))
+                          '(("Cancel" . ai-chat-abort))))
          (item (completing-read (if session? "Microagent: " "AI chat: ") (map car choices) #f #t)))
     (call-interactively (cdr (assoc item choices)))))
 
@@ -341,20 +342,20 @@ The reply is written behind it as it comes; microagent-abort stops it."
 
 (when (bound? 'evil-insert-state-map)
   (evil-define-key '(normal visual) 'global
-    "SPC g j" 'ai-chat "SPC g l" 'microagent-menu
+    "SPC g j" 'ai-chat "SPC g l" 'ai-chat-menu
     "SPC g L" 'microagent-model "SPC g a" 'microagent
     "SPC g r" 'ai-chat-rewrite
-    "SPC g k" 'microagent-abort "SPC g p" 'microagent-prompt)
+    "SPC g k" 'ai-chat-abort "SPC g p" 'microagent-prompt)
   (define-key evil-insert-state-map "C-c i" 'ai-chat)
   (define-key evil-normal-state-map "C-c c" 'microagent)
-  (global-set-key "C-c a" 'microagent-menu)
+  (global-set-key "C-c a" 'ai-chat-menu)
   (global-set-key "C-c i" 'ai-chat)
   (for-each (lambda (map)
               (define-key map "C-c RET" 'ai-chat)
-              (define-key map "C-c C-k" 'microagent-abort))
+              (define-key map "C-c C-k" 'ai-chat-abort))
             (list markdown-mode-map microagent-mode-map)))
 
 (for-each set-command-cooperative!
-          '(microagent-menu ai-login microagent-preset-select ai-chat-rewrite ai-review-rewrite))
+          '(ai-chat-menu ai-login microagent-preset-select ai-chat-rewrite ai-review-rewrite))
 (provide 'microagent-commands)
 ;;; microagent-commands.scm ends here

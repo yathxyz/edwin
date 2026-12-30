@@ -1556,7 +1556,7 @@ fn command_catalog_keeps_editor_commands_visible_in_standalone() {
     let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
     for name in [
         "find-file", "ai-chat", "ai-chat-rewrite", "ai-review-rewrite",
-        "microagent", "microagent-prompt", "microagent-abort", "second-brain-status",
+        "microagent", "microagent-prompt", "ai-chat-abort", "second-brain-status",
         "notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild",
         "markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes",
         "recover-unsaved-edits", "buffer-history", "undo-writer", "ai-login",
@@ -3596,11 +3596,10 @@ fn standalone_backend_registration_selects_a_local_model() {
     t.wait_for(0, b"scheme>");
     let from = t.out.len();
     t.keys(concat!(
-        "(begin (ai-register-backend! (ai-backend \"Fixture\" 'openai-chat ",
-        "\"http://127.0.0.1:8080/v1/chat/completions\" \"m\" #f '())) ",
-        "(set! ai-chat-backend \"Fixture\") ",
-        "(let ((info (ai-backend-info \"Fixture\"))) ",
-        "  (and (%backend-usable? \"Fixture\") (equal? (assq-ref info 'models) '(\"m\")) (+ 1234 4567))))\r"
+        "(begin (set! ai-chat-backend (ai-make-backend \"Fixture\" 'openai-chat ",
+        ":url \"http://127.0.0.1:8080/v1\" :models '(\"m\"))) ",
+        "(let ((info (ai-backend-info ai-chat-backend))) ",
+        "  (and (assq-ref info 'usable) (equal? (assq-ref info 'models) '(\"m\")) (+ 1234 4567))))\r"
     ));
     // An evaluated number is a single syntax-colored segment, unlike a printed list.
     t.wait_for(from, b"5801");

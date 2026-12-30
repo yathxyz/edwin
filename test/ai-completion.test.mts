@@ -47,7 +47,7 @@ const evalFrame = (src: string) => { L.resetOps(); return L.evalText(src); };
 const form = async (src: string) => {
   const reply = await cli.form(src); assert.equal(reply.error, undefined, JSON.stringify(reply.error)); return reply.value;
 };
-const backend = (route = '/infill', rules = "'()") => `(ai-register-backend! (ai-backend "Fixture fill" 'llama-infill "${origin}${route}" "recorded" #f ${rules}))`;
+const backend = (route = '/infill', rules = "'()") => `(ai-make-backend "Fixture fill" 'llama-infill :url "${origin}${route}" :models '("recorded") :file-rules ${rules})`;
 const configure = (b = backend(), transforms = "'()") => form(`(set! ai-inline-controller (ai-inline ${b} ${transforms} '()))`);
 async function visit(name: string, text: string, point: number) {
   fs.writeFileSync(path.join(dir.dirs.notes, name), text);
@@ -98,7 +98,7 @@ test('the request is a bounded window around point with the excerpts of the tran
   await command('ai-inline-complete');
   await redraw(m => /redirect/.test(rows(m).join(' ')) || /redirect/.test(Ed.getBuffer('*Messages*').text), signal);
   assert.equal(received.length, count, 'redirect was not followed');
-  assert.equal(await form(`(assq-ref (ai-backend-info (ai-backend-ref "Fixture fill")) 'adapter)`), 'llama-infill');
+  assert.equal(await form(`(assq-ref (ai-backend-info "Fixture fill") 'adapter)`), 'llama-infill');
 });
 
 test('multiline ghost precedes the untouched suffix; accept word, type a match, accept line and accept the rest', { timeout: 10000 }, async ({ signal }) => {

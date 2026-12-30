@@ -56,7 +56,7 @@ export function installAiTools(server: AiOwner, D: Define) {
   function specs(names: string[]): ToolSpec[] {
     return [...new Set(names)].map(name => {
       const tool = tools.get(name);
-      if (!tool) throw error(`There is no AI tool named ${name}; ai-make-tool makes one on the editor owner`);
+      if (!tool) throw error(`There is no AI tool named ${name}; ai-make-tool makes one`);
       return { name, description: tool.description, inputSchema: tool.schema };
     });
   }
@@ -114,8 +114,6 @@ export function installAiTools(server: AiOwner, D: Define) {
     return { outcome, text: text.length > MAX_RESULT ? text.slice(0, MAX_RESULT) + '\n[cut]' : text };
   }
 
-  L.defvar(PRE, S.NIL, 'Procedures (name arguments tier), run on the editor owner before a tool. #f lets the call be, an alist replaces its arguments and (deny "reason") refuses it.');
-  L.defvar(POST, S.NIL, 'Procedures (name arguments outcome text), run on the editor owner after a tool, also a denied one. A string replaces what the model reads.');
   D('ai-make-tool', 'name :description text :args args :tier tier :run procedure',
     'Make the AI tool NAME, or replace it. ARGS is an alist of argument and type, as ((path . string)), or a JSON Schema as an alist. TIER is read, write or execute. RUN gets the arguments in that order, #f for one the model left out, and gives a string or other data. It runs on the editor owner; requests name the tools they offer.',
     ([symbol, ...rest]) => {

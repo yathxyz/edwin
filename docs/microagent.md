@@ -27,7 +27,7 @@ does not send your draft.
 
 Use **Model** in the same menu to choose a model on a connected account.
 The menu rereads Pi accounts when opened. You can cancel a browser login
-with `M-x microagent-abort`.
+with `M-x ai-chat-abort`.
 
 ## Start in scratch
 
@@ -47,7 +47,7 @@ below if you want to keep roles across visits.
 | --- | --- | --- |
 | Send | `C-c i` in Insert or `SPC g j` in Normal and Visual | `ai-chat` |
 | Send in Markdown | `C-c RET` | `ai-chat` |
-| Choose an action | `C-c a` or `SPC g l` | `microagent-menu` |
+| Choose an action | `C-c a` or `SPC g l` | `ai-chat-menu` |
 | Open or resume a Microagent session | `SPC g a` | `microagent` |
 | Start or clear a Markdown topic | Action menu | `ai-chat-set-topic` |
 | Choose provider and model | `SPC g L` | `microagent-model` |
@@ -56,7 +56,7 @@ below if you want to keep roles across visits.
 | Mark a prompt in Markdown | `SPC g p` | `microagent-prompt` |
 | Rewrite the selection | `SPC g r` in Visual | `ai-chat-rewrite` |
 | Review the rewrite | | `ai-review-rewrite` |
-| Cancel | `SPC g k` or Markdown `C-c C-k` | `microagent-abort` |
+| Cancel | `SPC g k` or Markdown `C-c C-k` | `ai-chat-abort` |
 
 You can also run each command with `M-x`. Backend, model and plain preset
 choices belong to the editor owner and apply across buffers. Pick `plain` to clear the preset.
@@ -171,7 +171,7 @@ before dropping it into the blue dish.
   (1–65536) or `tools="off"` for one turn. Provider limits may be lower.
   Markdown cannot register a backend, define a tool or evaluate Scheme.
 
-`M-x microagent-abort` stops a request, and so does closing its frame. Only one
+`M-x ai-chat-abort` stops a request, and so does closing its frame. Only one
 request runs per buffer. The part of the reply that came stays. You can edit
 elsewhere in the buffer meanwhile. What a tool did is not undone. There is no autosave.
 
@@ -183,10 +183,8 @@ document can select a named preset. Read tools in it can run automatically.
 Edwin asks before a write or execute tool runs ([tools](ai-tools.md)). The default list
 exposes no tools.
 
-The tool runs on the editor owner and the preset is read in the frame, so in
-edwind's `init.scm` write `(on-server …)` around the first form and `(on-frames …)`
-around the second. Standalone Edwin takes both as they are. The tool shares one
-invented fact and reads no files.
+Put both forms in `init.scm`, for standalone Edwin and attached frames alike. The
+tool shares one invented fact and reads no files.
 
 ```scheme
 (ai-make-tool 'story-note

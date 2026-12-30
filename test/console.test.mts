@@ -80,7 +80,7 @@ test('the page boots with the files it fetches: no load error, and the AI comman
   assert.equal(E.current.name, '*scratch*');
   assert.equal(E.current.mode, 'markdown-mode');
   for (const f of ['markdown', 'babel', 'microagent-commands']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
-  for (const c of ['microagent', 'microagent-menu', 'ai-chat', 'ai-chat-rewrite', 'microagent-prompt', 'microagent-abort', 'ai-login', 'microagent-model'])
+  for (const c of ['microagent', 'ai-chat-menu', 'ai-chat', 'ai-chat-rewrite', 'microagent-prompt', 'ai-chat-abort', 'ai-login', 'microagent-model'])
     assert.ok(L.isCommand(L.intern(c)), c);
 });
 
@@ -88,7 +88,7 @@ test('one key sends unsaved scratch, and replies keep their roles across turns',
   const b = E.current;
   assert.equal(bound('C-c i', b), 'ai-chat');
   assert.equal(bound('C-c RET', b), 'ai-chat');
-  assert.equal(bound('C-c C-k', b), 'microagent-abort');
+  assert.equal(bound('C-c C-k', b), 'ai-chat-abort');
   assert.equal(bound('C-c C-u', b), 'markdown-unlinked-mentions');
   await keys('i H i C-c i');
   await until(() => b.text === 'Hi\n\nHello', 'plain answer');
@@ -265,12 +265,12 @@ test('edwind imports config into the Scheme registry and sends the registered re
   await c.connect();
   assert.equal((await c.hello()).t, 'welcome');
   try {
-    const existing = await c.form(`(let ((info (ai-backend-info (ai-backend-ref 'anthropic))))
+    const existing = await c.form(`(let ((info (ai-backend-info 'anthropic)))
       (list (assq-ref info 'adapter) (assq-ref info 'endpoint) (assq-ref info 'model)))`);
     assert.equal(existing.value, `(anthropic "${origin}/v1/messages" "tier-default")`);
     const before = requests;
     const replaced = await c.form(`(begin
-      (ai-register-backend! (ai-backend "anthropic" 'anthropic "${origin}/replacement" "fixture" #f '()))
+      (ai-make-backend "anthropic" 'anthropic :url "${origin}/replacement" :models '("fixture"))
       (ai-backends))`);
     assert.equal(replaced.value, '("anthropic")');
     assert.equal(requests, before);

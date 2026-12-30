@@ -118,7 +118,5 @@ export function installAiContext(server: AiOwner) {
     }
   }
 
-  L.defvar(BEFORE_TRANSPORT, S.NIL, 'Procedures (recipient direction envelope), run on the editor owner before each send and each answer. The envelope has counts, no text. (deny reason) stops a send, as does an error.');
-  L.defvar(AFTER_TRANSPORT, S.NIL, 'Procedures (recipient direction envelope outcome), run on the editor owner after each send and each answer. What they return is ignored.');
   return { checkFile, transport };
 }

@@ -461,7 +461,6 @@ function install() {
     return false;
   };
   L.D('%current-backend', '', 'The backend ai-chat-backend names, or #f.', currentBackend);
-  L.D('%backend-usable?', 'name-or-backend', 'Whether a configured model backend can be used.', ([b]: SchemeValue[]) => models.usable(sharedModels.backendNamed(b)));
   L.set('ai-chat-backend', models.preferred());
   void ambientAccounts().then(ids => {
     models.ambient = ids;

@@ -287,10 +287,9 @@ export class ProviderModels {
       return this.error('wrong-type-argument', 'expected a (credential NAME) handle or #f');
     },
     bind: b => {
-      if (!isChatBackend(b) && b.adapter !== 'llama-infill') return this.error('user-error', `ai-register-backend!: adapter ${b.adapter} is not available on this editor owner`);
-      const url = this.checkUrl(b.endpoint, 'ai-register-backend!');
+      const url = this.checkUrl(b.endpoint, 'ai-make-backend');
       if (b.adapter === 'llama-infill' && !isLoopbackHost(url.hostname))
-        return this.error('user-error', 'ai-register-backend!: llama-infill needs a loopback URL without user information');
+        return this.error('user-error', 'ai-make-backend: llama-infill needs a loopback URL without user information');
       const cred = b.credential;
       if (cred !== false && !(cred instanceof Credential)) return this.error('wrong-type-argument', 'expected a (credential NAME) handle or #f');
       if (cred && cred.origin !== url.origin)

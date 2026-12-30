@@ -58,12 +58,11 @@ The adapter is `openai-chat`, `anthropic` (Messages) or `llama-infill` (llama.cp
 completion, loopback only). A URL that ends at the host or at `/v1` gets the
 adapter's usual path; any other is used as it is. The first model is the
 default. Evaluating the form again replaces the backend. Nothing is contacted
-until you send. In an attached frame the REPL and `init.scm` are the daemon's.
+until you send. The same `init.scm` serves standalone Edwin and attached frames,
+which use the one on the daemon's host.
 
 `(ai-backends)` lists the chat backends by name. `(ai-backend-info "Work")` gives
 the endpoint, the models, the default `model` and whether it is `usable` now.
-`ai-backend` makes the same data without registering it, with file rules, and
-`ai-register-backend!` registers it.
 
 Native Edwin and edwind use the same OpenAI-compatible chat, Anthropic Messages,
 and llama.cpp infill backends. Standalone `edwin` and `edwin -g` use the local
@@ -71,8 +70,8 @@ settings; `edwinclient` uses the daemon's settings, even when it runs on a
 different host. Both accept `models` in `edit.json`. Standalone reads
 `$EDWIND_CONFIG` if set, otherwise `$EDWIND_CONFIG_EXTRA` if set (the settings
 file used by `edwin --daemon`), otherwise `$XDG_CONFIG_HOME/edwin/edit.json`
-(`~/.config/edwin/edit.json` by default). The `init.scm` of the editor owner
-can register additional backends and set `ai-chat-backend` and `ai-chat-model`.
+(`~/.config/edwin/edit.json` by default). `init.scm` can make additional backends
+and set `ai-chat-backend` and `ai-chat-model`.
 
 Name a key, never write it. The owner reads that name from the directory in
 `CREDENTIALS_DIRECTORY` (systemd's `LoadCredential` also sets it). In Scheme
@@ -82,3 +81,17 @@ that may receive it. The value never appears in Scheme, logs, or reviews. Do not
 put it in Scheme forms, headers, or URLs. Model endpoints must be absolute
 HTTP(S) URLs without embedded credentials or fragments; plain HTTP is
 loopback-only. Credential-bearing model calls do not follow redirects.
+
+## Keep files from a backend
+
+Sending a prompt needs no file rules: what you can see and send goes to the recipient the echo area names.
+The rules are about files that [buffer tools](ai-tools.md) and [inline completion](ai-completion.md) read by themselves.
+Files with secrets are always refused. A `deny` pattern refuses more; once there is an `allow` pattern, only files
+that match one are read. `*` and `?` match within a part of the path, `**` across parts. A Pi account has no
+such rules.
+
+```scheme
+(ai-make-backend "Writing" 'openai-chat
+  :url "http://127.0.0.1:8080/v1" :models '("chat-model")
+  :file-rules '(((project . "/home/me/novel") (allow "**/*.md") (deny "private/**"))))
+```
