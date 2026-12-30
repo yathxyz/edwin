@@ -112,7 +112,7 @@ test('the page boots with the files it fetches: no load error, and the AI comman
   assert.equal(E.current.name, '*scratch*');
   assert.equal(E.current.mode, 'markdown-mode');
   for (const f of ['markdown', 'babel', 'microagent-commands']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
-  for (const c of ['microagent', 'microagent-menu', 'ai-chat', 'ai-chat-rewrite', 'microagent-prompt', 'microagent-abort', 'microagent-login', 'microagent-model'])
+  for (const c of ['microagent', 'microagent-menu', 'ai-chat', 'ai-chat-rewrite', 'microagent-prompt', 'microagent-abort', 'ai-login', 'microagent-model'])
     assert.ok(L.isCommand(L.intern(c)), c);
 });
 

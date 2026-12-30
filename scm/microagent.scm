@@ -31,7 +31,7 @@ Tools are ai-tool handles explicitly made available by your Scheme configuration
 
 (define (microagent--backend)
   (or (%current-backend)
-      (user-error "No model connected. Run M-x microagent-login to connect a provider.")))
+      (user-error "No account for a model. Sign in with M-x ai-login")))
 
 (define (microagent--check-done reply)
   (let ((reason (assq-ref reply 'reason)) (c (assq-ref reply 'condition)))
@@ -129,7 +129,6 @@ Tools are ai-tool handles explicitly made available by your Scheme configuration
 
 (define (ai-run-turn session prompt tools backend options resolver destination cancel)
   "Run one prompt with a bounded tool loop. Log before dispatch and before another round."
-  (unless (%ai-loopback-backend? backend) (user-error "AI tool turns require a loopback backend"))
   (let ((specs (map ai-tool-spec tools)))
     (ai-append! session 'message prompt)
     (let loop ((rounds 8) (calls-left 16))

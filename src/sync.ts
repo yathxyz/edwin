@@ -2197,7 +2197,7 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
   if (name === 'babel-tangle' && b.brainNote) L.signal('user-error', 'This second-brain note visits no file to tangle relative to');
   const frame = E.frame, ctx: SyncCtx & { debugStop?: StepReceipt } = receipt ? { point: event!.commandPoint! + 1, debugStop: receipt,
     ...(threadKey && { ver: b.sver }) } : ctxNow(b);
-  if (name === 'microagent-login' && H.piLogin) {
+  if (name === 'ai-login' && H.piLogin) {
     await H.piLogin(choice => {
       void call({ cmd: name, args: [choice], buf: null, ctx: {}, frame }).then(r => {
         if (!r.error) L.call('%microagent-refresh', []);

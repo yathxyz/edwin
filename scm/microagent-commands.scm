@@ -77,10 +77,10 @@
          (message "Sign-in cancelled"))
         (else (message "No active request here"))))
 
-(define-command (microagent-login choice)
+(define-command (ai-login choice)
   "Connect a Pi provider or select a newly signed-in account on edwind."
   (interactive (list (completing-read "Connect provider: " (%pi-logins) #f #t))) (:where 'server)
-  (let ((name (%microagent-login choice)))
+  (let ((name (%ai-login choice)))
     (when name
       (set! ai-chat-backend name)
       (set! ai-chat-model #f)
@@ -96,7 +96,7 @@
                               (list (string-append name " / " model) name model))
                             (assq-ref (ai-backend-info name) 'models)))
                      (filter %backend-usable? (ai-backends))))))
-    (when (null? rows) (user-error "No model connected. Run M-x microagent-login to connect a provider."))
+    (when (null? rows) (user-error "No account for a model. Sign in with M-x ai-login"))
     rows))
 
 (define-command (microagent-model choice)
@@ -123,7 +123,7 @@
   (interactive)
   (let* ((session? (derived-mode-p 'microagent-mode))
          (choices (append '(("Send" . ai-chat) ("Model" . microagent-model)
-                            ("Preset" . microagent-preset-select) ("Connect provider" . microagent-login))
+                            ("Preset" . microagent-preset-select) ("Connect provider" . ai-login))
                           (if session? '() '(("Open Microagent" . microagent)))
                           (if (derived-mode-p 'markdown-mode)
                               '(("Set topic" . ai-chat-set-topic) ("Mark prompt" . microagent-prompt)) '())
@@ -163,6 +163,6 @@
             (list markdown-mode-map microagent-mode-map)))
 
 (set-command-cooperative! 'microagent-menu)
-(set-command-cooperative! 'microagent-login)
+(set-command-cooperative! 'ai-login)
 (provide 'microagent-commands)
 ;;; microagent-commands.scm ends here

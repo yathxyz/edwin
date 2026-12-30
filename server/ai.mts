@@ -313,7 +313,8 @@ export function installAi(server: AiOwner, models: AiModels): void {
         step = producer.next(value);
       }
       stream.producer = null;
-      const { calls, reason, usage, toolBlocks } = step.value;
+      const { calls, reason, usage, toolBlocks, ignored } = step.value;
+      if (ignored) stream.state.client?.send({ t: 'msg', level: 'info', text: `${stream.backend.name} / ${stream.model} does not accept ${ignored.join(' and ')}; answered without` });
       if (stream.backend.adapter === 'llama-infill') stream.tail.push(itemEvent(stream, true));
       for (const call of calls) stream.tail.push({ kind: 'tool-call', id: call.callId, name: call.name, args: call.input });
       if (usage) stream.tail.push({ kind: 'usage', usage });
@@ -380,7 +381,6 @@ export function installAi(server: AiOwner, models: AiModels): void {
     if (token !== state.token || state.stream) throw error('ai-request: use this job’s cancel value and finish its current round first');
     const b = models.backendNamed(backend, 'ai-request');
     const fields = readFields(options, 'ai-request options');
-    const remote = !isLoopback(b.endpoint);
     const specsForRound: ToolSpec[] = [], versions = new Map<string, object>();
     let schemaBytes = 0, schemaNodes = 0;
     const encode = (v: SchemeValue, depth = 0): unknown => {
@@ -399,7 +399,6 @@ export function installAi(server: AiOwner, models: AiModels): void {
       throw error('AI tool spec: schema must be JSON data');
     };
     for (const spec of S.arr(specs)) {
-      if (remote) throw error('AI request refused: tool specs are only sent to loopback');
       const wire = tools.wireSpec(spec);
       if (wire) {
         if (specsForRound.length >= TOOLS_LIMIT || specsForRound.some(t => t.name === wire.name))
@@ -424,6 +423,8 @@ export function installAi(server: AiOwner, models: AiModels): void {
     const tokens = fields.get('max-tokens'), temperature = fields.get('temperature');
     if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) req.maxTokens = tokens;
     if (typeof temperature === 'number' && Number.isFinite(temperature)) req.temperature = temperature;
+    const effort = fields.get('effort');
+    if (effort) req.effort = textName(effort, 'ai-request effort');
     const session = fields.get('session') ?? state.session;
     if (sessions.isSession(session) && session !== state.session) throw error('ai-request: run this session on its own ai-start queue');
     const project = fields.get('project') ?? false;
@@ -661,13 +662,6 @@ export function installAi(server: AiOwner, models: AiModels): void {
   });
   D('%ai-tool-fence', 'value arguments?', 'Encode a call or result as a non-executable JSON fence.', ([value, args]) =>
     '```json\n' + JSON.stringify(toolSchemeJson(S, value, args ? 'arguments' : 'value')) + '\n```');
-  D('ai-pi-backend', 'name profile models file-rules', 'Construct a backend with the same Pi account and fixed endpoint as PROFILE.', ([name, profile, names, rules]) => {
-    const account = models.backendNamed(profile, 'ai-pi-backend');
-    const id = models.provider.piProfile(account);
-    if (!id) throw error('Select a configured Pi profile');
-    if (!S.isList(rules) || !S.isList(names)) throw error('Expected lists of model names and file rules');
-    return models.provider.piBackend(S.str(name, 'ai-pi-backend'), id, S.arr(names).map((m: SchemeValue) => S.str(m, 'ai-pi-backend')), rules, account.endpoint);
-  });
   D('ai-prompt-message', 'role prompt backend', 'Make a recipient-bound message from explicit text or a live buffer region. Files always retain their disclosure checks.', ([role, value, backend]) => {
     const b = models.backendNamed(backend, 'ai-prompt-message'), snap = snapshots.get(value);
     // A Pi profile without project grants may ask to share only the
@@ -724,8 +718,6 @@ export function installAi(server: AiOwner, models: AiModels): void {
   });
   D('ai-editor-tools', '', 'Return the scoped editor tools. Requests must explicitly name the allowed file buffers.', () =>
     S.listOf([...editorTools.local.values()]));
-  D('%ai-loopback-backend?', 'backend', 'Whether BACKEND is a loopback tool-capable recipient.', ([backend]) =>
-    isLoopback(models.backendNamed(backend, 'ai-run-turn').endpoint));
   function* takeApproval(kind: RequestReview['kind']): Gen<boolean> {
     const thread = threads.current, frame = thread?.frame, proposal = frame && approvals.get(frame);
     const what = kind === 'ai-disclosure' ? 'disclosure' : 'tool review';

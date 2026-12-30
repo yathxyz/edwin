@@ -2,7 +2,7 @@
 
 [Microagent](microagent.md) uses the editor owner's Pi credentials. In
 standalone Edwin or a matching local `edwinclient`, press `C-c a` and choose
-**Connect provider**, or run `M-x microagent-login`. Choose a provider and
+**Connect provider**, or run `M-x ai-login`. Choose a provider and
 authentication method. Pi handles the provider's login prompts. Native
 Edwin masks secrets. For a browser login finish within five minutes.
 For ChatGPT via Codex, choose `openai-codex / OAuth` and keep localhost

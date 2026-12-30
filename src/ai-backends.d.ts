@@ -16,6 +16,7 @@ type EdAIDaemonAdapter = EdAIHttpAdapter | 'llama-infill';
 interface EdAIBackendHost {
   credential(value: unknown): unknown;
   bind(backend: EdAIBackend): void;
+  usable(backend: EdAIBackend): boolean;
 }
 interface EdAIBackendRegistry {
   readonly entries: ReadonlyMap<string, EdAIBackend>;

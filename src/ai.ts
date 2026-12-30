@@ -87,7 +87,7 @@ class Backend<A extends string, C> implements EdAIBackend<A, C> {
 }
 const backends = new Map<string, AIBackend>();
 const ownerOnly = () => signal('user-error', 'AI backends belong to the editor owner; guard this form with (featurep \'models)');
-let backendHost: EdAIBackendHost = { credential: ownerOnly, bind: ownerOnly };
+let backendHost: EdAIBackendHost = { credential: ownerOnly, bind: ownerOnly, usable: () => false };
 function register<B extends AIBackend>(backend: B): B {
   backendHost.bind(backend);
   backends.set(backend.name, backend);
@@ -116,6 +116,23 @@ D('ai-register-backend!', 'backend', 'Register BACKEND on this editor owner. A n
   if (!(b instanceof Backend)) return signal('wrong-type-argument', 'ai-register-backend!: expected a backend');
   return register(b);
 });
+D('ai-make-backend', 'name adapter . options',
+  'Register your own endpoint for ai-chat-backend. ADAPTER is openai-chat, anthropic or llama-infill. OPTIONS are :url, :key (a (credential NAME), or left out for a local server) and :models (a list; the first is the default). A URL that ends at the host or at /v1 gets the adapter\'s path.',
+  ([name, adapter, ...options]: SchemeValue[]) => {
+    const fail = (why: string) => signal('user-error', 'ai-make-backend: ' + why), kind = strOf(adapter);
+    if (kind !== 'openai-chat' && kind !== 'anthropic' && kind !== 'llama-infill') return fail('the adapter is openai-chat, anthropic or llama-infill');
+    const given: Record<string, SchemeValue> = { ':url': '', ':key': false, ':models': NIL };
+    for (let i = 0; i < options.length; i += 2) {
+      const key = strOf(options[i]) ?? '';
+      if (!Object.hasOwn(given, key) || i + 1 === options.length) return fail('expected :url, :key and :models, each with a value');
+      given[key] = options[i + 1];
+    }
+    const url = str(given[':url']), base = url.replace(/\/(?:v1\/?)?$/, '');
+    const models = L.isList(given[':models']) ? L.arr(given[':models']).map(m => strOf(m) ?? '') : [''];
+    if (models.includes('') || !models.length && kind !== 'llama-infill') return fail(':models is a list of model names');
+    const endpoint = kind !== 'llama-infill' && (base !== url || /^https?:\/\/[^/]+$/i.test(url)) ? endpointFor(kind, base) : url;
+    return register(new Backend(str(name), kind, endpoint, models[0] ?? '', backendHost.credential(given[':key']), NIL, models));
+  });
 D('ai-backend-ref', 'name', 'Look up a registered backend by NAME.', ([name]: SchemeValue[]) => backendRef(name, 'ai-backend-ref'));
 D('ai-backend-info', 'backend', 'Backend data as an alist, with no transport options or secret bytes.', ([x]: SchemeValue[]) => {
   const b = backendRef(x, 'ai-backend-info');
@@ -123,6 +140,7 @@ D('ai-backend-info', 'backend', 'Backend data as an alist, with no transport opt
     L.cons(intern('name'), b.name), L.cons(intern('adapter'), intern(b.adapter)), L.cons(intern('endpoint'), b.endpoint),
     L.cons(intern('model'), b.model), L.cons(intern('credential'), b.credential as SchemeValue), L.cons(intern('file-rules'), b.fileRules as SchemeValue),
     L.cons(intern('models'), listOf([...b.models])), L.cons(intern('tiers'), listOf(Object.entries(b.tiers).map(([k, v]) => L.cons(intern(k), v)))),
+    L.cons(intern('usable'), backendHost.usable(b)),
   ]);
 });
 D('ai-backends', '', 'Names of the registered chat backends.', () => listOf([...backends.values()].filter(b => b.adapter in httpDefaults).map(b => b.name)));

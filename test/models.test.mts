@@ -525,7 +525,7 @@ test('R12.4: without a usable credential sample is off, models is empty and Micr
     assert.equal(st.sample, false); assert.deepEqual(st.models, {});
     assert.equal(await value(c, '(credential-available? (credential "anthropic-api-key"))'), '#f');
     const e = (await c.request({ t: 'call', form: '(with-current-buffer (get-buffer-create "*q*") (insert "hi") (job-wait (microagent--send)))', ctx: {} })).error;
-    assert.equal(e.condition, 'user-error'); assert.match(e.report, /M-x microagent-login/);
+    assert.equal(e.condition, 'user-error'); assert.match(e.report, /M-x ai-login/);
     const web = await client({ kind: 'web' }, d2);
     web.send({ t: 'sample', sid: 'x', tab: 't', input: 'hi' });
     const err = await web.next(m => m.t === 'sample.error');

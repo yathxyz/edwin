@@ -297,9 +297,8 @@ export function installAiContext(server: AiOwner, D: Define) {
 
   function checkLocalToolFile(scope: SchemeValue, file: string): string {
     const s = checkScope(scope);
-    if (!isLoopback(s.endpoint)) throw refused('editor tools require loopback');
     const target = identifySourceFile(file, configIdentity());
-    checkRules(file, target, s.project, fileRules(s.backend.fileRules), false);
+    checkRules(file, target, s.project, fileRules(s.backend.fileRules), !isLoopback(s.endpoint));
     return target.file;
   }
 
@@ -332,7 +331,6 @@ export function installAiContext(server: AiOwner, D: Define) {
       if (infillSource !== undefined) addSource(infillSource, false);
       for (const message of current) {
         if (message.toolHistory) {
-          if (remote) throw refused('tool history is loopback-only');
           if (usedToolGroups.has(message.source)) throw refused('duplicate tool history group');
           usedToolGroups.add(message.source);
           for (const result of message.toolHistory.results) addSource(result.source, true);

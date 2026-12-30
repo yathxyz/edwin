@@ -40,6 +40,7 @@ import type { Client } from './session.mts';
 import type { WireMessage } from './proto.mts';
 import { installAi } from './ai-daemon.mts';
 import { piCatalog } from './pi-catalog.mts';
+import { ambientAccounts } from './pi-store.mts';
 import { Credential, piLoginChoices, Gate, INFILL_DEADLINE_MS, isChatBackend,
   isLoopbackHost, MAX_CONCURRENT, MAX_PROMPT_BYTES, MAX_TOOL_ROUNDS, ProviderModels,
   readCredentialSecret } from './ai-models.mts';
@@ -181,6 +182,7 @@ export class Models {
         const stat = fs.lstatSync(piFile);
         return stat.isFile() && stat.uid === process.getuid?.() && !(stat.mode & 0o077) && stat.size <= 1024 * 1024 ? fs.readFileSync(piFile, 'utf8') : null;
       },
+      env: name => process.env[name],
       async *piRound(input, signal) { return yield* (await import('./pi-provider.mts')).piRound(input, signal); },
       open: openModelHttp, sleep: modelRetryWait,
       error: (kind, message, irritants = []) => new this.S.SchemeError(kind, message, irritants),
@@ -203,8 +205,12 @@ export class Models {
   currentBackend(): ChatBackend | null {
     let nm: string | null = null;
     try { const v = this.L.get('ai-chat-backend'); nm = v instanceof this.S.Sym ? v.name : typeof v === 'string' ? v : null; } catch (e) { /* unbound */ }
-    const preferred = nm ? this.backends.get(nm) : undefined;
-    return preferred && isChatBackend(preferred) ? preferred : null;
+    if (nm === null) { // He chose none: an account made since the start counts too.
+      this.provider.discoverPi();
+      nm = this.provider.preferred() || '';
+    }
+    const b = this.backends.get(nm);
+    return b && isChatBackend(b) ? b : null;
   }
   resolve(b: Backend, requestedTier: unknown, model: unknown) { return this.provider.resolve(b, requestedTier, model); }
   status() {
@@ -412,7 +418,7 @@ export class Models {
     L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));
     L.evalText(fs.readFileSync(COMMANDS_FILE, 'utf8'));
     L.evalText(fs.readFileSync(path.join(HERE, '..', 'scm', 'microagent.scm'), 'utf8'));
-    if (!this.currentBackend()) L.set('ai-chat-backend', this.provider.preferred);
+    L.set('ai-chat-backend', this.currentBackend()?.name ?? this.provider.preferred());
     this.log.info('models', { backends: [...this.backends.keys()], credentials: [...this.credentials.keys()], sample: this.status().sample, credentialsDirectory: !!credentialsDirectory() });
   }
   definePrimitives() {
@@ -427,9 +433,9 @@ export class Models {
     D('%backend-usable?', 'name-or-backend', '#t when the backend can be used now (R12.4).', ([x]) => this.usable(this.backendNamed(x)));
     D('%pi-refresh', '', 'Read newly connected Pi accounts.', () => { this.provider.discoverPi(); return false; });
     D('%pi-logins', '', 'Pi sign-in methods.', () => S.listOf(piLoginChoices(piCatalog)));
-    D('%microagent-login', 'choice', 'Select a Pi login on this owner.', ([choice]) => {
-      const name = this.provider.discoverPi(S.str(choice, 'microagent-login').split(' / ')[0]);
-      if (!name) throw new S.SchemeError('user-error', 'Sign in on the daemon host with edwin -nw -f microagent-login, then pick Model here.', []);
+    D('%ai-login', 'choice', 'Select a Pi login on this owner.', ([choice]) => {
+      const name = this.provider.discoverPi(S.str(choice, 'ai-login').split(' / ')[0]);
+      if (!name) throw new S.SchemeError('user-error', 'No account for this provider here. On the machine of the daemon, run edwin -nw -f ai-login.', []);
       return name;
     });
     D('%current-backend', '', 'The backend ai-chat-backend names, or #f.', () => this.currentBackend() || false);
@@ -461,6 +467,7 @@ function errorCode(S: Scheme, error: unknown): string {
 
 export async function install(server: Server) {
   const m = new Models(server);
+  m.provider.ambient = await ambientAccounts();
   server.models = m;
   m.install();
 }

@@ -137,7 +137,7 @@ has a value of is recorded. `image-log`, `image-problems`, `image-compact`,
 Rollback and restart relaunch Edwin after you save or discard any modified
 buffers. Set `EDWIN_IMAGE_SAFE=1` to skip init and replay for recovery.
 
-Use `M-x microagent-login` to connect a Pi provider and `M-x microagent-model` to
+Use `M-x ai-login` to connect a Pi provider and `M-x microagent-model` to
 choose a connected model. Use [AI chat](microagent.md) in `*scratch*` with `C-c i` or open `M-x microagent` for a dedicated Markdown session.
 The native package starts a private Node helper for Pi AI, one per model
 round. Pi handles each built-in provider connection. Edwin owns request policy and the live buffer.

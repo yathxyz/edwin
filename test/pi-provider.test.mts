@@ -10,7 +10,7 @@ import { piCatalog } from '../server/pi-catalog.mts';
 import { zstdDecompressSync } from 'node:zlib';
 import { EditClient, makeDir, startEdwind, stopEdwind } from './edit-client.mts';
 
-test('Pi auth is first for scratch, origin-bound, private and read-only', async t => {
+test('Pi auth is first for scratch, origin-bound, private and not written without need', async t => {
   const dir = makeDir(), store = path.join(dir.root, 'pi'), trace = path.join(dir.root, 'calls');
   const file = path.join(store, 'auth.json'), synthetic = 'fixture-credential-only';
   const original = JSON.stringify({ openai: { type: 'api_key', key: synthetic }, anthropic: { type: 'oauth' } });
@@ -86,40 +86,17 @@ test('Pi auth is first for scratch, origin-bound, private and read-only', async 
   await frame.form("(remove-hook! 'ai-before-request-hook 'extend-chat)");
   assert.match(hooked.error?.report ?? hooked.value, /needs an explicit project|not granted/, JSON.stringify(hooked));
   assert.equal(fs.readFileSync(trace, 'utf8'), beforeHook);
-  const backend = await frame.form(`(begin
-    (ai-register-backend! (ai-pi-backend "Writing" "pi-openai" '("gpt-6.1-sol")
-      '(((project . ${JSON.stringify(dir.dirs.notes)}) (allow "draft.md") (deny)))))
-    (assq-ref (ai-backend-info "Writing") 'endpoint))`);
-  assert.equal(backend.value, JSON.stringify(piCatalog.openai.groups[0].endpoint), JSON.stringify(backend.error));
-  const other = await frame.form('(guard (e (else (condition/report-string e))) (ai-pi-backend "wrong" "anthropic" (list "m") (list)))');
-  assert.match(other.value, /configured Pi profile|no backend named/);
-  await frame.form('(set! ai-chat-backend "Writing")');
-  fs.writeFileSync(path.join(dir.dirs.notes, 'draft.md'), 'A draft');
-  assert.equal((await frame.open('draft.md')).text, 'A draft');
-  const sent = await frame.request({ t: 'call', buf: 'draft.md', ctx: { point: 8 }, cmd: 'ai-chat', args: [] });
-  assert.equal(sent.error, undefined, JSON.stringify(sent.error));
-  await frame.next(m => m.t === 'msg' && m.text.startsWith('AI disclosure ready:'));
-  const rid = frame.newRid();
-  frame.send({ t: 'call', cmd: 'ai-review-disclosure', rid, ctx: {}, buf: 'draft.md' });
-  const review = await frame.next(m => m.t === 'ask' && m.rid === rid);
-  assert.match(review.preview, /api\.openai\.com.*draft\.md/s);
-  assert.doesNotMatch(fs.readFileSync(trace, 'utf8'), /A draft/);
-  frame.send({ t: 'answer', rid, value: { review: true, approved: true } });
-  const done = await frame.request({ t: 'call', form: '(begin (job-wait microagent--job) (buffer-string))', ctx: {}, buf: 'draft.md' });
-  assert.equal(done.value, JSON.stringify('A draft\n\nHere'), JSON.stringify(done.error));
-  assert.match(fs.readFileSync(trace, 'utf8'), /A draft/);
   assert.equal(fs.readFileSync(file, 'utf8'), original);
   const image = path.join(dir.dirs.state, 'image.jsonl');
   for (const log of [daemon.logs, JSON.stringify(reply), fs.existsSync(image) ? fs.readFileSync(image, 'utf8') : '']) assert.doesNotMatch(log, /fixture-credential-only|Ephemeral line/);
 });
 
-test('Pi refuses command keys, expired OAuth, insecure stores and subscription credentials for Anthropic', async t => {
+test('Pi refuses command keys, insecure stores and subscription credentials for Anthropic', async t => {
   const dir = makeDir(), file = path.join(dir.root, 'auth.json');
   t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
   for (const [profile, credential, mode] of [
     ['openai', { type: 'api_key', key: '!false' }, 0o600],
     ['openai', { type: 'api_key', key: 'test' }, 0o644],
-    ['openai-codex', { type: 'oauth', access: 'test', expires: Date.now() - 1 }, 0o600],
     ['anthropic', { type: 'oauth', access: 'test', expires: Date.now() + 1e7 }, 0o600],
   ] as const) {
     fs.writeFileSync(file, JSON.stringify({ [profile]: credential }), { mode: 0o600 });
@@ -131,7 +108,7 @@ test('Pi refuses command keys, expired OAuth, insecure stores and subscription c
   }
 });
 
-test('Pi Codex builds a non-stored request from the existing account without refreshing it', async t => {
+test('Pi Codex builds a non-stored request from an account whose token is still valid', async t => {
   const dir = makeDir(), file = path.join(dir.root, 'auth.json'), profile = 'openai-codex';
   t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
   const claims = { 'https://api.openai.com/auth': { chatgpt_account_id: 'fixture' } };
@@ -159,7 +136,7 @@ test('Pi Codex builds a non-stored request from the existing account without ref
     });
     const answer = await round.next(null);
     assert.ok(sent && answer.done && 'error' in answer.value);
-    assert.match(answer.value.error, /401.*microagent-login/);
+    assert.match(answer.value.error, /401.*ai-login/);
     assert.doesNotMatch(answer.value.error, /fixture-sensitive/);
     assert.equal(fs.readFileSync(file, 'utf8'), original);
   } finally { await round.return({ error: 'cancelled' }); }
@@ -174,8 +151,8 @@ test('clean startup, Pi browser sign-in, account reload, and model selection', a
   assert.equal((await frame.form('(list ai-chat-backend (ai-backends))')).value, '(#f ())');
   await frame.form('(set! debug-on-error #f)');
   const first = await frame.request({ t: 'call', buf: null, ctx: {}, cmd: 'ai-chat', args: ['plain', [['user', 'Private text', {}]]] });
-  assert.match(JSON.stringify(first.error), /microagent-login/);
-  assert.match(JSON.stringify((await frame.form('(microagent--choices)')).error), /microagent-login/);
+  assert.match(JSON.stringify(first.error), /ai-login/);
+  assert.match(JSON.stringify((await frame.form('(microagent--choices)')).error), /ai-login/);
 
   // The actual Pi SDK callback handler runs on a private ephemeral port. Replace
   // only the browser and token exchange. No provider request leaves this test.
@@ -220,7 +197,7 @@ test('clean startup, Pi browser sign-in, account reload, and model selection', a
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.deepEqual(JSON.parse(saved).openai, other);
   assert.equal(JSON.parse(saved)['openai-codex'].access, access);
-  assert.equal((await frame.form('(begin (microagent-login "openai-codex / OAuth") ai-chat-backend)')).value, '"pi-openai-codex"');
+  assert.equal((await frame.form('(begin (ai-login "openai-codex / OAuth") ai-chat-backend)')).value, '"pi-openai-codex"');
   const choices = await frame.form('(map car (microagent--choices))');
   assert.match(choices.value, /pi-openai-codex \/ gpt/);
   assert.doesNotMatch(choices.value, /anthropic|Claude|fixture/i);
@@ -231,12 +208,14 @@ test('clean startup, Pi browser sign-in, account reload, and model selection', a
   const abort = new AbortController();
   await assert.rejects(loginCodex(file, () => abort.abort(), abort.signal));
   assert.equal(fs.readFileSync(file, 'utf8'), saved);
-  await assert.rejects(loginCodex(file, url => {
-    fs.writeFileSync(file, '{}');
+  // What another program stores while he signs in is kept.
+  await loginCodex(file, url => {
+    fs.writeFileSync(file, JSON.stringify({ deepseek: other }));
     open(url);
-  }, AbortSignal.timeout(6000)), /changed/);
-  assert.equal(fs.readFileSync(file, 'utf8'), '{}');
-  assert.match(JSON.stringify((await frame.form('(microagent--choices)')).error), /microagent-login/);
+  }, AbortSignal.timeout(6000));
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).sort(), ['deepseek', 'openai-codex']);
+  fs.writeFileSync(file, '{}');
+  assert.match(JSON.stringify((await frame.form('(microagent--choices)')).error), /ai-login/);
 });
 
 test('the picker covers every Pi chat provider and model, and refreshes without a restart', async t => {
@@ -262,7 +241,7 @@ test('the picker covers every Pi chat provider and model, and refreshes without 
   fs.writeFileSync(file, JSON.stringify(accounts), { mode: 0o600 });
   const picker = await client.form('(length (microagent--choices))');
   assert.equal(picker.value, String(count), JSON.stringify(picker.error));
-  assert.equal((await client.form('(begin (microagent-login "deepseek / API key") ai-chat-backend)')).value, '"pi-deepseek"');
+  assert.equal((await client.form('(begin (ai-login "deepseek / API key") ai-chat-backend)')).value, '"pi-deepseek"');
 });
 
 test('Pi key login and a DeepSeek chat round use the provider URL, authorization and decoder', async t => {

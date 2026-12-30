@@ -154,7 +154,7 @@ esac
     std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut t = Pty::spawn(&home, &["-nw"], &[("PATH", home.to_str().unwrap())]);
     t.ready().keys_until(":b *scratch*\r", b"*scratch*");
-    t.keys("iKeep my draft").keys_until("\x03i", b"microagent-login");
+    t.keys("iKeep my draft").keys_until("\x03i", b"ai-login");
     t.keys_until("\x03a", b"Connect provider");
     t.keys_until("Connect provider\r", b"Connect provider:");
     t.keys_until("openai-codex / OAuth\r", b"Finish sign-in");

@@ -78,7 +78,7 @@ reused when available; cold syntax that would exceed the viewport's context budg
 
 ## AI in native Edwin
 
-Use `M-x microagent-login` to connect any chat provider in the bundled Pi SDK.
+Use `M-x ai-login` to connect any chat provider in the bundled Pi SDK.
 `M-x microagent-model` lists connected providers and models together.
 Start in `*scratch*` or any editable text buffer. Type a prompt and press
 `C-c i`. [AI chat](docs/microagent.md) (`M-x ai-chat`) inserts the reply inline.
