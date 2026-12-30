@@ -461,6 +461,21 @@ test('a frame that is not selected is drawn again when its header line changes',
   } finally { Ed.deleteFrame(second); }
 });
 
+test('a hidden Markdown comment keeps its row and takes no cells; a click in it puts point on its line', async () => {
+  const b = await show('hidden.md', 'markdown-mode', 'top\n<!-- ai:user -->\ntext\n<!-- ai:end -->\nlast');
+  ev('(evil-normal-state) (set! markdown-comment-regexp "^<!-- ai:(?:end|(user)) -->$")');
+  const shown = () => rows(draw()).slice(0, 5).map(s => s.trimEnd());
+  assert.deepEqual(shown(), ['top', 'user', 'text', '', 'last']);
+  await keys('j');
+  assert.deepEqual(shown(), ['top', '<!-- ai:user -->', 'text', '', 'last']);
+  await keys('j');
+  assert.deepEqual(shown(), ['top', 'user', 'text', '', 'last']);
+  assert.equal(D.posAt(frame, 1, 1).pos, b.text.indexOf('user') + 1);
+  D.input(frame, { type: 'mouse', action: 'down', x: 5, y: 3, button: 0 });
+  assert.equal(b.text.slice(0, b.pt).split('\n').length, 4);
+  assert.deepEqual(shown(), ['top', 'user', 'text', '<!-- ai:end -->', 'last']);
+});
+
 test('Scheme folds and the outline keys operate on the same display ranges', async () => {
   const b = await show('*Scheme folds*', 'fundamental-mode', 'H1\none\nH2\ntwo\nend', 0);
   const visible = () => rows(draw()).slice(0, 3).map(s => s.trimEnd());

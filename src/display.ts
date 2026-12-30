@@ -166,7 +166,7 @@ const FACES: Record<string, DispFaceSpec> = {
   'markdown-task-done': { fg: ['md-task-done', 'dim'], w: 600, box: 1 }, 'markdown-task-cancelled': { fg: ['md-task-done', 'dim'], w: 600, box: 1 }, 'markdown-task-other-done': { fg: ['md-task-done', 'dim'], w: 600, box: 1 },
   'markdown-task-done-text': { fg: ['md-task-done', 'dim'], s: 1 }, 'markdown-field-key': { fg: ['md-field', 'fn'] },
   'markdown-quote': { i: 1, fg: ['md-quote', 'dim'] }, 'markdown-table': { fg: ['md-table', 'co'] }, 'markdown-table-delimiter': { fg: ['md-markup', 'dim'] },
-  'markdown-hr': { fg: ['md-markup', 'rule'] }, 'markdown-front-matter': { fg: ['md-meta', 'dim'] },
+  'markdown-hr': { fg: ['md-markup', 'rule'] }, 'markdown-front-matter': { fg: ['md-meta', 'dim'] }, 'markdown-hidden': { hide: 1 },
   'fold-ellipsis': { fg: 'dim' },
   /* Dired: Scheme attaches these faces; the page stylesheet below mirrors them. */
   'dired-header': { w: 700, fg: 'fg' }, 'dired-dim': { fg: 'dim' }, 'dired-dir': { fg: 'fn', w: 600 }, 'dired-link': { fg: 'st' },

@@ -53,6 +53,29 @@ test('boot: markdown.scm, notes-syntax.scm and address.scm are loaded through re
   assert.equal(ev('(command-where \'markdown-todo-cycle)').name, 'frame');
 });
 
+test('markdown-comment-regexp shortens the comments it matches until point is on them', async () => {
+  const b = await page('<!-- ai:one name="x" -->\ntext\n<!-- ai:end -->\n<!-- ai:other -->\n```\n<!-- ai:one -->\n```\n');
+  const shown = () => { // the text a reader sees, a line a row
+    const faces = MK.facesOf(b, 0, b.text.length) as string[];
+    return [...b.text].filter((c: string, i: number) => c === '\n' || faces[i] !== 'markdown-hidden').join('').split('\n').slice(0, 6);
+  };
+  const plain = b.text.split('\n').slice(0, 6);
+  ev('(goto-char 27)');
+  assert.deepEqual(shown(), plain, 'nothing is hidden in Markdown itself');
+  ev('(set! markdown-comment-regexp "^<!-- ai:(?:end|(one( [a-z]+=\\"[^\\"]*\\")*)) -->$")');
+  assert.deepEqual(shown(), ['one name="x"', 'text', '', '<!-- ai:other -->', '```', '<!-- ai:one -->'], 'a comment that does not match and one in code stay');
+  assert.equal(faceOf('one name'), 'markdown-markup');
+  ev('(goto-char 1)');
+  assert.deepEqual(shown().slice(0, 3), [plain[0], 'text', ''], 'point on the line shows it');
+  assert.equal(faceOf('<!-- ai:one name'), 'markdown-markup');
+  ev('(goto-char (- (point-max) 1)) (define test-comments "^<!-- ai:(other) -->$") (set! markdown-comment-regexp (lambda () test-comments))');
+  assert.deepEqual(shown().slice(0, 4), [plain[0], 'text', plain[2], 'other'], 'a procedure can give it');
+  ev('(set! test-comments "(")');
+  assert.deepEqual(shown(), plain, 'a regexp that is none hides nothing');
+  ev('(set! markdown-comment-regexp #f)');
+  assert.deepEqual(shown(), plain);
+});
+
 test('R10.1 .md files open in markdown-mode through auto-mode-alist; the mode derives from text-mode', async () => {
   await ed.type(':e notes/a.markdown\n');
   assert.equal(ed.E.current.mode, 'markdown-mode');

@@ -111,7 +111,7 @@ const FACES = ['', 'markdown-heading-1', 'markdown-heading-2', 'markdown-heading
   'markdown-anchor', 'markdown-tag', 'markdown-list', 'markdown-checkbox', 'markdown-checkbox-done',
   ...DEFAULT_KWS.map(k => 'markdown-task-' + k), 'markdown-task-other', 'markdown-task-other-done', 'markdown-task-done-text',
   'markdown-field-key', 'markdown-quote', 'markdown-table', 'markdown-table-delimiter',
-  'markdown-hr', 'markdown-front-matter'];
+  'markdown-hr', 'markdown-front-matter', 'markdown-hidden'];
 const F: Record<string, number> = {}; FACES.forEach((nm, i) => { if (nm) F[nm.replace(/^markdown-/, '')] = i; });
 const taskFace = (w: string, kw: MdKeywords) => { const i = FACES.indexOf('markdown-task-' + w.toLowerCase()); return i > 0 ? i : kw.done.includes(w) ? F['task-other-done'] : F['task-other']; };
 const HR_RE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
@@ -133,6 +133,18 @@ function tablePipe(line: string, from = 0) {
 }
 const tableContexts = new WeakMap<EdBuffer, { ver: number; head: RegExp; item: RegExp; fence: RegExp; rows: Map<number, boolean> }>();
 
+/* The lines of B that are comments to be shown short, or null. */
+function commentRegexp(b: EdBuffer): RegExp | null {
+  try {
+    let value = Ed.localValue(b, 'markdown-comment-regexp');
+    if (truthy(value) && typeof value !== 'string') value = L.apply(L.toFn(value));
+    if (typeof value !== 'string') return null;
+    let re = commentRegexps.get(value);
+    if (!re) commentRegexps.set(value, re = new RegExp(value, 'd'));
+    return re;
+  } catch { return null; }
+}
+const commentRegexps = new Map<string, RegExp>();
 /* Code has precedence over images and other inline markup. The scanner and font-lock must agree on
    which backticks close a span, even if an earlier run did not find a matching delimiter. */
 function codeSpans(s: string, visit: (start: number, openEnd: number, close: number, end: number) => void) {
@@ -840,7 +852,7 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
   const { ranges, re: FENCE } = fenceCache(b), fm = frontMatterEnd(b), refs: MdRef[] = [];
   const WIKI = rx('notes-wiki-link-regexp', 'g'), REF = rx('notes-block-ref-regexp', 'g'), INLINE = rx('notes-inline-link-regexp', 'g');
   const ANCHOR = rx('notes-anchor-regexp'), FIELD = rx('notes-field-regexp');
-  const HEAD = rx('notes-md-heading-regexp'), SETEXT = rx('notes-md-setext-regexp'), ITEM = rx('notes-list-item-regexp'), TAG = rx('notes-inline-tag-regexp', 'g');
+  const COMMENT = commentRegexp(b), HEAD = rx('notes-md-heading-regexp'), SETEXT = rx('notes-md-setext-regexp'), ITEM = rx('notes-list-item-regexp'), TAG = rx('notes-inline-tag-regexp', 'g');
   if (!images) { MD.stats.lexed += n; MD.stats.lexCalls++; }
   const fill = (a: number, z: number, c: number) => { for (let k = a; k < z; k++) cls[k] = c; };
   const link = query && ((kind: MdLink['kind'], target: string, s: number, e: number) => {
@@ -973,6 +985,11 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
       return;
     }
     let m;
+    if ((m = COMMENT?.exec(line))) {
+      const [a, z] = row === ptLine ? [0, line.length] : m.indices![1] ?? [0, 0];
+      fill(ls, le, F.hidden); fill(ls + a, ls + z, F.markup);
+      return;
+    }
     if ((m = HEAD.exec(line))) {
       const level = m[1].length, base = F['heading-' + level];
       fill(ls, ls + level, F.markup);
@@ -1051,9 +1068,9 @@ function imagesInLine(b: EdBuffer, line: string, ls: number): MdImage[] {
 const prevLexSeg = H.lexSeg;
 H.lexSeg = (b, from, to, seg, budget) => {
   if (!isMd(b)) return prevLexSeg ? prevLexSeg(b, from, to, seg, budget) : null;
-  const r = b.rope, ptl = (budget ? indexedBol : bol)(r, b.pt), fv = b._foldVer || 0, kw = L.get('notes-task-keywords'), c = b._mlx as MdLex | undefined;
+  const r = b.rope, ptl = (budget ? indexedBol : bol)(r, b.pt), fv = b._foldVer || 0, kw = L.get('notes-task-keywords'), comment = commentRegexp(b), c = b._mlx as MdLex | undefined;
   if (budget) {
-    if (c && c.ver === b.ver && c.fv === fv && c.ptl === ptl && !b.folds?.length && c.kw === kw && from >= c.from && to <= c.to &&
+    if (c && c.ver === b.ver && c.fv === fv && c.ptl === ptl && !b.folds?.length && c.kw === kw && c.comment === comment && from >= c.from && to <= c.to &&
         indexedBol(r, c.from) === c.from && (c.to === r.length || r.charCodeAt(c.to - 1) === 10))
       return { cls: c.cls.subarray(from - c.from, to - c.from), names: FACES };
     // Inline markup takes complete physical rows (including tokens straddling a seam).
@@ -1069,11 +1086,11 @@ H.lexSeg = (b, from, to, seg, budget) => {
     budget.remaining = local.remaining;
     return local.incomplete ? null : { cls: cls.subarray(from - a, to - a), names: FACES };
   }
-  if (c && c.ver === b.ver && c.from === from && c.to === to && c.fv === fv && c.ptl === ptl && c.kw === kw) return c;
+  if (c && c.ver === b.ver && c.from === from && c.to === to && c.fv === fv && c.ptl === ptl && c.kw === kw && c.comment === comment) return c;
   // Apply the body grammar once per intersecting block, independent of the viewport's first line.
   const { cls, refs } = lexMdSeg(b, from, to, seg as string, ptl);
   highlightCode(b, from, to, cls);
-  return b._mlx = { ver: b.ver, from, to, fv, ptl, kw, cls, names: FACES, refs };
+  return b._mlx = { ver: b.ver, from, to, fv, ptl, kw, comment, cls, names: FACES, refs };
 };
 /* The face of the character at buffer position P (0-based), lexing its line with the buffer's context. */
 function faceAt(b: EdBuffer, p: number) {
@@ -1485,6 +1502,9 @@ L.defvar('wiki-candidates', NIL, 'Additional wiki link completion candidates.');
 L.defvar('resolve-ref-function', false, 'Procedure that resolves a block address to text, or #f.');
 L.evalText(`
 (defvar-local page-name #f "The page name of this buffer (a string), or #f for the file name without its extension.")
+(defvar-local markdown-comment-regexp #f
+  "The lines that are comments to be shown short: a regexp, or a procedure that gives one, or #f for none.
+Of such a line only what the first group matched is shown, dimmed; with point on the line all of it is.")
 (defvar markdown-todo-cycle-order '("TODO" "NEXT" "WAITING" "DONE")
   "Task states that markdown-todo-cycle steps through.")
 (defvar markdown-todo-columns
@@ -1572,6 +1592,7 @@ const CSS = `
 .text .markdown-table-delimiter { color: var(--md-markup, var(--dim)); }
 .text .markdown-hr { color: var(--md-markup, var(--rule)); }
 .text .markdown-front-matter { color: var(--md-meta, var(--dim)); }
+.text .markdown-hidden { display: none; }
 .text .fold-ellipsis { color: var(--dim); }
 `;
 Ed.host.page.addStyle('markdown-css', CSS);
@@ -1598,7 +1619,7 @@ interface MdLinkQuery { pos: number; hit?: MdLink }
 /* A ((reference)) shown as its resolved text: S..E in the buffer. */
 interface MdRef { s: number; e: number; addr: string }
 /* what hooks.lexSeg gives back, cached as b._mlx */
-interface MdLex { ver: number; from: number; to: number; fv: number; ptl: number; kw: SchemeValue; cls: Uint8Array; names: string[]; refs: MdRef[] }
+interface MdLex { ver: number; from: number; to: number; fv: number; ptl: number; kw: SchemeValue; comment: RegExp | null; cls: Uint8Array; names: string[]; refs: MdRef[] }
 interface MdHit { b: EdBuffer; pos: number }
 interface MdImenuItem { name: string; kind: string; pos: number }
 })();
