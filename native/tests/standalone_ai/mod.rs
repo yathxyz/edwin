@@ -262,11 +262,32 @@ fn standalone_ai_scratch_needs_no_note_or_project() {
 fn standalone_ai_microagent_sends_the_page_that_is_typed() {
     let provider = Provider::start("standalone-ai-session", false);
     let mut t = provider.editor(&["-nw"]);
+    let file = provider.home.join("talk.md");
     t.ready().keys_until(" ga", b"*Microagent*");
+    t.wait_for(0, b"openai / fixture-chat");
+    t.wait_for(0, b"Ready");
     t.keys("## Context\rMara\rAsk here").keys_until("\x03i", b"chat-tail-marker");
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(chat_turns(&requests[0]), json!([{ "role": "user", "content": "## Context\nMara\nAsk here" }]));
+    // Point is on an empty line below the answer.
+    t.keys("Again").keys_until("\x03i", b"second-answer-marker");
+    let turns = json!([{ "role": "user", "content": "## Context\nMara\nAsk here" },
+        { "role": "assistant", "content": "chat-head-marker chat-tail-marker" }, { "role": "user", "content": "Again" }]);
+    assert_eq!(chat_turns(&provider.requests()[1]), turns);
+    t.esc().keys_until(":w talk.md\r", b"Wrote talk.md");
+    t.keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(&file), "<!-- ai:user -->\n## Context\nMara\nAsk here\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nchat-head-marker chat-tail-marker\n<!-- ai:end -->\n<!-- ai:user -->\nAgain\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nchat-head-marker second-answer-marker\n<!-- ai:end -->\n");
+
+    // The file is the conversation, in another Edwin too.
+    let mut t = provider.editor(&["-nw", "talk.md"]);
+    t.ready().keys_until("\x1bxmicroagent-mode\r", b"openai / fixture-chat");
+    t.keys("GoOnce more").keys_until("\x03i", b"second-answer-marker");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(chat_turns(&requests[2]).as_array().unwrap().len(), 5);
+    assert_eq!(chat_turns(&requests[2])[4], json!({ "role": "user", "content": "Once more" }));
     t.esc().keys(":qa!\r");
     assert_eq!(t.exit(), 0);
 }
