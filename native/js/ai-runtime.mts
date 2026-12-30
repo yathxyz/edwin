@@ -466,7 +466,6 @@ function install() {
     models.discoverPi();
     if (!L.get('ai-chat-backend')) L.set('ai-chat-backend', models.preferred());
   });
-  L.evalText("(require 'models) (require 'microagent)");
   Ed.hooks.localAi = {
     async call(cmd, args, buffer) {
       try {

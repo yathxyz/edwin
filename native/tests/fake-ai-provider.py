@@ -66,7 +66,7 @@ def reply(body, call_id, wait):
     else:
         yield event({"role": "assistant", "content": "chat-head-marker"})
         wait()
-        yield event({"content": " second-answer-marker" if len(body["messages"]) > 1 else " chat-tail-marker"})
+        yield event({"content": " second-answer-marker" if sum(m["role"] == "user" for m in body["messages"]) > 1 else " chat-tail-marker"})
     yield event({}, "stop")
     yield sse("[DONE]")
 
