@@ -106,13 +106,13 @@ for each value.")
   (microagent--read-comments (current-buffer)))
 
 (define-command (microagent #!optional new)
-  "Go to the microagent page you used last, or to a new, empty one when there is none. With C-u always to a new one."
+  "Go to the end of the microagent page you used last, or to a new, empty one when there is none. With C-u always to a new one."
   (interactive "P")
   (let ((page (and (not new) (find (lambda (buffer) (with-current-buffer buffer (derived-mode-p 'microagent-mode))) (buffer-list)))))
     (switch-to-buffer (or page (generate-new-buffer-name "*Microagent*")))
-    (unless page
-      (microagent-mode)
-      (when evil-state (evil-insert-state)))))
+    (unless page (microagent-mode))
+    (goto-char (point-max))
+    (when evil-state (evil-insert-state))))
 
 (when (bound? 'evil-insert-state-map)
   (evil-define-key '(normal visual) 'global "SPC g a" 'microagent))

@@ -202,7 +202,7 @@ test('Microagent opens an empty Markdown buffer, and the menu sends what stands 
   assert.equal(b.text, '');
   await keys('# # SPC C o n t e x t RET M a r a RET RET T e s t ESC');
   Ed.readMini = async (prompt: string) => { assert.equal(prompt, 'AI chat: '); return 'Send'; };
-  const first = '<!-- ai:user -->\n## Context\nMara\n\nTest\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nHello\n<!-- ai:end -->';
+  const first = '<!-- ai:user -->\n## Context\nMara\n\nTest\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nHello\n<!-- ai:end -->\n';
   try {
     await keys('SPC g l');
     await until(() => b.text === first, 'the answer after Send in the menu');
@@ -212,9 +212,8 @@ test('Microagent opens an empty Markdown buffer, and the menu sends what stands 
   } finally { Ed.readMini = read; }
   await keys('SPC g a');
   assert.equal(E.current, b);
-  b.pt = b.text.length;
-  await keys('RET RET M o r e C-c RET');
-  await until(() => b.text === first + '\n\n<!-- ai:user -->\nMore\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nHello\n<!-- ai:end -->', 'the second answer');
+  await keys('M o r e C-c RET');
+  await until(() => b.text === first + '<!-- ai:user -->\nMore\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nHello\n<!-- ai:end -->\n', 'the second answer');
   await replied();
   assert.deepEqual((lastModelMessages as any[]).map(m => m.role), ['user', 'assistant', 'user']);
   await keys('ESC');

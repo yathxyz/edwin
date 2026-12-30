@@ -4,7 +4,7 @@
 send with `C-c RET` or `C-c i`. The answer is written below, and point goes to an empty
 line under it for your next turn, unless you moved it meanwhile.
 
-`M-x microagent` again goes back to the page you used last, `C-u M-x microagent` opens
+`M-x microagent` again goes to the end of the page you used last, `C-u M-x microagent` opens
 a new one.
 
 ## What stands on the page
