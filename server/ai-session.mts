@@ -206,7 +206,7 @@ export function installAiSessions(server: AiOwner, D: Define) {
   function changed(s: Session) {
     for (const listener of listeners) {
       try { listener(s.handle); }
-      catch { server.log.warn('ai', { event: 'session view update failed' }); }
+      catch { server.log.warn('ai', { event: 'session listener failed' }); }
     }
   }
   function newSession(label: string, parent: string | false, persist: SchemeValue, id: string = randomUUID()): Session {
@@ -514,6 +514,6 @@ export function installAiSessions(server: AiOwner, D: Define) {
   blocking('ai-turn-next', 'session reply', 'Run the continuation guards for a successful reply. Never append or start another round.',
     function* ([handle, reply]) { return yield* turnNext(handle, reply); });
 
-  return { isSession, assertOpen, label, append, create, history, entries, annotateToolReply, bindJob, bindRunningJob, 
+  return { isSession, assertOpen, append, entries, annotateToolReply, bindJob, bindRunningJob,
     onChange(listener: (session: SchemeValue) => void): void { listeners.add(listener); } };
 }

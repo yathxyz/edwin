@@ -220,7 +220,7 @@ test('edwind imports config into the Scheme registry and sends the registered re
     assert.equal(replaced.value, '("anthropic")');
     assert.equal(requests, before);
 
-    const b = await visit(note('roam/chats/registered.md', '# Ask\n\n## You\n\nUse the registered backend.\n'));
+    const b = await visit(note('roam/chats/registered.md', '# Ask\n\nUse the registered backend.\n'));
     const drawn = Promise.withResolvers<void>();
     const frame = Ed.makeFrame(null, { buffer: b, backend: {
       size: () => ({ cols: 80, rows: 24 }),

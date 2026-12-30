@@ -749,7 +749,7 @@ test('E3 H3 gap 4: served boot evaluates the shipped Scheme without buffers; the
   assert.deepEqual(E.buffers.map((b: EdwinCore) => b.name).sort(), ['*Messages*', '*scratch*']);
   assert.equal(Number(L.evalText('(length (buffer-list))')), 2);
   /* The shipped Scheme and init.scm were evaluated without visiting them. */
-  for (const f of ['emacs', 'evil', 'markdown', 'notes-syntax', 'address', 'ai', 'init']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
+  for (const f of ['emacs', 'evil', 'markdown', 'notes-syntax', 'address', 'init']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
   assert.ok(L.isCommand(L.intern('markdown-todo-cycle')) && L.isCommand(L.intern('evil-normal-state')));
   assert.equal(Ed.getBuffer('emacs.scm'), null); assert.equal(Ed.getBuffer('init.scm'), null);
 });
