@@ -214,14 +214,14 @@ esac
     let mut t = Pty::spawn(&home, &["-nw"], &[("PATH", home.to_str().unwrap())]);
     t.ready().keys_until(":b *scratch*\r", b"*scratch*");
     t.keys("iKeep my draft").keys_until("\x03i", b"ai-login");
-    t.keys_until("\x03a", b"no account yet: i signs in");
-    t.keys_until("i", b"Sign in to:");
-    t.keys("\x07");
     t.keys_until("\x1bxai-login\r", b"Sign in to:");
     t.keys_until("openai-codex / OAuth\r", b"Finish sign-in");
     t.wait_until("browser handed a Pi authorization URL", |_| home.join("browser").exists().then_some(()));
     t.keys_until("\x1bxai-chat-abort\r", b"Sign-in cancelled");
     assert!(!home.join(".pi/agent/auth.json").exists());
+    t.esc().keys_until(" gl", b"no account yet: i signs in");
+    t.keys_until("i", b"Sign in to:");
+    t.keys_until("\x07", b"Quit");
     t.esc().keys(":qa!\r");
     assert_eq!(t.exit(), 0);
 }
@@ -362,7 +362,7 @@ fn standalone_ai_menu_shows_and_changes_what_is_sent() {
         let body = &requests[number - 1]["body"];
         (body["model"].clone(), body["temperature"].clone(), body["messages"].as_array().unwrap().last().unwrap()["content"].clone())
     };
-    t.ready().keys("iAsk here").keys_until("\x03a", b"s sends, q closes");
+    t.ready().keys("iAsk here").esc().keys_until(" gl", b"s sends, q closes");
     for words in ["Stop the answer", "My line", "Sign in to a provider", "Changes count for", "everywhere"] {
         t.wait_for(0, words.as_bytes());
     }
@@ -375,16 +375,16 @@ fn standalone_ai_menu_shows_and_changes_what_is_sent() {
     t.keys_until("t", b"Temperature, from 0 to 2");
     t.keys_until("\x07", b"s sends, q closes");
     t.keys_until("t", b"Temperature, from 0 to 2");
-    t.keys_until("0.25\r", b"0.25 (this request)");
+    t.keys_until("0.25\r", b"(this request)");
     t.keys_until("s", b"chat-tail-marker");
     assert_eq!(sent(1), (json!("fixture-large"), json!(0.25), json!("Ask here")));
 
     t.esc().keys_until(" ga", b"*Microagent*");
-    t.keys("Page").keys_until("\x03a", b"s sends, q closes");
+    t.keys("Page").esc().keys_until(" gl", b"s sends, q closes");
     t.keys_until("s", b"chat-tail-marker");
     assert_eq!(sent(2), (json!("fixture-large"), json!(0.5), json!("Page")));
-    t.keys_until("\x03a", b"s sends, q closes");
-    t.keys("q").esc().keys(":qa!\r");
+    t.esc().keys_until(" gl", b"s sends, q closes");
+    t.keys("q:qa!\r");
     assert_eq!(t.exit(), 0);
 }
 

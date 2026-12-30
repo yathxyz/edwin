@@ -368,9 +368,9 @@ fn the_ai_chat_menu_stays_open_for_the_next_key() {
         return;
     };
     // The temperature, a question ended with C-g, whether to use tools, and out.
-    e.typed("iset").key("ctrl+c").typed("at1").key("Return");
+    e.typed("iset").key("Escape").key("space").typed("glt1").key("Return");
     e.typed("t").key("ctrl+g").typed("uq");
-    e.key("ctrl+c").typed("z").key("Escape").typed(":wq").key("Return");
+    e.typed("A").key("ctrl+c").typed("z").key("Escape").typed(":wq").key("Return");
     assert_eq!(e.exit(), 0, "{}", e.stderr());
     assert_eq!(read(dir.join("a.txt")), "set 1 #f\n");
 }
