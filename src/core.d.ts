@@ -1145,6 +1145,7 @@ interface EdMetrics {
   ch0: number;
   cw: number;
   ch: number;
+  padT: number;
   [field: string]: unknown;
 }
 

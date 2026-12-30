@@ -214,6 +214,9 @@ esac
     let mut t = Pty::spawn(&home, &["-nw"], &[("PATH", home.to_str().unwrap())]);
     t.ready().keys_until(":b *scratch*\r", b"*scratch*");
     t.keys("iKeep my draft").keys_until("\x03i", b"ai-login");
+    t.keys_until("\x03a", b"no account yet: i signs in");
+    t.keys_until("i", b"Sign in to:");
+    t.keys("\x07");
     t.keys_until("\x1bxai-login\r", b"Sign in to:");
     t.keys_until("openai-codex / OAuth\r", b"Finish sign-in");
     t.wait_until("browser handed a Pi authorization URL", |_| home.join("browser").exists().then_some(()));
@@ -343,6 +346,48 @@ fn standalone_ai_answer_in_code_is_one_undo_step_and_point_stays() {
 }
 
 /// Everything about a request is said in init.scm: settings, presets, hooks and a command of one's own.
+/// The menu by its keys in an 80x24 terminal: a model, a value for one request and one for all, a line of init.scm, C-g in a
+/// question, Send, and the same menu on the Microagent page.
+#[test]
+fn standalone_ai_menu_shows_and_changes_what_is_sent() {
+    let provider = Provider::start("standalone-ai-menu", false);
+    provider.init(&r#"
+(ai-make-backend "Mine" 'openai-chat :url "@origin@" :key (credential "fake-model-key") :models '("fixture-chat" "fixture-large"))
+(set! ai-chat-menu-entries (append ai-chat-menu-entries '(("Send" "y" "My line" #f (lambda () "My line was pressed")))))
+"#.replace("@origin@", provider.origin.trim()));
+    let mut t = provider.editor(&["-nw"]);
+    let sent = |number: usize| {
+        let requests = provider.requests();
+        assert_eq!(requests.len(), number);
+        let body = &requests[number - 1]["body"];
+        (body["model"].clone(), body["temperature"].clone(), body["messages"].as_array().unwrap().last().unwrap()["content"].clone())
+    };
+    t.ready().keys("iAsk here").keys_until("\x03a", b"s sends, q closes");
+    for words in ["Stop the answer", "My line", "Sign in to a provider", "Changes count for", "everywhere"] {
+        t.wait_for(0, words.as_bytes());
+    }
+    t.keys_until("y", b"My line was pressed");
+    t.keys_until("m", b"Mine / fixture-large");
+    t.keys_until("Mine / fixture-large\r", b"s sends, q closes");
+    t.keys_until("t", b"Temperature, from 0 to 2");
+    t.keys_until("0.5\r", b"s sends, q closes");
+    t.keys_until("=", b"this request");
+    t.keys_until("t", b"Temperature, from 0 to 2");
+    t.keys_until("\x07", b"s sends, q closes");
+    t.keys_until("t", b"Temperature, from 0 to 2");
+    t.keys_until("0.25\r", b"0.25 (this request)");
+    t.keys_until("s", b"chat-tail-marker");
+    assert_eq!(sent(1), (json!("fixture-large"), json!(0.25), json!("Ask here")));
+
+    t.esc().keys_until(" ga", b"*Microagent*");
+    t.keys("Page").keys_until("\x03a", b"s sends, q closes");
+    t.keys_until("s", b"chat-tail-marker");
+    assert_eq!(sent(2), (json!("fixture-large"), json!(0.5), json!("Page")));
+    t.keys_until("\x03a", b"s sends, q closes");
+    t.keys("q").esc().keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+}
+
 #[test]
 fn standalone_ai_init_file_says_how_to_ask() {
     let provider = Provider::start("standalone-ai-settings", false);

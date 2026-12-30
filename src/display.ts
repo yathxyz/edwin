@@ -807,8 +807,9 @@ function resized(w: EdWindow, dir: 'h' | 'v', delta: number) {
 let lastResize: { command: typeof E.thisCommand; step: EdWinConfig | undefined } | undefined;
 /* Make W as tall as its text, as far as the other windows can spare the room. This is no step of winner-undo. */
 function fitWindow(w: EdWindow) {
-  const { top, bottom } = windowRects().find(r => r.win === w)!;
-  const change = resized(w, 'v', Ed.lineCountB(w.buffer) - (w.view ? Ed.windowRows(w) : bottom - top - 1));
+  if (w.view) Ed.render(); // a page measures what stands on it: the mode line, the echo area
+  const lines = Ed.lineCountB(w.buffer), m = w.view && Ed.metrics(w), { top, bottom } = windowRects().find(r => r.win === w)!;
+  const change = resized(w, 'v', m ? lines - (m.ch0 - m.padT) / m.lh : lines - (bottom - top - 1)); // a page has parts of lines
   if (change) { change.split.sizes = change.sizes; Ed.scheduleRender(); }
 }
 function resizeWindow(w: EdWindow, cols: number, rows: number, repeat = false) {

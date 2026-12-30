@@ -353,6 +353,28 @@ fn keys_and_clicks_edit_and_wq_leaves_zero() {
     );
 }
 
+#[test]
+fn the_ai_chat_menu_stays_open_for_the_next_key() {
+    let Some(d) = Display::start("menu") else {
+        return;
+    };
+    let dir = workdir("menu");
+    std::fs::create_dir_all(dir.join("config/edwin")).unwrap();
+    std::fs::write(dir.join("config/edwin/init.scm"), r#"
+(define-command (fixture-settings) (insert (format #f " ~a ~a" ai-chat-temperature ai-chat-use-tools)))
+(define-key evil-insert-state-map "C-c z" 'fixture-settings)
+"#).unwrap();
+    let Some(mut e) = Edwin::open(&d, &dir, &["a.txt"], &[]) else {
+        return;
+    };
+    // The temperature, a question ended with C-g, whether to use tools, and out.
+    e.typed("iset").key("ctrl+c").typed("at1").key("Return");
+    e.typed("t").key("ctrl+g").typed("uq");
+    e.key("ctrl+c").typed("z").key("Escape").typed(":wq").key("Return");
+    assert_eq!(e.exit(), 0, "{}", e.stderr());
+    assert_eq!(read(dir.join("a.txt")), "set 1 #f\n");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_press_queued_behind_focus_is_applied_once_in_order() {

@@ -45,7 +45,7 @@ closes.
 
 The lines are the list `ai-chat-menu-entries`, each `(GROUP KEY WORDS SHOW DO
 (VALUE . WORDS) ...)`. `SHOW` is what stands beside the words: a setting, a procedure
-that gives a value, or `#f`. `DO` is what the key does: a setting is changed, a
+(its name or a `lambda`) that gives a value, or `#f`. `DO` is what the key does: a setting is changed, a
 procedure is called, and a command closes the menu and runs. The pairs say values in
 words. Other texts of the menu are in `ai-chat-menu-texts`. A change shows the next
 time the menu is drawn:

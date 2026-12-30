@@ -30,8 +30,8 @@
     ("Scope" "=" "Changes count for" ai-chat-menu-scope-text ai-chat-menu-next-scope))
   "The lines of the menu in their order, each as (GROUP KEY WORDS SHOW DO (VALUE . WORDS) ...). It is read anew each time the
 menu is drawn, so a change shows at once.
- SHOW   what stands beside the words: a setting of ai-chat-settings, a procedure that gives a value, or #f for nothing. A value
-        is shown in its WORDS when it has some.
+ SHOW   what stands beside the words: a setting of ai-chat-settings, a procedure (its name, or a lambda) that gives a value, or
+        #f for nothing. A value is shown in its WORDS when it has some.
  DO     what the key does. A setting is changed: to the next of its values when they are few or cannot be typed, else to the
         one you choose or type. A procedure is called and the menu stays; a text it gives is shown. A command closes the menu
         and runs.
@@ -93,7 +93,7 @@ Add one with (set! ai-chat-menu-entries (append ai-chat-menu-entries '((\"Send\"
 ;; What stands beside the words of ENTRY.
 (define (ai-chat-menu--value entry settings)
   (let* ((show (list-ref entry 3)) (words (list-tail entry 5))
-         (value (cond ((assq show settings) => cdr) ((symbol? show) ((eval show))) (else (show))))
+         (value (cond ((assq show settings) => cdr) (else ((eval show)))))
          (value (if (eq? show 'context) (map ai-chat-menu--label (ai-chat--context value)) value)))
     (cond ((eq? show 'model) (ai-chat-menu--model settings words))
           ((assoc value words) => cdr)
@@ -223,8 +223,7 @@ comment for example, give a text that says so."
   (let ((do (list-ref entry 4)))
     (cond ((assq do ai-chat-settings) (ai-chat-menu--change entry))
           ((commandp do) do)
-          ((symbol? do) ((eval do)))
-          (else (do)))))
+          (else ((eval do))))))
 
 (define-command (ai-chat-menu)
   "Choose how to ask the model, and ask. Each line has a key, and beside it what counts now. A key changes that and the menu

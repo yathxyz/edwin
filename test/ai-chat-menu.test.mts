@@ -326,12 +326,13 @@ test('the lines are a list: init.scm adds one, and one changed while the menu is
   press('v'); await shows('Write while it comes', 'yes');
   ai.frame(`(begin (define menu-pressed 0)
     (set! ai-chat-menu-entries
-      (append '(("Mine" "z" "Count" menu-pressed (lambda () #f)) ("Mine" "Z" "Fails" no-such-name no-such-name)
+      (append '(("Mine" "z" "Count" (lambda () menu-pressed) (lambda () (set! menu-pressed (+ menu-pressed 1)) "One more")) ("Mine" "Z" "Fails" no-such-name no-such-name)
                 ("Mine" "g" "Go" #f forward-word))
               (map (lambda (entry) (if (equal? (cadr entry) "t") (append (list (car entry) "T" "Warmth") (cdddr entry)) entry)) ai-chat-menu-entries))))`);
   press('=');
   await shows('Warmth', "the model's own"); await shows('Temperature', undefined);
   await gives(() => /Unbound variable/.test(beside('Fails') ?? ''), true);
+  press('z'); await says('One more   (s sends, q closes)'); await shows('Count', '1');
   await close();
   // As M-: does in an attached window.
   await ai.owner("(set! ai-chat-menu-entries (append ai-chat-menu-entries '((\"Send\" \"y\" \"Rewrite\" #f ai-chat-rewrite))))");
