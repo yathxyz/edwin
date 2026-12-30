@@ -1556,12 +1556,15 @@ fn command_catalog_keeps_editor_commands_visible_in_standalone() {
     const ATTACHMENT_ONLY: &[&str] = &["list-clients"];
     let d = workdir("commands-standalone");
     let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
+    for name in ["model-usage", "microagent-backend", "gptel-send", "pi-send"] {
+        assert!(!standalone.contains(name), "retired command still visible: {name}");
+    }
     for name in [
-        "find-file", "ai-agent", "ai-chat-use-external", "ai-chat-export-to-agent", "ai-chat-import-pi",
-        "pi-send", "pi-steer", "pi-abort", "pi-model", "pi-forget", "second-brain-status",
+        "find-file", "ai-agent", "ai-chat-use-external", "ai-chat-export-to-agent", "ai-chat",
+        "microagent", "microagent-prompt", "microagent-abort", "second-brain-status",
         "notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild",
         "markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes",
-        "recover-unsaved-edits", "buffer-history", "undo-writer", "model-usage",
+        "recover-unsaved-edits", "buffer-history", "undo-writer", "microagent-login",
         "image-checkpoint", "image-generations", "image-rollback", "image-restart",
         "agent-sessions", "agent-session-open", "agent-session-answer", "agent-session-cancel",
         "agent-session-remove", "agent-prompt-compose", "agent-prompt-open", "agent-prompt-send",
@@ -3606,44 +3609,6 @@ fn standalone_backend_registration_selects_a_local_model() {
     ));
     // An evaluated number is a single syntax-colored segment, unlike a printed list.
     t.wait_for(from, b"5801");
-    t.keys("\x18\x03");
-    assert_eq!(t.exit(), 0);
-}
-
-#[test]
-fn standalone_gptel_creates_saved_notes_in_a_fresh_workspace() {
-    let d = workdir("gptel-saved-notes");
-    let root = d.join("roam/chats");
-    assert!(!root.exists());
-
-    let mut t = Pty::spawn(&d, &["-nw", "-f", "gptel-chat"], &[]);
-    t.wait_for(0, b"Chat topic:");
-    let from = t.out.len();
-    t.keys("Offline fixture\r");
-    t.wait_for(from, b"gptel-preset");
-
-    let chat = std::fs::read_dir(&root)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.to_string_lossy().ends_with("-offline_fixture.md"))
-        .unwrap();
-    assert!(read(chat).contains("# Offline fixture\n"));
-    assert!(read(root.join("memory.md")).contains("# Assistant memory\n"));
-    t.keys("\x18\x03");
-    assert_eq!(t.exit(), 0);
-}
-
-#[test]
-fn standalone_pi_note_can_be_saved_without_a_daemon() {
-    let d = workdir("pi-local-note");
-    let note = d.join("pi/chat.md");
-    assert!(!note.exists());
-
-    let mut t = Pty::spawn(&d, &["-nw", "-f", "pi"], &[]);
-    t.wait_for(0, b"chat.md");
-    t.keys("\x18\x13");
-    let text = t.wait_until("saved local pi note", |_| std::fs::read_to_string(&note).ok());
-    assert_eq!(text, "## You\n\n");
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }

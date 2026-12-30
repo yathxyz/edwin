@@ -275,7 +275,7 @@ test('share the chat view without replay; mediate exact one-shot permissions and
   const captured = localInput.promise;
   ok(await call('ai-chat-send', ['Fresh local prompt']));
   const wire = await captured;
-  assert.deepEqual(wire.messages.map((m: Msg) => ({ role: m.role, text: m.content.map((p: Msg) => p.text) })),
+  assert.deepEqual(wire.messages.map((m: Msg) => ({ role: m.role, text: typeof m.content === 'string' ? [m.content] : m.content.map((p: Msg) => p.text) })),
     [{ role: 'user', text: ['Fresh local prompt'] }]);
   await redraw(s => s.includes('Recorded local answer.') && !s.includes('pending):'), signal);
   assert.match(b.text, /Scheme generated[\s\S]*Recorded prefix[\s\S]*Fresh local prompt/);

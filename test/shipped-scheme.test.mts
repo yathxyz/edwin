@@ -94,12 +94,12 @@ for (const mode of ['direct', 'gen']) {
     const errors = boot(['evil.scm', 'search.scm', 'outline-edit.scm']).join('\n');
     for (const what of ['Error in evil.scm: ', 'Error in search.scm: ', 'Error loading Markdown libraries: ']) assert.ok(errors.includes(what), errors);
     const host = createHost({ workers: false }), { config, readFile } = host;
-    const gptel = (name: string) => basename(name) === 'gptel.scm' ? '(car 3)' : null;
+    const gptel = (name: string) => basename(name) === 'microagent-commands.scm' ? '(car 3)' : null;
     host.config = name => gptel(name) ?? config(name);
     host.readFile = name => gptel(name) ?? readFile(name);
     const { Ed } = editor(mode, host);
     Ed.bootFrame();
-    assert.match(Ed.bootErrors.join('\n'), /^Error in gptel\.scm: .*$/, 'an attached frame boots gptel.scm too');
+    assert.match(Ed.bootErrors.join('\n'), /^Error in microagent-commands\.scm: .*$/, 'an attached frame boots microagent-commands.scm too');
   });
 
   test(`${mode}: a page finds the views of a session among its shipped files`, async t => {

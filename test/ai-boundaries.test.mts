@@ -299,21 +299,6 @@ test('inline completion sends a bounded current-file window and only explicitly 
   }
 });
 
-test('an imported pi turn stays out of the next remote prompt', async t => {
-  const frame = await connect(t, 'frame');
-  const piDir = path.join(dir.dirs.state, 'pi');
-  fs.mkdirSync(piDir, { recursive: true });
-  fs.writeFileSync(path.join(piDir, 'archived.json'), q({ messages: [
-    { role: 'user', content: 'Archived question' },
-    { role: 'assistant', content: 'Archived answer.' },
-  ] }), { mode: 0o600 });
-  const id = value(await frame.call('ai-chat-import-pi-view', ['archived']));
-  assert.match((await frame.open(id)).text!, /Archived question[\s\S]*Archived answer/);
-  assert.equal(await form(frame, `(assq-ref (job-wait (ai-chat-submit (ai-chat-session)
-    "Fresh question" ${backend('after-import')})) 'reason)`, id), 'done');
-  assert.deepEqual(records('after-import').map(r => r.messages), [[{ role: 'user', content: 'Fresh question' }]]);
-});
-
 test('an answer that is complete stays where it is in the chat, so that its reader keeps his place', async t => {
   const frame = await connect(t, 'frame'), id = value(await frame.call('ai-chat-new-view', ['Kept place']));
   await frame.open(id);
@@ -332,18 +317,17 @@ test('a chat shows its new summary, also when that shares half an emoji with wha
   }
 });
 
-test('a frame is told how its gptel request ended, also when it failed', async t => {
+test('Microagent sends scratch once to the displayed remote recipient and only takes the selected text', async t => {
   const frame = await connect(t, 'frame'), other = await connect(t, 'frame');
-  fs.writeFileSync(note('asked.txt'), 'Say hello');
-  assert.equal((await frame.open('asked.txt')).error, null);
-  for (const [route, told] of [['answers', /^gptel: fixture answered/], ['fails', /^gptel: AI request failed/]] as const) {
-    await form(frame, `(begin (ai-register-backend! ${backend(route, "'()", 'anthropic', true)}) (set! gptel-backend "Boundary fixture"))`);
-    const r = await frame.request({ t: 'call', cmd: 'gptel-send', args: [], ctx: { point: 10 }, buf: 'asked.txt' });
-    assert.match(r.msg ?? '', /asking Boundary fixture/, q(r));
-    assert.match((await frame.next(m => m.t === 'msg')).text, told);
-    while (await form(frame, '(%gptel-running? (current-buffer))', 'asked.txt') !== '#f'); // The request ends just after it has told.
-  }
+  await form(frame, `(begin (ai-register-backend! ${backend('scratch-remote')}) (set! gptel-backend "Boundary fixture"))`);
+  const r = await frame.request({ t: 'call', cmd: 'ai-chat', args: ['plain', [['user', 'Chosen', {}]]], ctx: {}, buf: null });
+  assert.equal(r.error, undefined, q(r));
+  assert.match((await frame.next(m => m.t === 'msg')).text, /Boundary fixture.*fixture.*model.invalid/, q(r));
+  assert.equal(r.value, q('\n\nRecorded reply'));
+  assert.deepEqual(records('scratch-remote')[0].messages, [{ role: 'user', content: 'Chosen' }]);
+  assert.equal(records('scratch-remote').length, 1);
   assert.deepEqual(other.queue.filter(m => m.t === 'msg'), []);
+  await form(frame, `(set! gptel-backend "anthropic")`);
 });
 
 test('a failed round drops the streamed reply but retains its input in replayed history', async t => {

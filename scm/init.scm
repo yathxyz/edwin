@@ -245,11 +245,6 @@
 
 ;;;; AI (gptel, from ai.scm)
 
-;; The backend in use; the forms below register more.  Each is guarded so
-;; this file still loads without ai.scm.
-(when (bound? 'gptel-backend)
-  (set! gptel-backend "Claude"))
-;; More backends, for when Claude's usage runs out (:e ai.scm documents each form).
 ;; Keys are never written here: M-x gptel-set-api-key keeps them in this browser.
 ;; (gptel-make-openai "OpenRouter"
 ;;   :host "openrouter.ai" :endpoint "/api/v1/chat/completions" :key 'store

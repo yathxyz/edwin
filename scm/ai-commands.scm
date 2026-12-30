@@ -1,6 +1,6 @@
 ;;; ai-commands.scm --- the plain chat and browser gptel commands
 ;;; The host keeps the request: keys, endpoints, the stream, its review and its cancellation. This file loads
-;;; after the native startup snapshot is restored; gptel-send and gptel-abort stay in ai.scm, before gptel.scm.
+;;; after the native startup snapshot is restored; gptel-send and gptel-abort stay in ai.scm, before microagent-commands.scm.
 
 (define (gptel--insert-state)
   (when (and evil-state (not (eq? evil-state 'insert))) (evil-insert-state)))
@@ -62,8 +62,8 @@
   (%gptel-visit-memory))
 
 ;; Plain chats live with the editor owner (native Edwin or edwind); a frame holds view handles only.
-(define-command (ai-chat topic)
-  "Start a plain, log-backed chat."
+(define-command (ai-chat-new-log topic)
+  "Open a read-only transcript for queued jobs or an external agent."
   (interactive (begin (%ai-chat-ready) (list (read-minibuffer-string "AI chat topic: " "" #f #t))))
   (%ai-chat-show 'new topic (selected-window))
   #f)
@@ -78,18 +78,13 @@
   (interactive)
   (let ((view (if (default-object? view)
                   (let ((records (ai-chat--views)))
-                    (when (null? records) (user-error "No AI chats; use M-x ai-chat or import one"))
+                    (when (null? records) (user-error "No AI chats; use M-x ai-chat-new-log"))
                     (let ((input (completing-read "AI chat: " (map (lambda (r) (vector-ref r 1)) records) #f #t #f
                                                   '((kind . "ai-chat")))))
                       (vector-ref (find (lambda (r) (equal? (vector-ref r 1) input)) records) 0)))
                   view)))
     (%ai-chat-show 'reopen view (selected-window))
     #f))
-(define-command (ai-chat-import-pi name)
-  "Read a saved pi log into a new AI session; it remains available to pi."
-  (interactive (begin (%ai-chat-ready) (list (read-minibuffer-string "Saved pi session name: " "" #f #t))))
-  (%ai-chat-show 'import-pi name (selected-window))
-  #f)
 (define-command (ai-chat-export)
   "Open an editable Markdown copy of the finalized AI chat; use write-file to save it."
   (interactive)
@@ -167,5 +162,5 @@
   (and command (call-interactively command)))
 
 (for-each set-command-cooperative!
-          '(gptel-rewrite gptel-chat gptel-chat-open gptel-edit-memory ai-chat ai-chat-open ai-chat-import-pi ai-chat-export
+          '(gptel-rewrite gptel-chat gptel-chat-open gptel-edit-memory ai-chat-new-log ai-chat-open ai-chat-export
                           gptel-set-preset gptel-backend-select gptel-model-select gptel-set-effort gptel-preset-menu gptel-menu))

@@ -888,7 +888,7 @@ lib.mapAttrs (name: check:
   edit-frame = suite "frame" [ "frame.test.mts" "frame-debug-input.test.mts" "scheme-debug-source.test.mts" ];
 
   # The console page's frame (console/index.html): booted with the Scheme the page fetches and driven by keys,
-  # against a real edwind and a loopback provider: the pi and gptel keys run in edwind.
+  # against a real edwind and a loopback provider: the Microagent keys run in edwind.
   edit-console = suite "console" [ "console.test.mts" ];
 
   # The Lisp machine (E2, §4.6–§4.9): threads, held buffers, ask and answer, interrupt, timers, server
@@ -941,9 +941,7 @@ lib.mapAttrs (name: check:
     touch $out
   '';
 
-  # pi agents in chat notes (server/agent.mts, scm/pi.scm): the agent loop, a tool after a yes, a no, the saved
-  # session, and a switch of provider mid-session.
-  edit-agent = suite "agent" [ "agent.test.mts" "ai-tools.test.mts" ];
+  edit-agent = suite "agent" [ "ai-tools.test.mts" "microagent.test.mts" "pi-provider.test.mts" ];
   edit-ai-completion = suite "ai-completion" [ "ai-completion.test.mts" ];
   edit-ai-external = suite "ai-external" [ "ai-external.test.mts" ];
   edit-ai-boundaries = suite "ai-boundaries" [ "ai-boundaries.test.mts" ];

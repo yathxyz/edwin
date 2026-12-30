@@ -589,6 +589,11 @@ async function start() {
       Ed.hooks.beforeUserInit = () => { beforeUserInit?.(); screen.bindScaleKeys(); };
     }
     await Ed.bootServed({ transport: transport(sock), device: gui ? 'window' : 'terminal', deferScratchMode: true });
+    if (!remote) Ed.hooks.piLogin = connected => {
+      const g = globalThis as typeof globalThis & { EdNativeAi?: { connectPi: NonNullable<EdHooks['piLogin']> } };
+      if (!g.EdNativeAi) (N as typeof N & { loadAi(): void }).loadAi();
+      return g.EdNativeAi!.connectPi(connected);
+    };
     attached = { socket: sock, unconfirmed: 0 };
     const served = Ed.hooks.visit, dir = String(L.get('notes-directory') || '');
     /* Compared by true name, so ./notes/a.md, a link into the notes and a linked notes directory all count. A

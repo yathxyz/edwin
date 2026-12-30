@@ -453,15 +453,15 @@ test('R12.13: a model slot granted to a request whose thread is interrupted befo
   d.cancel(); assert.equal(g.busy, 0);
 });
 
-test('R12.9, R12.14: gptel-send streams into the buffer as the agent gptel:<backend>; usage is accounted', async t => {
+test('R12.9, R12.14: a programmatic request streams into the buffer as the agent gptel:<backend>; usage is accounted', async t => {
   const resume = Promise.withResolvers<void>(); A.resumeGptel = resume.promise;
   t.after(() => { resume.resolve(); delete A.resumeGptel; });
   const id = note('chat.md', 'Say hi');
   const f = await client({ kind: 'frame' }), w = await client();
   const o = await f.open(id); assert.equal(o.text, 'Say hi');
   await w.open(id);
-  const r = await f.request({ t: 'call', cmd: 'gptel-send', args: [], ctx: { point: 7 }, buf: id });
-  assert.equal(r.error, undefined, JSON.stringify(r.error)); assert.match(r.msg || '', /asking anthropic/);
+  const r = await f.request({ t: 'call', form: '(begin (gptel-request "Say hi" :buffer (current-buffer) :separator "\\n\\n") #f)', ctx: { point: 7 }, buf: id });
+  assert.equal(r.error, undefined, JSON.stringify(r.error));
   let text = 'Say hi'; const bys: Msg[] = [];
   const apply = (t: string, ops: [number, string, string][]) => { for (const [pos, del, ins] of ops) t = t.slice(0, pos) + ins + t.slice(pos + del.length); return t; };
   while (!text.endsWith('Hel')) {
@@ -481,27 +481,25 @@ test('R12.9, R12.14: gptel-send streams into the buffer as the agent gptel:<back
   const writers = (await w.call('list-writers', [], {}, id)).value;
   assert.ok(writers.some((b: Msg) => b.kind === 'agent' && b.agent === 'gptel:anthropic'), JSON.stringify(writers));
   /* Nothing to send; a request per buffer. */
-  assert.equal((await w.request({ t: 'call', form: '(with-current-buffer (get-buffer-create "*empty*") (gptel-send))', ctx: {} })).error.condition, 'user-error');
+  assert.equal((await w.request({ t: 'call', form: '(with-current-buffer (get-buffer-create "*empty*") (ai-chat))', ctx: {} })).error.condition, 'user-error');
   for (let i = 0; i < 50 && (await w.request({ t: 'call', form: '(%gptel-running? (current-buffer))', ctx: {}, buf: id })).value !== '#f'; i++) await sleep(20);
-  assert.equal((await w.request({ t: 'call', form: '(gptel-abort)', ctx: {}, buf: id })).msg, 'gptel: no request is running here');
-  /* Accounting: one line per request, never the prompt or the key; model-usage sums them. */
+  assert.equal((await w.request({ t: 'call', form: '(microagent-abort)', ctx: {}, buf: id })).msg, 'No active request here');
+  /* Accounting: one line per request, never the prompt or the key; the Scheme summary sums them. */
   // The request is no longer running, so its usage has already been appended.
   const usage = fs.readFileSync(path.join(dir.dirs.state, 'usage.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.ok(usage.length >= 10, String(usage.length));
+  assert.equal(await value(w, "(assq-ref (model-usage-summary 30) 'requests)"), String(usage.length));
+  assert.equal(await value(w, "(assq-ref (model-usage-summary) 'days)"), "30");
+  assert.equal(await value(w, "(bound? 'model-usage)"), "#f");
   const gp = usage.find(l => l.caller === 'gptel' && l.backend === 'anthropic');
   assert.ok(gp); assert.equal(gp.model, 'tier-default'); assert.equal(gp.tier, 'default'); assert.equal(gp.inputTokens, 7); assert.equal(gp.outputTokens, 3); assert.ok(gp.latencyMs >= 0);
   assert.ok(usage.some(l => l.caller === 'board' && l.error === 'cancelled'), 'the caller a sample names');
   assert.ok(usage.some(l => l.caller === 'web'), 'a sample naming none is the web client\'s');
   assert.ok(usage.every(l => !JSON.stringify(l).includes('Say hi') && !JSON.stringify(l).includes('hello')));
-  const sum = (await w.call('model-usage')).value;
-  assert.equal(sum.days, 30); assert.equal(sum.requests, usage.length); assert.ok(sum.byCaller.web.requests + sum.byCaller.board.requests >= 8); assert.ok(sum.byModel['tier-default'].inputTokens >= 7);
-  const scm = await w.request({ t: 'call', form: '(model-usage)', ctx: {} });
-  assert.match(scm.msg, /^Model usage, 30 days: \d+ requests/); assert.match(scm.value, /\(by-model/);
-  assert.match(await value(w, '(assq-ref (model-usage-summary 30) (quote requests))'), /^\d+$/);
   f.close(); w.close();
 });
 
-test('legacy gptel uses the selected snapshot and will not send denied or stale file text', { timeout: 10000 }, async () => {
+test('Microagent uses the selected snapshot and will not send denied or stale file text', { timeout: 10000 }, async () => {
   const f = await client({ kind: 'frame' }), cli = await client();
   const records = () => fs.readFileSync(remoteTrace, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
   const register = (file: string, allowed: boolean) => value(cli, `(begin
@@ -517,7 +515,7 @@ test('legacy gptel uses the selected snapshot and will not send denied or stale 
       await cli.open(id);
       await register(id, decision !== 'not-allowed');
       const sent = records().length;
-      const submitted = await f.request({ t: 'call', cmd: 'gptel-send', buf: id, ctx: { point: 12, mark: 6 } });
+      const submitted = await f.request({ t: 'call', cmd: 'ai-chat', buf: id, ctx: { point: 12, mark: 6 } });
       assert.equal(submitted.error, undefined, JSON.stringify(submitted.error));
       if (decision !== 'not-allowed') {
         await f.next(m => m.t === 'msg' && m.text.startsWith('AI disclosure ready:'));
@@ -532,7 +530,7 @@ test('legacy gptel uses the selected snapshot and will not send denied or stale 
         f.send({ t: 'answer', rid, value: { review: true, approved: decision !== 'decline' } });
       }
       let running: Msg;
-      do { running = await inBuffer('(%gptel-running? (current-buffer))', id); } while (running.value === '#t');
+      do { running = await inBuffer('(ai-job-active? microagent--job)', id); } while (running.value === '#t');
       assert.equal(running.value, '#f');
       assert.deepEqual(records().slice(sent).map(r => r.messages), decision === 'allow' ? [[{ role: 'user', content: 'CHOSEN' }]] : []);
       const expected = decision === 'allow' ? 'left CHOSEN\n\nRecorded legacy answer right' : 'left CHOSEN right' + (decision === 'stale' ? '!' : '');
@@ -548,7 +546,7 @@ test('legacy gptel uses the selected snapshot and will not send denied or stale 
   }
 });
 
-test('R12.4: without a usable credential sample is off, models is empty and gptel names the missing credential', async () => {
+test('R12.4: without a usable credential sample is off, models is empty and Microagent points to sign-in', async () => {
   const empty = path.join(dir.root, 'nocreds'); fs.mkdirSync(empty, { mode: 0o700 });
   const d2 = makeDir({ models: { anthropic: { baseUrl: A.origin, credential: 'anthropic-api-key' }, tiers: TIERS } });
   const c2 = await startEdwind(d2, { env: { CREDENTIALS_DIRECTORY: empty } });
@@ -557,12 +555,12 @@ test('R12.4: without a usable credential sample is off, models is empty and gpte
     const st = (await c.call('status')).value;
     assert.equal(st.sample, false); assert.deepEqual(st.models, {});
     assert.equal(await value(c, '(credential-available? (credential "anthropic-api-key"))'), '#f');
-    const e = (await c.request({ t: 'call', form: '(with-current-buffer (get-buffer-create "*q*") (insert "hi") (gptel-send))', ctx: {} })).error;
-    assert.equal(e.condition, 'user-error'); assert.match(e.report, /#<credential anthropic-api-key> is not loaded/);
+    const e = (await c.request({ t: 'call', form: '(with-current-buffer (get-buffer-create "*q*") (insert "hi") (job-wait (microagent--send)))', ctx: {} })).error;
+    assert.equal(e.condition, 'user-error'); assert.match(e.report, /M-x microagent-login/);
     const web = await client({ kind: 'web' }, d2);
     web.send({ t: 'sample', sid: 'x', tab: 't', input: 'hi' });
     const err = await web.next(m => m.t === 'sample.error');
-    assert.equal(err.code, 'sampling_disabled'); assert.match(err.message, /anthropic-api-key/);
+    assert.equal(err.code, 'sampling_disabled'); assert.match(err.message, /no language model is configured/);
     c.close(); web.close();
     await stopEdwind(c2);
     assert.ok(!c2.logs.includes(KEY));
@@ -637,8 +635,6 @@ test('R4.11: a backend init.scm declares with a LoadCredential name is listed, c
     const sent = A.requests.slice(n);
     assert.equal(sent.length, 1); assert.equal(sent[0].path, '/v1/chat/completions');
     assert.equal(sent[0].headers.authorization, 'Bearer ' + INIT_KEY); assert.equal(sent[0].body.model, 'm-init');
-    /* The agent's sessions start on it too. */
-    assert.equal(await value(c, '(assq-ref (%pi-session-info (%pi-session "init-backend")) (quote backend))'), '"local"');
     /* The usage line names it. */
     // The request result follows usage accounting.
     const usage = fs.readFileSync(path.join(d.dirs.state, 'usage.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));

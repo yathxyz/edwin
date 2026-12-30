@@ -1,6 +1,5 @@
 // A plain chat is a view of a session log plus one transient stream. It is never a prompt buffer.
 import type { AiOwner } from './ai-owner.mts';
-import type { LegacyChat } from './ai-import.mts';
 import type { installAiSessions } from './ai-session.mts';
 import type { EdBuffer, SchemeValue } from './main.mts';
 import type { SchemeGen } from './threads.mts';
@@ -96,14 +95,6 @@ export function installAiChat(server: AiOwner, sessions: ReturnType<typeof insta
     const view = byId.get(`name:${buffer.name}`);
     if (view && view.buffer === buffer) view.buffer = null;
   });
-  function* imported(data: LegacyChat): SchemeGen {
-    if (!data.messages.length) throw error('No conversation text was found in that chat');
-    const session = yield* sessions.create(cleanLabel(data.label), false, false);
-    for (const { role, content } of data.messages) {
-      yield* sessions.append(session, 'message', L.call('ai-message', [S.intern(role), content, S.intern('ai-imported-source')]));
-    }
-    return viewFor(session).id;
-  }
   const inThread = (name: string, body: () => SchemeGen) => threads.spawn(body, { name, debugOnError: false }).done;
   server.defineCommand('ai-chat-new-view', async (_, [label]) => ({ value: await inThread('New AI chat', function* () {
     return viewFor(yield* sessions.create(cleanLabel(S.str(label, 'ai-chat')), false, false)).id;
@@ -119,13 +110,6 @@ export function installAiChat(server: AiOwner, sessions: ReturnType<typeof insta
     if (!view || !view.buffer || !buffers.mayExport(client, view.buffer)) throw error('Open an AI chat view before exporting it');
     return { value: exportMarkdown(view) };
   });
-  if (server.readPiChat) {
-    const readPiChat = server.readPiChat;
-    server.defineCommand('ai-chat-import-pi-view', async (_, [name]) => {
-      const parsed = readPiChat(S.str(name, 'ai-chat-import-pi'));
-      return { value: await inThread('Import pi log', () => imported(parsed)) };
-    });
-  }
   return { viewFor, begin, sessionAt(buffer: EdBuffer) {
     const view = byId.get(`name:${buffer.name}`);
     return view && view.buffer === buffer ? view.session : false;

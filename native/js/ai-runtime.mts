@@ -3,9 +3,10 @@ import { installAi } from '../../server/ai.mts';
 import { brainConfig, brainMemoryPlan } from '../../server/ai-brain-memory.mts';
 import type { BrainConfig } from '../../server/ai-brain-memory.mts';
 import { installAiExternal } from '../../server/ai-external.mts';
+import { piRound, piCatalog, piFileName, connectPi } from './pi-provider.mts';
 import { byteLength } from '../../server/ai-owner.mts';
 import type { AiBuffer, AiClient, AiFrame, AiModels, AiOwner, AiThread, AiThreadOptions } from '../../server/ai-owner.mts';
-import { DEFAULT_BACKEND, DEFAULT_TIERS, Gate, INFILL_DEADLINE_MS, isChatBackend, isLoopbackHost, MAX_CONCURRENT, ProviderModels, RoundDelta } from '../../server/ai-models.mts';
+import { piLoginChoices, Gate, INFILL_DEADLINE_MS, isChatBackend, isLoopbackHost, MAX_CONCURRENT, ProviderModels, RoundDelta } from '../../server/ai-models.mts';
 import type { ModelHttpResponse, ModelURL } from '../../server/ai-models.mts';
 import type { Backend, RoundResult } from '../../server/ai-models.mts';
 import { defineModelAccounting, driveModelRoundG, legacyModelCaller, ModelAccounting } from '../../server/ai-model-accounting.mts';
@@ -23,7 +24,6 @@ import { installStandaloneHistory } from './history-runtime.mts';
 import { installStandaloneImage } from './image-runtime.mts';
 import { installStandaloneNotes } from './notes-runtime.mts';
 import { standaloneUsageStorage } from './model-usage-storage.mts';
-import { installStandalonePi, standalonePiStorage } from './pi-runtime.mts';
 import { installStandaloneProcesses } from './process-runtime.mts';
 
 type NativeUrl = { url: string; protocol: string; hostname: string; port: string; origin: string; pathname: string; search: string };
@@ -193,7 +193,8 @@ function install() {
   const brainKeys = [envPath('SECOND_BRAIN_KEY_FILE'), envPath('SECOND_BRAIN_OWNER_KEY_FILE')].filter((p): p is string => !!p);
   const resolvedRoots = (paths: (string | null | undefined)[]) => paths
     .filter((p): p is string => !!p).flatMap(p => [H.resolve(p), H.truename(p)]);
-  const privateRoots = resolvedRoots([credentialDir, ...brainKeys, '~/.ssh', '~/.config/systemd',
+  const piFile = piFileName();
+  const privateRoots = resolvedRoots([piFile, credentialDir, ...brainKeys, '~/.ssh', '~/.config/systemd',
     '~/.local/share/systemd', ...(config.refusePaths ?? [])]);
   const protectedRoots = [...privateRoots, ...resolvedRoots([H.STATE_DIR, config.stateDir])];
   const underProtected = (file: string, roots: string[]) => roots.some(root => file === root || relative(file, root) !== null);
@@ -250,6 +251,10 @@ function install() {
   const brainCredential = (config.brain as { credential?: unknown } | null | undefined)?.credential;
   const readModelCredential = (name: string) => name === brainCredential ? null : readCredential(name);
   const models = new ProviderModels({
+    piCatalog, piFile, piMetadata: () => {
+      const entry = N.lstat(piFile);
+      return entry?.kind === 'file' && !(entry.mode & 0o077) ? readText(piFile, 1024 * 1024) : null;
+    }, piRound,
     byteLength, readCredential: readModelCredential, open,
     parseUrl: parseNativeHttpUrl,
     async sleep(ms, signal) {
@@ -457,13 +462,7 @@ function install() {
   };
   const gate = new Gate(MAX_CONCURRENT);
   const stateRoot = H.resolve(config.stateDir || H.STATE_DIR);
-  const piStorage = standalonePiStorage(owner, stateRoot, file => underProtected(file, privateRoots));
-  owner.readPiChat = name => {
-    try { return piStorage.importChat(name); }
-    // The shared importer reports only public validation errors, never reader details.
-    catch (e) { throw fail(e instanceof Error ? e.message : 'Cannot import that saved pi log'); }
-  };
-  const usageKeyPaths = new Set(brainKeys.map(key => H.resolve(key)));
+  const usageKeyPaths = new Set([piFile, ...brainKeys.map(key => H.resolve(key))]);
   const accounting = new ModelAccounting(S, standaloneUsageStorage(stateRoot, file => {
     // A configured token must not become the usage ledger even if it does not exist yet.
     if (usageKeyPaths.has(file)) throw fail('Protected AI source');
@@ -471,6 +470,7 @@ function install() {
   }), log);
   const normalized = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;
   const sharedModels: AiModels = {
+    provider: models,
     backendNamed: (b, who) => models.backendNamed(normalized(b), who),
     infillBackend: b => models.infillBackend(normalized(b)),
     resolve: (b, tier, model) => models.resolve(b, tier, model),
@@ -489,11 +489,8 @@ function install() {
   const currentBackend = () => {
     const value = models.backends.get(String(normalized(L.get('gptel-backend'))));
     if (value && isChatBackend(value)) return value;
-    const fallback = models.backends.get(DEFAULT_BACKEND);
-    if (fallback && isChatBackend(fallback)) return fallback;
-    const first = models.chatBackends().next().value;
-    if (first) return first;
-    throw fail(configError || 'No chat backend configured. See docs/ai-backends.md.');
+    if (configError) throw fail(configError);
+    return false;
   };
   installSchemeHttp(L, models, {
     parseUrl: url => parseNativeHttpUrl(url, true), byteLength, readCredential: readModelCredential, open: openHttp(S, true),
@@ -502,19 +499,32 @@ function install() {
       return { signal, abort: reason => signal.abort(reason) };
     },
   });
+  L.D('%pi-refresh', '', 'Read newly connected Pi accounts.', () => { models.discoverPi(); return false; });
+  L.D('%pi-logins', '', 'Pi sign-in methods.', () => S.listOf(piLoginChoices(piCatalog)));
+  const login = L.D('%microagent-login', 'choice', 'Connect to Pi.', () => { throw fail('Use M-x microagent-login'); });
+  login.gen = function* ([choice]: SchemeValue[]) {
+    if (configError) throw fail(configError);
+    yield new S.Block(connectPi(selected => {
+      const name = models.discoverPi(selected.split(' / ')[0]);
+      if (!name) return Ed.message('Pi has no available chat models for this account.');
+      L.set('gptel-backend', name);
+      L.set('gptel-model', false);
+      L.call('%microagent-refresh', []);
+      Ed.message('Connected to ' + name + ' · ' + models.backends.get(name)!.model + ' · C-c i to send');
+    }, S.str(choice, 'microagent-login')), 'Pi sign-in');
+    return false;
+  };
+  L.D('%microagent-cancel-login', '', 'Cancel a pending sign-in.', () => Ed.hooks.cancelPiLogin?.() ?? false);
   L.D('%current-backend', '', 'The backend gptel-backend names, or a configured default.', currentBackend);
+  L.D('gptel-backends', '', 'Names of registered chat backends.', () => S.listOf(Array.from(models.chatBackends(), b => b.name)));
   L.D('%backend', 'name-or-backend', 'Resolve a named chat backend.', ([b]: SchemeValue[]) => sharedModels.backendNamed(b));
   L.D('%backend-info', 'name-or-backend', 'Describe a configured model backend.', ([b]: SchemeValue[]) => jsonToScheme(S, models.backendInfo(sharedModels.backendNamed(b))));
   L.D('%backend-usable?', 'name-or-backend', 'Whether a configured model backend can be used.', ([b]: SchemeValue[]) => models.usable(sharedModels.backendNamed(b)));
-  L.D('%gptel-note-buffer?', 'buffer', 'Whether BUFFER is a GPTel chat under the notes directory.', ([b]: SchemeValue[]) =>
-    L.call('gptel-chat-buffer?', [b, H.truename(H.env('EDWIN_NOTES_DIR') || H.join(H.HOME, 'notes'))]));
-  const first = models.chatBackends().next().value;
-  if (first) L.set('gptel-backend', first.name);
-  L.defvar('gptel-tiers', jsonToScheme(S, models.backends.get(DEFAULT_BACKEND)?.tiers || DEFAULT_TIERS), 'Alist of tier name to model for the default backend (R12.6).');
+  L.set('gptel-backend', models.preferred);
+  L.defvar('gptel-tiers', jsonToScheme(S, models.backends.get(models.preferred || '')?.tiers || {}), 'Alist of tier name to model for the default backend (R12.6).');
   defineModelAccounting(S, accounting, (name, args, doc, fn) => L.D(name, args, doc, fn));
   installGptel(owner, sharedModels, boundary);
-  installStandalonePi(owner, sharedModels, boundary, piStorage, notes);
-  for (const name of ['models.scm', 'gptel.scm', 'ai-agent.scm']) L.evalText(N.shippedConfig(name)!);
+  for (const name of ['models.scm', 'microagent-commands.scm', 'ai-agent.scm', 'microagent.scm']) L.evalText(N.shippedConfig(name)!);
   Ed.hooks.localAi = {
     async call(cmd, args, buffer) {
       try {
@@ -607,4 +617,4 @@ function installGptel(owner: AiOwner, models: AiModels, boundary: ReturnType<typ
   };
 }
 
-Object.assign(globalThis, { EdNativeAi: { install, installImage: installStandaloneImage } });
+Object.assign(globalThis, { EdNativeAi: { install, connectPi, installImage: installStandaloneImage } });

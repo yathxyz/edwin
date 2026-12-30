@@ -39,9 +39,11 @@ alists with `kind` and `request-id`. `start` has `backend` and `model`; `text` h
 them only when `reason` is `tools`. Anthropic and OpenAI chat support this API;
 browser-only GPTel and artifact sampling have separate adapters and tool loops.
 
-Native and attached `gptel-send` snapshot the buffer prompt before sending it. Remote
-recipients require an allowed canonical file and approval from the initiating
-frame through `M-x ai-review-disclosure`. A stale or declined snapshot sends
+In native and attached Edwin, `ai-chat` accepts an explicit scratch
+prompt without a file. A Pi profile without project rules can ask for one-time
+approval of the exact current-file prompt. Additional file context still needs
+an allowed canonical source. Approve remote file sends in the initiating frame
+with `M-x ai-review-disclosure`. A stale or declined snapshot sends
 nothing and inserts no separator. For a Scheme `gptel-request`, pass
 `:source snap` with `(assq-ref snap 'text)` when the string came from a buffer,
 or include a `source` field in each structured message with buffer provenance;

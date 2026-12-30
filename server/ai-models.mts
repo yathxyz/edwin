@@ -1,10 +1,10 @@
 /// <reference path="../src/ai-backends.d.ts" />
 // Registry, credentials and the owner-approved streaming transport shared by edwind and native Edwin.
-import { chatBody, ChatStream, parseJSON, validToolIdentifier } from './ai-provider-chat.mts';
 import type { JsonObject } from './ai-tool-schema.mts';
 import type { ModelBackendConfig, ModelsConfig } from './main.mts';
 
-export { parseJSON, validToolIdentifier };
+export const validToolIdentifier = (x: unknown): x is string => typeof x === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(x);
+export const parseJSON = <T = unknown,>(s: string): T | null => { try { return JSON.parse(s); } catch { return null; } };
 export const MAX_CONCURRENT = 4;                     // R12.13
 export const REQUEST_DEADLINE_MS = 10 * 60 * 1000;   // R12.13
 export const RETRY_ATTEMPTS = 3;                     // R12.13
@@ -14,7 +14,6 @@ export const MAX_TOOL_VALUE_BYTES = 128 * 1024;
 export const MAX_TOOL_ROUNDS = 8;
 export const INFILL_DEADLINE_MS = 30_000;
 export const DEFAULT_TIERS = { default: 'claude-opus-5-5', quick: 'claude-haiku-5-5' }; // R12.3, R12.6
-export const DEFAULT_BACKEND = 'anthropic';
 export const CREDENTIAL_NAME = /^[a-z0-9-]{1,32}$/;   // the names nix/module.nix accepts
 const INFILL_TOKENS = 256, INFILL_OUTPUT_BYTES = 8 * 1024, INFILL_WIRE_BYTES = 256 * 1024;
 const CHAT_WIRE_BYTES = 8 * 1024 * 1024;
@@ -101,7 +100,51 @@ export interface ModelHttpResponse {
   next(): Promise<string | null>;
   cancel(): void;
 }
+export type PiCatalog = Record<string, {
+  key: boolean; oauth: boolean;
+  groups: { endpoint: string; models: string[] }[];
+}>;
+export function piLoginChoices(catalog: PiCatalog) {
+  return Object.entries(catalog).flatMap(([id, p]) => [
+    ...(p.oauth ? [id + ' / OAuth'] : []), ...(p.key ? [id + ' / API key'] : []),
+  ]);
+}
+export function usablePiEntry(id: string, entry: unknown, catalog: PiCatalog) {
+  if (!entry || typeof entry !== 'object' || !Object.hasOwn(catalog, id)) return false;
+  const c = entry as Record<string, unknown>, provider = catalog[id];
+  if (c.type === 'oauth') return provider.oauth && typeof c.access === 'string' && !!c.access.trim()
+    && typeof c.expires === 'number' && c.expires > Date.now() + 360000;
+  if (!provider.key || c.type !== 'api_key') return false;
+  if (typeof c.key !== 'string') return !!c.env && (id === 'amazon-bedrock' || id === 'google-vertex');
+  return !!c.key.trim() && !c.key.trim().startsWith('!') && !c.key.includes('sk-ant-oat');
+}
+
+// These endpoints depend on account-specific settings, absent from Pi's catalog.
+export function piOrigin(id: string, endpoint: string, entry: unknown): string {
+  const env = (entry as { env?: Record<string, string> })?.env;
+  if (id === 'azure') {
+    const resource = env?.AZURE_OPENAI_RESOURCE_NAME;
+    if (resource && /^[a-z0-9-]+$/i.test(resource)) return 'https://' + resource + '.openai.azure.com';
+    return env?.AZURE_OPENAI_BASE_URL?.match(/^https:\/\/[a-z0-9-]+\.(?:openai|cognitiveservices|ai)\.azure\.com(?=\/|$)/i)?.[0] ?? '';
+  }
+  if (id === 'google-vertex') {
+    const loc = env?.GOOGLE_CLOUD_LOCATION || 'global';
+    if (!/^[a-z0-9-]+$/i.test(loc)) return '';
+    return loc === 'global' ? 'https://aiplatform.googleapis.com' : endpoint.replace('{location}', loc);
+  }
+  return endpoint;
+}
+export interface PiInput {
+  profile?: string; file?: string; endpoint: string; adapter: EdAIHttpAdapter; req: ModelRequest;
+}
+type PiEnd = { result: RoundResult } | { error: string };
+export type PiStep = { body: string } | { ready: true } | { received: true } | { read: true } | { text: string } | PiEnd;
+export type PiStream = AsyncGenerator<Exclude<PiStep, PiEnd>, PiEnd, string | null>;
 export interface ModelsPlatform {
+  piFile: string;
+  piCatalog: PiCatalog;
+  piMetadata(): string | null;
+  piRound(input: PiInput, signal: ModelSignal): PiStream;
   parseUrl(url: string): ModelURL | null;
   byteLength(text: string): number;
   readCredential(name: string): string | null;
@@ -191,6 +234,8 @@ const safeInsertion = (s: string) => s.replace(/(?![\n\t])[\p{Cc}\p{Cf}\p{Cs}\p{
 const badHeaderValue = /[^\t\x20-\x7e\x80-\xff]/;
 
 export class ProviderModels {
+  private readonly profiles = new WeakMap<EdAIBackend, string>();
+  preferred: string | false = false;
   readonly credentials = new Map<string, string>();
   readonly backends: ReadonlyMap<string, Backend>;
   readonly headers = new WeakMap<EdAIBackend, Record<string, string>>();
@@ -227,10 +272,41 @@ export class ProviderModels {
       this.registered.add(b);
     },
   };
+  private piEntries(): Record<string, unknown> {
+    try { return JSON.parse(this.platform.piMetadata() || '{}') ?? {}; } catch { return {}; }
+  }
+  discoverPi(select?: string) {
+    const stored = this.piEntries(), catalog = this.platform.piCatalog;
+    let selected: string | false = false;
+    const ids = new Set(['openai-codex', 'openai', ...Object.keys(catalog)]);
+    for (const id of ids) {
+      const entry = stored[id];
+      if (!usablePiEntry(id, entry, catalog)) continue;
+      const available = (entry as { availableModelIds?: string[] }).availableModelIds;
+      for (const [index, group] of catalog[id].groups.entries()) {
+        const name = 'pi-' + id + (index ? '-' + (index + 1) : '');
+        const endpoint = piOrigin(id, group.endpoint, entry);
+        const names = Array.isArray(available) ? group.models.filter(m => available.includes(m)) : group.models;
+        if (!endpoint || !names.length) continue;
+        const b = this.backends.get(name);
+        if (b && this.profiles.get(b) !== id) continue;
+        if (!b || b.endpoint !== endpoint || b.models.join('\n') !== names.join('\n'))
+          this.catalog.register(this.piBackend(name, id, names, this.nil, endpoint));
+        if (!selected && id === select) selected = name;
+        if (!this.preferred && id !== 'anthropic') this.preferred = name;
+      }
+    }
+    return selected;
+  }
   configure(config: ModelsConfig) {
-    const tiers: Tiers = config.tiers && typeof config.tiers === 'object' && Object.keys(config.tiers).length ? { ...config.tiers } : { ...DEFAULT_TIERS };
-    this.bindBackend(DEFAULT_BACKEND, 'anthropic', config.anthropic ?? {}, tiers);
-    if (config.openai?.baseUrl) this.bindBackend('openai', 'openai-chat', config.openai, tiers);
+    this.discoverPi();
+    const tiers = config.tiers && typeof config.tiers === 'object' && Object.keys(config.tiers).length ? { ...config.tiers } : undefined;
+    if (config.anthropic?.baseUrl || config.anthropic?.credential)
+      this.bindBackend('anthropic', 'anthropic', config.anthropic, tiers ?? DEFAULT_TIERS);
+    if (config.openai?.baseUrl) this.bindBackend('openai', 'openai-chat', config.openai, tiers ?? { default: this.platform.piCatalog.openai.groups[0].models[0] });
+    if (!this.preferred) {
+      for (const b of this.chatBackends()) if (!this.profiles.has(b) && this.usable(b)) { this.preferred = b.name; break; }
+    }
     for (const [name, entry] of Object.entries(config.credentials && typeof config.credentials === 'object' ? config.credentials : {})) {
       if (!CREDENTIAL_NAME.test(name) || !entry) this.error('user-error', 'Invalid configured model credential');
       const u = this.checkUrl(entry.origin, 'models.credentials');
@@ -264,10 +340,26 @@ export class ProviderModels {
     if (!origin) return this.error('user-error', `credential: no credential named ${JSON.stringify(name)} is configured (edit.json models.credentials)`);
     return new Credential(name, origin);
   }
+  piProfile(b: Backend | null) { return b && this.profiles.get(b); }
+  piBackend(name: string, id: string, models: string[], rules: unknown, endpoint: string) {
+    if (!models.length || models.some(model => !model.trim())) this.error('user-error', 'Provide at least one Pi model name');
+    const group = this.platform.piCatalog[id].groups.find(g => piOrigin(id, g.endpoint, this.piEntries()[id]) === endpoint);
+    if (!group || models.some(m => !group.models.includes(m))) this.error('user-error', 'Unknown Pi model for this endpoint');
+    const b = this.catalog.create(name, id === 'anthropic' ? 'anthropic' : 'openai-chat', endpoint,
+      models[0], false, rules, models, { default: models[0] });
+    this.profiles.set(b, id);
+    return b;
+  }
   credentialAvailable(c: Credential): boolean { return this.readSecret(c) !== null; }
-  usable(b: Backend | null | undefined): boolean { return !!b && (b.credential ? this.credentialAvailable(b.credential) : this.isLoopback(b.endpoint)); }
+  usable(b: Backend | null | undefined): boolean {
+    if (!b) return false;
+    const id = this.profiles.get(b);
+    if (id) return usablePiEntry(id, this.piEntries()[id], this.platform.piCatalog);
+    return b.credential ? this.credentialAvailable(b.credential) : this.isLoopback(b.endpoint);
+  }
   requireUsable<B extends Backend>(b: B, who: string, usable = this.usable(b)): B {
     if (usable) return b;
+    if (this.profiles.has(b)) return this.error('user-error', `${b.name} needs a current Pi credential. Run M-x microagent-login for ChatGPT.`);
     if (b.credential) return this.error('user-error', `${who}: backend ${b.name} has no usable credential: ${b.credential.__print()} is not loaded (LoadCredential)`);
     return this.error('user-error', `${who}: backend ${b.name} at ${this.originOf(b.endpoint)} has no credential and is not local`);
   }
@@ -373,20 +465,54 @@ export class ProviderModels {
     this.requireUsable(b, who);
     if (!local && (req.tools.length || req.messages.some(m => m.toolHistory)))
       this.error('user-error', 'AI request refused: tool specs and history are loopback-only');
-    const body = JSON.stringify(chatBody(b, u.origin, req, MAX_ROUND_CALLS, m => this.error('user-error', `${who}: ${m}`)));
-    if (this.platform.byteLength(body) > MAX_PROMPT_BYTES) this.error('user-error', `${who}: exceeded prompt byte budget`);
-    const resp = await this.open(b, u, body, who, options, CHAT_WIRE_BYTES, true);
+    const profile = this.profiles.get(b);
+    const messages = req.messages.map(({ role, content, images, toolHistory: h }) => ({
+      role, content, images, toolHistory: h && { ...h, results: h.results.map(({ id, name, text, isError }) => ({ id, name, text, isError, source: null })) }
+    }));
+    const pi = this.platform.piRound({ profile, file: profile && this.platform.piFile, endpoint: b.endpoint,
+      adapter: b.adapter, req: { ...req, messages } }, options.signal);
+    let received = false;
+    let response: ModelHttpResponse | undefined, chunk: string | null = null, bytes = 0;
     try {
-      yield ROUND_RECEIVE;
-      const stream = new ChatStream(b.adapter === 'anthropic', local, options.usage ?? { input: 0, output: 0 },
-        MAX_ROUND_CALLS, MAX_TOOL_VALUE_BYTES, s => this.platform.byteLength(s), m => this.error('http-error', m));
-      for await (const data of this.events(resp, options.signal, who)) {
-        const text = stream.push(data);
-        if (text) yield new RoundDelta(text);
-        if (stream.complete) break;
+      for (;;) {
+        options.signal.throwIfAborted();
+        const step = await pi.next(chunk);
+        chunk = null;
+        if (step.done) {
+          if ('error' in step.value) return this.error('http-error', step.value.error);
+          const result = step.value.result;
+          if (!received || !local && result.calls.length) this.error('http-error', 'Unexpected provider result');
+          if (options.usage && result.usage) {
+            options.usage.input += result.usage.input;
+            options.usage.output += result.usage.output;
+          }
+          return result;
+        }
+        const event = step.value;
+        if ('ready' in event) {
+          options.checkSend();
+          if (!profile || this.backends.get(b.name) !== b || !this.usable(b))
+            this.error('user-error', 'Pi account changed before sending');
+        } else if ('received' in event) {
+          received = true;
+          yield ROUND_RECEIVE;
+        } else if ('body' in event) {
+          if (response || this.platform.byteLength(event.body) > MAX_PROMPT_BYTES) this.error('user-error', 'Invalid or oversized AI request');
+          response = await this.open(b, u, event.body, who, options, CHAT_WIRE_BYTES, true);
+          received = true;
+          yield ROUND_RECEIVE;
+          if (response.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'text/event-stream')
+            this.error('http-error', 'Expected an event stream');
+        } else if ('read' in event) {
+          if (!response) this.error('http-error', 'Invalid Pi stream');
+          try { chunk = await response.next(); }
+          catch { options.signal.throwIfAborted(); this.error('http-error', 'AI response stream failed'); }
+        } else {
+          if ((bytes += this.platform.byteLength(event.text)) > MAX_PROMPT_BYTES) this.error('http-error', 'AI response too large');
+          yield new RoundDelta(event.text);
+        }
       }
-      return stream.result(MAX_PROMPT_BYTES);
-    } finally { resp.cancel(); }
+    } finally { response?.cancel(); await pi.return({ error: 'cancelled' }); }
   }
   async *infill(b: InfillBackend, req: InfillRequest, options: ModelRoundOptions): RoundStream {
     const who = 'ai-complete', u = this.checkUrl(b.endpoint, who);

@@ -4,10 +4,9 @@ import type { CallCtx, CallResult, WireMessage } from './proto.mts';
 import type { SchemeGen, ThreadOptions } from './threads.mts';
 import type { Models } from './models.mts';
 import type { ExternalReview, installAiExternal } from './ai-external.mts';
-import type { LegacyChat } from './ai-import.mts';
 import type { BrainMemoryAdapter } from './ai-brain-memory.mts';
 
-export type AiModels = Pick<Models, 'backendNamed' | 'infillBackend' | 'resolve' | 'singleRoundG' | 'infillG'>;
+export type AiModels = Pick<Models, 'provider' | 'backendNamed' | 'infillBackend' | 'resolve' | 'singleRoundG' | 'infillG'>;
 export type AiBuffer = { id: string; ed: EdBuffer; file: string | null; ver: number; readOnly: unknown };
 export interface AiClient {
   kind: string | null;
@@ -72,7 +71,6 @@ export interface AiOwner {
   onMessage(name: string, handle: (client: AiClient, message: WireMessage) => void): void;
   onDisconnect(fn: (client: AiClient) => void): void;
   conditionOf(error: unknown): NonNullable<CallResult['error']>;
-  readPiChat?(name: string): LegacyChat;
   brainMemory?: BrainMemoryAdapter;
   installExternal?(api: Parameters<typeof installAiExternal>[1]): ReturnType<typeof installAiExternal>;
 }

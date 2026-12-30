@@ -13,7 +13,7 @@ type Define = (name: string, args: string, doc: string, fn: (argv: SchemeValue[]
   gen?: (argv: SchemeValue[]) => SchemeGen) => void;
 type Check = () => void;
 type SnapshotSource = (source: SchemeValue, historical?: boolean) => { file: string | null; valid: boolean } | null;
-type Approve = (recipient: string, files: string[]) => Gen<boolean>;
+type Approve = (recipient: string, files: string[], preview?: string) => Gen<boolean>;
 type Direction = 'send' | 'receive';
 type Message = { role: 'user' | 'assistant' | 'system'; content: string; source: SchemeValue; direct: boolean; toolHistory?: ToolHistory };
 type Project = FileIdentity & { input: string };
@@ -65,6 +65,14 @@ export function installAiContext(server: AiOwner, D: Define) {
   const groups = new WeakMap<object, SchemeValue[]>();
   const derived = new WeakSet<object>();
   const ids = new WeakMap<object, string>();
+  // Explicit prompts are valid for one backend, role and exact text. A
+  // current-buffer file prompt additionally requires interactive disclosure.
+  const prompts = new WeakMap<object, { backend: Backend; endpoint: string; role: string; text: string; check: Check; file: string | null }>();
+  function promptSource(backend: Backend, role: string, text: string, check: Check, file: string | null = null) {
+    const source = Object.freeze({ __print: () => '#<ai-prompt>' });
+    prompts.set(source, { backend, endpoint: backend.endpoint, role, text, check, file });
+    return source;
+  }
   const captures = new WeakMap<object, Message[]>();
   const unavailable = intern('ai-unavailable-source');
   const localHistory = intern('ai-history-source');
@@ -356,6 +364,10 @@ export function installAiContext(server: AiOwner, D: Define) {
           for (const result of message.toolHistory.results) addSource(result.source, true);
           continue;
         }
+        const prompt = prompts.get(message.source);
+        if (prompt && (prompt.backend !== backend || prompt.endpoint !== backend.endpoint ||
+            prompt.role !== message.role || prompt.text !== message.content))
+          throw refused('the prompt or its recipient changed');
         addSource(message.source, false);
       }
       sourceIds = [...new Set(Array.from(sources.keys(), idOf))];
@@ -366,6 +378,8 @@ export function installAiContext(server: AiOwner, D: Define) {
       if (!s || s.backend !== backend || s.recipient === null || s.project === null) throw refused('invalid disclosure scope');
       const { project, recipient } = s;
       const validated = new Map<SchemeValue, FileIdentity | null>();
+      const explicitFile = current.some(m => prompts.get(m.source)?.file);
+
       const verify = (recheck: boolean) => {
         check();
         checkScope(value);
@@ -373,6 +387,18 @@ export function installAiContext(server: AiOwner, D: Define) {
         const rules = fileRules(backend.fileRules);
         const config = configIdentity();
         for (const [source, flags] of sources) {
+          const prompt = prompts.get(source);
+          if (prompt) {
+            if (flags.grouped || flags.historical) throw refused('a prompt cannot authorize other context');
+            prompt.check();
+            if (prompt.file) {
+              if (rules.length || project) throw refused('configured file rules require a project source');
+              const target = identifySourceFile(prompt.file, config);
+              if (recheck && !sameIdentity(validated.get(source)!, target)) throw refused('file changed during approval');
+              validated.set(source, target);
+            }
+            continue;
+          }
           const snap = snapshotSource(source, flags.historical);
           let target: FileIdentity | null = null;
           if (!snap) {
@@ -395,7 +421,10 @@ export function installAiContext(server: AiOwner, D: Define) {
       if (remote && validated.size) {
         const files = [...new Set(Array.from(validated.values(), target => target!.file))].sort();
         if (!approve) throw refused('file disclosure needs approval in the calling frame');
-        const approved = yield* approve(recipient, files);
+        const preview = explicitFile
+          ? current.map(m => m.role + ': ' + JSON.stringify(m.content)).join('\n\n') : undefined;
+        if (preview && byteLength(preview) > 120 * 1024) throw refused('prompt too large for review. Select a smaller passage');
+        const approved = yield* approve(recipient, files, preview);
         check();
         if (approved !== true) throw refused('file disclosure was not approved in the calling frame');
         verify(true);
@@ -473,7 +502,7 @@ export function installAiContext(server: AiOwner, D: Define) {
   L.defvar(AFTER_TRANSPORT, S.NIL, 'Observe (recipient direction redacted-envelope outcome) after transport. Returns are ignored and observer errors are reported without changing the outcome.');
 
   return {
-    scope, checkScope, capture, prepare, externalScope, prepareExternal, checkSourceFile, checkLocalToolFile, legacyProject,
+    scope, checkScope, promptSource, capture, prepare, externalScope, prepareExternal, checkSourceFile, checkLocalToolFile, legacyProject,
     *transportBefore(value: SchemeValue, direction: Direction, envelope: Readonly<Record<string, unknown>>, check: Check): Gen<void> {
       yield* transport(value, direction, envelope, null, check);
     },

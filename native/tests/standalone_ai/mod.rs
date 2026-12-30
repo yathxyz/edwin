@@ -113,7 +113,7 @@ fn chat_request(request: &Value) -> &Value {
 fn standalone_ai_chat_streams_from_a_loopback_model() {
     let provider = Provider::start("standalone-ai-chat", true);
     let mut t = provider.editor(&["-nw"]);
-    t.ready().keys_until("\x1bxai-chat\r", b"AI chat topic:");
+    t.ready().keys_until("\x1bxai-chat-new-log\r", b"AI chat topic:");
     t.keys("Offline fixture\r")
         .keys_until("\x1bxai-chat-send\r", b"AI message:");
     let sent = t.out.len();
@@ -130,6 +130,89 @@ fn standalone_ai_chat_streams_from_a_loopback_model() {
     let release = t.out.len();
     std::fs::write(provider.home.join("chat-continue"), "").unwrap();
     t.wait_for(release, b"chat-tail-marker");
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn standalone_ai_microagent_sign_in_from_empty_scratch() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = workdir("standalone-ai-login");
+    let opener = home.join("xdg-open");
+    std::fs::write(&opener, r#"#!/bin/sh
+case "$1" in
+  https://auth.openai.com/oauth/authorize\?*) : > "$HOME/browser" ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut t = Pty::spawn(&home, &["-nw"], &[("PATH", home.to_str().unwrap())]);
+    t.ready().keys_until(":b *scratch*\r", b"*scratch*");
+    t.keys("iKeep my draft").keys_until("\x03i", b"microagent-login");
+    t.keys_until("\x03a", b"Connect provider");
+    t.keys_until("Connect provider\r", b"Connect provider:");
+    t.keys_until("openai-codex / OAuth\r", b"Finish sign-in");
+    t.wait_until("browser handed a Pi authorization URL", |_| home.join("browser").exists().then_some(()));
+    t.keys_until("\x1bxmicroagent-abort\r", b"Sign-in cancelled");
+    assert!(!home.join(".pi/agent/auth.json").exists());
+    t.esc().keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn standalone_ai_microagent_scratch_needs_no_note_or_project() {
+    let provider = Provider::start("standalone-ai-scratch", false);
+    let mut t = provider.editor(&["-nw"]);
+    t.ready().keys("iAsk here").keys_until("\x1bxai-chat\r", b"chat-tail-marker");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let body = chat_request(&requests[0]);
+    assert_eq!(body["messages"], json!([{ "role": "user", "content": "Ask here" }]));
+    t.esc().keys("GoAgain").keys_until("\x03i", b"second-answer-marker");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let turns = chat_request(&requests[1])["messages"].as_array().unwrap();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[1]["role"], "assistant");
+    assert_eq!(turns[2]["content"].as_str().unwrap().trim(), "Again");
+    assert!(!provider.home.join("pi/chat.md").exists());
+    t.keys_until("\x18\x03", b"discard unsaved changes");
+    t.keys("y");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn standalone_ai_microagent_session_keeps_metadata_out_of_the_prompt() {
+    let provider = Provider::start("standalone-ai-session", false);
+    let mut t = provider.editor(&["-nw"]);
+    // Markdown colors the hashes separately from the heading text.
+    t.ready().keys_until(" ga", b"C-c x context");
+    t.wait_for(0, b"fixture-chat");
+    t.keys("\x03xMara\x03xAsk here").keys_until("\x03i", b"second-answer-marker");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let turns = chat_request(&requests[0])["messages"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["content"].as_str().unwrap().trim(), "Mara");
+    assert_eq!(turns[1]["content"].as_str().unwrap().trim(), "Ask here");
+    t.esc().keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn standalone_ai_microagent_keeps_unmarked_prose_local() {
+    let provider = Provider::start("standalone-ai-microagent", false);
+    let file = provider.home.join("chapter.md");
+    let text = "Private chapter\n\n<!-- ai:user -->\nTry a metaphor\n<!-- ai:end -->\n";
+    std::fs::write(&file, text).unwrap();
+    let mut t = provider.editor(&["-nw", "chapter.md"]);
+    t.ready().keys_until("\x1bxai-chat\r", b"chat-tail-marker");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let body = chat_request(&requests[0]);
+    assert_eq!(body["messages"], json!([{ "role": "user", "content": "Try a metaphor" }]));
+    assert_eq!(read(&file), text);
+    t.keys_until("\x18\x13", b"Wrote chapter.md");
+    assert!(read(&file).contains("<!-- ai:assistant -->\nchat-head-marker chat-tail-marker\n<!-- ai:end -->"));
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }
@@ -358,5 +441,5 @@ fn standalone_ai_brain_cancellation_closes_the_request() {
     assert_eq!(t.exit(), 0);
 }
 
-#[path = "../standalone_external_pi/mod.rs"]
-mod standalone_external_pi;
+#[path = "../standalone_external/mod.rs"]
+mod standalone_external;

@@ -47,7 +47,7 @@ export function pageFrame(mode: 'direct' | 'gen', reply: Reply = () => answer())
   return { Ed, E, L, AI: (ctx as Core).EdAI, posts, settle, keys, type, prompt, until, backend };
 }
 
-/* The owner's chats: ai-chat-new-view, -view-list, -reopen-view, -export-markdown and -import-pi-view, answered at once
+/* The owner's chats: ai-chat-new-view, -view-list, -reopen-view, and -export-markdown, answered at once
    (or after GATE), each view a read-only buffer. */
 export function fakeChats(Ed: Core, gate?: () => Promise<void>) {
   const calls: unknown[][] = [], views = new Map<string, Core>();
@@ -66,7 +66,6 @@ export function fakeChats(Ed: Core, gate?: () => Promise<void>) {
       if (!b || !Ed.E.buffers.includes(b)) throw new Error('Open an AI chat view before exporting it');
       return `# AI chat — export of ${String(id).slice(5)}\n`;
     },
-    'ai-chat-import-pi-view': ([name]) => { if (name !== 'archive') throw new Error('No saved pi session named that'); return view(`pi ${name}`); },
   };
   Ed.hooks.localAi = {
     async call(cmd: string, args: Core[]) {

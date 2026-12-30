@@ -127,10 +127,6 @@ relocate when the file changes on disk.
 Scheme `http-request` runs directly from standalone Edwin. It streams chunks
 to `:on-chunk`, accepts origin-bound `(credential NAME)` handles, and refuses
 credentialed redirects to another origin. Plain HTTP is limited to loopback.
-`model-usage` reads a persistent `usage.jsonl` in the configured state directory
-and groups chat, GPTel and infill usage by model, caller and backend.
-`model-requests` shows current requests.
-
 Standalone has its own Scheme image journal and checkpoints under
 `$XDG_STATE_HOME/edwin/scheme-image`. Definitions evaluated interactively
 replay after `init.scm`, except those run from a file in the configuration
@@ -147,12 +143,10 @@ the pinned executable, directory and literal arguments, plus stdin for
 `ai-program`. ACP permissions are once-only and chat export is typed-only.
 Platforms without executable pinning cannot launch these reviewed children.
 
-Markdown `pi` runs in the local AI owner. `pi-send`, `pi-steer`, `pi-abort`,
-`pi-model`, `pi-forget`, and non-GPTel Markdown chat bindings use the local
-session. `define-pi-tool` registers reviewed tools for loopback models.
-Finished session text is saved in `pi/` under the configured state directory
-or `$XDG_STATE_HOME/edwin`. `ai-chat-import-pi` reads that local saved text;
-it does not import tool traffic or grant typed provenance.
+Use `M-x microagent-login` to connect a Pi provider and `M-x microagent-model` to
+choose a connected model. Use [AI chat](microagent.md) in `*scratch*` with `C-c i` or open `M-x microagent` for a dedicated Markdown session.
+The native package starts a private Node helper for Pi AI, one per model
+round. Pi handles each built-in provider connection. Edwin owns request policy and the live buffer.
 
 ### Agent hub sessions
 

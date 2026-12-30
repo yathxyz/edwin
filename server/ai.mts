@@ -3,7 +3,7 @@ import { installAiChat } from './ai-chat.mts';
 import { installAiContext } from './ai-context.mts';
 import { installAiSessions } from './ai-session.mts';
 import { installAiTools } from './ai-tools.mts';
-import { toolJsonScheme } from './ai-tool-schema.mts';
+import { copyJson, toolJsonScheme, toolSchemeJson } from './ai-tool-schema.mts';
 import type { JsonObject } from './ai-tool-schema.mts';
 import { installAiProcedures } from './ai-procedures.mts';
 import { installAiEditorTools } from './ai-editor-tools.mts';
@@ -22,20 +22,14 @@ import type { EdBuffer, SchemeValue } from './main.mts';
 
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
 type DestinationMarker = { buffer: EdBuffer | null; pos: number | null; release(): void };
-type LegacyReviewOptions = { check?: () => void; progress?: (message: string) => void; key?: object };
+type LegacyReviewOptions = { check?: () => void; progress?: (message: string) => void };
 type LegacyInput = { role: string; content: string; source?: SchemeValue };
-type LegacySendOptions = LegacyReviewOptions & { project?: SchemeValue; historical?: boolean; toolCount?: number };
+type LegacySendOptions = LegacyReviewOptions & { project?: SchemeValue };
 type Envelope = { requestId: number; messageCount: number; toolCount: number; sourceIds: string[] };
 type PreparedLegacy = { messages: ChatMessage[]; sourceIds: string[]; recheck(): void; scope: SchemeValue; envelope: Envelope };
 export interface AiBoundary {
   prepareLegacy(owner: AiThread | null, backend: Backend, messages: readonly LegacyInput[], options?: LegacySendOptions): Gen<PreparedLegacy>;
-  reviewLegacy(owner: AiThread | null, kind: 'ai-tool' | 'ai-disclosure', preview: string, options?: LegacyReviewOptions): Gen<boolean>;
-  dispatchLegacyCode(owner: AiThread | null, scope: SchemeValue, name: string, code: string, proc: SchemeValue,
-    options?: LegacyReviewOptions & { id?: string }): Gen<{ text: string; error: boolean }>;
   finishLegacy(prepared: PreparedLegacy, reason: string, check?: () => void): Gen<void>;
-  checkLocalToolFile(scope: SchemeValue, file: string): string;
-  hasLegacyReview(owner: AiThread | null, key: object): boolean;
-  denyLegacy(owner: AiThread | null, key: object): boolean;
 }
 type Snapshot = { buffer: EdBuffer; start: number; end: number; revision: number; text: string; file: string | null;
   identity: FileIdentity | null };
@@ -52,7 +46,7 @@ type JobState = { token: object; client: AiClient | null; job: EdJob<SchemeValue
 type IssuedCall = { stream: Stream; id: string; name: string; args: JsonObject; spent: boolean };
 type Approval = { decision: PromiseWithResolvers<boolean>; reviewer: AiThread | null };
 type Review = Approval & { frame: AiFrame; patch: string; snapshot: Snapshot };
-type RequestReview = Approval & ExternalReview & { key?: object };
+type RequestReview = Approval & ExternalReview;
 class Stream {
   readonly id: number;
   readonly state: JobState;
@@ -380,8 +374,8 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
 
   const fileDisclosurePreview = (recipient: string, files: string[]) =>
     `Recipient: ${JSON.stringify(recipient)}\n\nFile sources:\n${files.map(p => `- ${JSON.stringify(p)}`).join('\n')}\n`;
-  const disclosure = (state: JobState) => (recipient: string, files: string[]) =>
-    approval(state, 'ai-disclosure', fileDisclosurePreview(recipient, files));
+  const disclosure = (state: JobState) => (recipient: string, files: string[], preview?: string) =>
+    approval(state, 'ai-disclosure', fileDisclosurePreview(recipient, files) + (preview ? '\nSend once:\n' + preview : ''));
 
   function* transport(state: JobState, scope: SchemeValue, id: number, messageCount: number, toolCount: number,
     sourceIds: string[], run: (beginReceive: () => Gen<void>) => Gen<RoundResult>): Gen<RoundResult> {
@@ -530,7 +524,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     return yes;
   }
   function* reviewFor(frame: AiFrame | null, request: ExternalReview, progress?: (message: string) => void,
-      timeout?: number, key?: object): Gen<boolean> {
+      timeout?: number): Gen<boolean> {
     const { kind, preview } = request;
     const disclosure = kind === 'ai-disclosure';
     if (!frame || frame.closed || approvals.has(frame)) {
@@ -539,7 +533,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     }
     if (byteLength(preview) > (disclosure ? 128 * 1024 : REVIEW_LIMIT)) return false;
     const decision = Promise.withResolvers<boolean>();
-    const proposal: RequestReview = { ...request, decision, reviewer: null, key };
+    const proposal: RequestReview = { ...request, decision, reviewer: null };
     const cmd = disclosure ? 'ai-review-disclosure' : 'ai-review-tool';
     approvals.set(frame, proposal);
     const retired = frame.onClose(() => decision.resolve(false));
@@ -710,7 +704,6 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     return snapshot;
   }
   const boundary: AiBoundary = {
-    checkLocalToolFile: context.checkLocalToolFile,
     *prepareLegacy(owner, backend, messages, options = {}) {
       let project = options.project ?? false;
       const check = () => {
@@ -728,69 +721,77 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
       });
       const scope = context.scope(backend, project, false);
       const prepared = yield* context.prepare(S.listOf(inputs), S.NIL, scope, backend,
-        (source, historical) => snapshotSource(source, historical || options.historical === true), check,
-        (recipient, files) => boundary.reviewLegacy(owner, 'ai-disclosure', fileDisclosurePreview(recipient, files), options));
+        (source, historical) => snapshotSource(source, historical), check,
+        (recipient, files) => reviewFor(owner?.frame ?? null, { kind: 'ai-disclosure', preview: fileDisclosurePreview(recipient, files) }, options.progress, 60_000));
       const envelope = { requestId: ++requestId, messageCount: prepared.messages.length,
-        toolCount: options.toolCount ?? 0, sourceIds: prepared.sourceIds };
+        toolCount: 0, sourceIds: prepared.sourceIds };
       yield* context.transportBefore(scope, 'send', envelope, check);
       prepared.recheck();
       return { ...prepared, scope, envelope };
     },
-    *reviewLegacy(owner, kind, preview, options = {}) {
-      options.check?.();
-      const frame = owner?.frame ?? null;
-      const yes = yield* reviewFor(frame, { kind, preview }, options.progress, 60_000, options.key);
-      options.check?.();
-      return yes && !frame?.closed;
-    },
-    *dispatchLegacyCode(owner, scope, name, code, proc, options = {}) {
-      const check = () => {
-        options.check?.();
-        if (L.get('ai-allow-model-scheme') !== true || !owner?.frame || owner.frame.closed)
-          throw error('Model-supplied Scheme is disabled or the initiating editor frame closed');
-      };
-      check();
-      const run = Object.assign(() => { throw error('Legacy Scheme tool needs an AI job'); }, {
-        *gen([args]: SchemeValue[]): SchemeGen { return yield* S.applyG(proc, [args]); },
-      });
-      const tool = tools.make(name, 'Run model-supplied Scheme with your editor permissions. It may change the image, edit files, or make network requests.',
-        { type: 'object', properties: { code: { type: 'string' } }, required: ['code'], additionalProperties: false },
-        intern('execute'), run, args => {
-          if (args.code !== code) throw error('Model-supplied Scheme arguments changed before review');
-          return undefined;
-        });
-      const resolver = () => S.listOf([intern('ask'), 'Run model-supplied Scheme only if you trust all the displayed code']);
-      const answer = yield* tools.dispatch(false, S.listOf([tool]), false, resolver, false, {
-        id: options.id ?? 'pi-code', name, args: { code }, version: tool, scope, check,
-        approve: preview => boundary.reviewLegacy(owner, 'ai-tool', preview, options),
-        *recordApproval(decision) {
-          const fields = readFields(decision, 'AI tool decision');
-          server.log.info('ai', { event: 'legacy Scheme tool review', name, allowed: fields.get('decision') === intern('allow') });
-          return true;
-        },
-      });
-      const result = readFields(answer, 'AI tool result');
-      if (result.get('outcome') !== intern('ok')) return { text: String(result.get('reason') || 'Tool did not run'), error: true };
-      const value = result.get('value');
-      return { text: typeof value === 'string' ? value : S.write(value), error: false };
-    },
     *finishLegacy(prepared, reason, check = () => {}) {
       yield* context.transportAfter(prepared.scope, 'send', prepared.envelope, reason, check);
-    },
-    hasLegacyReview(owner, key) {
-      const frame = owner?.frame;
-      return !!frame && !frame.closed && approvals.get(frame)?.key === key;
-    },
-    denyLegacy(owner, key) {
-      const frame = owner?.frame, request = frame && approvals.get(frame);
-      if (!frame || frame.closed || request?.key !== key) return false;
-      request.decision.resolve(false);
-      if (request.reviewer?.ask) request.reviewer.interrupt(new S.SchemeError('quit', 'AI approval withdrawn', []));
-      return true;
     },
   };
   D('ai-region', 'buffer start end', 'Snapshot a live BUFFER at one-based offsets [START, END).', ([buf, from, to]) =>
     region(Ed.toBuffer(buf), S.num(from, 'ai-region'), S.num(to, 'ai-region')));
+  // Keep the same bounded JSON representation as live calls, including null,
+  // empty objects and arrays. Decoding data never issues a dispatchable call.
+  D('%ai-read-tool-fence', 'text arguments?', 'Decode a recorded JSON fence as tool data.', ([value, args]) => {
+    const raw = S.str(value, 'tool fence').trim();
+    if (raw.length > MAX_PROMPT_BYTES || !raw.startsWith('```json\n') || !raw.endsWith('\n```'))
+      throw error('microagent: expected a fenced JSON value');
+    try {
+      const json = copyJson(JSON.parse(raw.slice(8, -4)));
+      if (args && (!json || typeof json !== 'object' || Array.isArray(json))) throw error('Expected object');
+      return toolJsonScheme(S, json, !!args);
+    } catch { throw error('microagent: invalid or oversized tool JSON'); }
+  });
+  D('%ai-tool-fence', 'value arguments?', 'Encode a call or result as a non-executable JSON fence.', ([value, args]) =>
+    '```json\n' + JSON.stringify(toolSchemeJson(S, value, args ? 'arguments' : 'value')) + '\n```');
+  D('ai-pi-backend', 'name profile models file-rules', 'Construct a backend with the same Pi account and fixed endpoint as PROFILE.', ([name, profile, names, rules]) => {
+    const account = models.backendNamed(profile, 'ai-pi-backend');
+    const id = models.provider.piProfile(account);
+    if (!id) throw error('Select a configured Pi profile');
+    if (!S.isList(rules) || !S.isList(names)) throw error('Expected lists of model names and file rules');
+    return models.provider.piBackend(S.str(name, 'ai-pi-backend'), id, S.arr(names).map((m: SchemeValue) => S.str(m, 'ai-pi-backend')), rules, account.endpoint);
+  });
+  D('ai-prompt-message', 'role prompt backend', 'Make a recipient-bound message from explicit text or a live buffer region. Files always retain their disclosure checks.', ([role, value, backend]) => {
+    const b = models.backendNamed(backend, 'ai-prompt-message'), snap = snapshots.get(value);
+    // A Pi profile without project grants may ask to share only the
+    // foreground prompt. File rules and additional context remain scoped.
+    if (snap?.file && (snap.buffer !== Ed.E.current || !models.provider.piProfile(b) || b.fileRules !== S.NIL))
+      return message(role, snap.text, value);
+    const text = snap ? snap.text : S.str(value, 'ai-prompt-message');
+    const source = context.promptSource(b, textName(role, 'ai-prompt-message'), text, () => {
+      if (snap && !snapshotSource(value)?.valid) throw error('Prompt changed or was closed');
+    }, snap?.file);
+    return message(role, text, source);
+  });
+  D('%ai-recipient', 'backend model', 'The effective model and recipient, without credentials or URL query.', ([backend, model]) => {
+    const b = models.backendNamed(backend, 'Microagent');
+    const selected = models.resolve(b, undefined, model instanceof S.Sym ? model.name : model);
+    return `${b.name} · ${selected.model ?? selected.tier} · ${server.recipient(b.endpoint) ?? 'unknown endpoint'}`;
+  });
+  server.defineCommand('microagent-info', () => ({ value: L.call('microagent--info', []) }));
+  D('%ai-announce', 'text', 'Report the recipient immediately to the requesting frame.', ([text]) => {
+    const frame = threads.current?.frame;
+    if (frame && !frame.closed) frame.client.send({ t: 'msg', frame: frame.id, level: 'info', text: S.str(text, 'ai-announce') });
+    return S.UNSPEC;
+  });
+  D('%ai-note-project', 'backend snapshot', 'Find the configured project for a remote file.', ([backend, source]) => {
+    const b = models.backendNamed(backend, 'microagent'), file = snapshots.get(source)?.identity?.file;
+    return file && !isLoopback(b.endpoint) ? context.legacyProject(b, file) : false;
+  });
+  D('%ai-note-commit', 'snapshot text plain?', 'Insert one finished turn at an unchanged snapshot and remember plain replies.', ([source, text, plain]) => {
+    const snap = snapshots.get(source);
+    if (!snap || snap.start !== snap.end) throw error('Expected an insertion point snapshot');
+    checkTarget(snap);
+    const inserted = S.str(text, 'microagent');
+    Ed.replaceText(snap.buffer, snap.start, snap.end, inserted);
+    if (plain) Ed.setTextProperty(snap.buffer, snap.start + 2, snap.start + inserted.length, 'ai-role', intern('assistant'), false);
+    return S.UNSPEC;
+  });
   const inline = installAiInline(server, { D, start, complete, region,
     *collect(stream, ghost) {
       if (!(stream instanceof Stream)) throw error('Inline completion needs a stream');
@@ -897,7 +898,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     submit(session, text, backend, opts));
   const selectedChat = () => {
     const session = chat.sessionAt(Ed.E.current);
-    if (session === false) throw error('Open a session first with M-x ai-chat');
+    if (session === false) throw error('Open a transcript first with M-x ai-chat-new-log');
     return session;
   };
   D('%ai-chat-send-ready', '', 'Check the chat and its external process capability before reading a prompt.', () => {
@@ -912,7 +913,6 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     if (!external?.submit(session, input, typed)) submit(session, input, L.call('%current-backend', []), S.NIL, typed);
     return S.UNSPEC;
   });
-  L.defvar('ai-allow-model-scheme', false, 'DANGEROUS: advertise model-supplied Scheme tools and allow them only after live full-code review.');
   D('%ai-interactive-message', 'text', 'Make a user message with typed provenance only after this command read the exact text from the editor.', ([text]) => {
     const value = S.str(text, '%ai-interactive-message'), input = message(intern('user'), value);
     return threads.current?.takePromptedText(value) ? sessions.markTyped(input, value) : input;
@@ -929,7 +929,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
   });
   blocking('%ai-chat-close-session', '', 'Close the session of the current chat view without deleting its history.', function* () {
     const session = chat.sessionAt(Ed.E.current);
-    if (session === false) throw error('Open a session first with M-x ai-chat');
+    if (session === false) throw error('Open a transcript first with M-x ai-chat-new-log');
     return yield* S.applyG(L.toFn(intern('ai-session-close!')), [session]);
   });
   function* takeApproval(kind: 'ai-disclosure' | 'ai-tool'): Gen<boolean> {

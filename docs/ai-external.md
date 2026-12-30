@@ -19,7 +19,7 @@ for a peer you've configured to stay local.
         review-external-tool)))
 ```
 
-1. `M-x ai-chat` opens a log-backed chat; `M-x ai-chat-open` reopens an existing
+1. `M-x ai-chat-new-log` opens a log-backed chat; `M-x ai-chat-open` reopens an existing
    one. In that view, run `M-x ai-chat-use-external`, then `M-x ai-chat-send`.
 2. Run `M-x ai-review-tool` from the initiating frame. Review the executable,
    literal arguments, directory, declared recipient and empty inherited

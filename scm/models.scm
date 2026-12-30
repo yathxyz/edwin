@@ -16,7 +16,7 @@
 ;; credential); no form binds one, so Scheme sends a key nowhere the configuration did not name.
 ;;
 ;; gptel-request streams into a buffer or to a callback as an owner-side job.
-;; gptel-send, gptel-abort and model-usage are in gptel.scm.
+;; Microagent commands are in microagent-commands.scm.
 
 (define (gptel-backend-info . backend)
   "An alist describing BACKEND (default the current one): name kind url origin credential models tiers usable."
@@ -44,7 +44,7 @@
     alist))
 
 ;; The conditions of this layer: credential-origin (R14.4) and cancelled (a request stopped by cancel or
-;; gptel-abort), both errors, with the predicates credential-origin? and cancelled?.
+;; interrupt), both errors, with the predicates credential-origin? and cancelled?.
 (define-condition-type credential-origin error)
 (define-condition-type cancelled error)
 
@@ -57,9 +57,6 @@ with the first nonempty answer text), :stream (lambda (text) ...)
 (the cumulative text as it arrives), :callback (lambda (result) ...) (the result alist when done, or #f on
 error, with the condition as the second argument). Without :buffer, :stream or :callback it waits for the
 answer and returns the result alist. Otherwise it returns the owner-side producer."
-  (gptel--request prompt keys #f))
-
-(define (gptel--request prompt keys finish-in-buffer)
   (let* ((backend (or (gptel--plist-get keys ':backend) (%current-backend)))
          (request (gptel--request-alist prompt keys))
          (buffer (gptel--plist-get keys ':buffer))
@@ -72,18 +69,14 @@ answer and returns the result alist. Otherwise it returns the owner-side produce
         (let* ((buf (and buffer (if (bufferp buffer) buffer (get-buffer-create buffer))))
                (marker (and buf (with-current-buffer buf
                                   (copy-marker (if position (if (number? position) position (marker-position position)) (point)) #t))))
-               (inserted 0)
-               (inserted-text ""))
+               (inserted 0))
           (define (on-text text)
             (when on-stream (on-stream text))
             (when (and marker (> (string-length text) inserted))
               (let ((delta (substring text inserted (string-length text))))
                 (%ai-destination-write marker (if (= inserted 0) (string-append separator delta) delta)))
-              (set! inserted (string-length text))
-              (when finish-in-buffer (set! inserted-text text))))
+              (set! inserted (string-length text))))
           (define (finish result condition)
-            (when (and marker finish-in-buffer (> inserted 0))
-              (finish-in-buffer marker inserted-text condition))
             (when callback (callback result condition)))
           (%model-stream backend request on-text
                          (lambda (result) (finish result #f))

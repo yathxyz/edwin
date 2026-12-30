@@ -77,7 +77,7 @@
   :tools '("read_buffer" "list_buffers" "grep" "insert_text" "write_file" "remember"))
 
 ;;; Commands.  The host keeps the request: keys, endpoints, the stream, its review and its cancellation.
-;;; Native Edwin and attached frames replace gptel-send and gptel-abort with edwind's (gptel.scm).
+;;; Native Edwin and attached frames replace gptel-send and gptel-abort with edwind's (microagent-commands.scm).
 
 (define-command (gptel-send)
   "Send the chat up to point (in a gptel buffer) or the region / text before point (elsewhere) and insert the answer."

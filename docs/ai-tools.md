@@ -12,8 +12,8 @@ The tool driver uses the shared gptel preset catalog (`ai-agent-preset` selects
 one; default `assistant`). This assistant advertises only scoped
 `list_buffers`, `read_buffer`, `edit_buffer`, and `insert_text`, not the legacy
 assistant's whole-store access or automatic memory. The `default`, `quick-lookup`
-and `complex` presets retain their tier and sampling options. Existing gptel and
-pi commands, file formats, and keys still work on their own paths.
+and `complex` presets retain their tier and sampling options. For editable Markdown turns, attach tools to a
+[Microagent preset](microagent.md).
 
 ## Paste a tool into `M-x scheme-repl`
 
@@ -55,14 +55,9 @@ model reply pasted into Scheme. A resolver returns `(allow)`, `(ask reason)`, or
 resolver says `allow`. A trusted tool's optional preparation callback must only
 prepare a preview and target recheck, not perform the effect.
 
-**Dangerous opt-in:** `ai-allow-model-scheme` is `#f` by default. When set to
-`#t` in your user configuration, legacy pi can offer `eval_scheme` and
-`image_define`, and browser GPTel can offer `eval_scheme`. The code runs
-with the editor's permissions. It can change your editor, write files, or
-send data over the network. `image_define` can persist changes across
-restarts. Turning the setting on does not approve a call: read the complete
-code in the review and decline if you do not trust it. No tool runs when the
-full review does not fit the review budget.
+The standalone browser artifact has a separate `ai-allow-model-scheme`
+setting. Microagent never advertises an evaluator by default. Register
+only tools whose code and scope you trust.
 
 ## Enable second-brain explicitly
 

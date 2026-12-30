@@ -40,9 +40,6 @@ Ed.hooks.beforeUserInit = () => L.evalText(`(begin
   (set! require-final-newline #t))`);
 if (!globalThis.EdBootAttach) {
   N.load('native/babel');
-  // ai.ts is loaded above; its test-facing export object does not type individual members.
-  const installAiCommands = globalThis.EdAI.installStandaloneCommands as () => void;
-  installAiCommands();
   Ed.boot({ deferUserInit: true, deferScratchMode: true });
   for (const f of LATE) N.load(f);
   Ed.loadDeferredConfig();

@@ -12,11 +12,12 @@ attached to edwind instead uses the daemon as its editor owner.
 | --- | --- |
 | `server/ai.mts`, `server/ai-context.mts`, `server/ai-tools.mts` | Shared jobs, provenance, disclosure and narrow tool dispatch. |
 | `server/ai-session.mts`, `server/ai-chat.mts`, `server/ai-inline.mts` | Shared transcript, approval decisions, and completion controller. |
-| `server/ai-models.mts`, `server/ai-provider-chat.mts` | Same catalog, origin-bound credentials, and HTTP provider rounds on both owners. |
+| `server/ai-models.mts`, `server/pi-provider.mts` | Same catalog, origin-bound credentials, and HTTP provider rounds on both owners. |
 | `server/ai-daemon.mts`, `native/js/ai-runtime.mts` | Owner-specific frame I/O, cooperative evaluation, and file identity. Native V8 loads the shared modules in process and uses native HTTP(S); edwind uses its journal and frame protocol. |
 | `src/ai.ts`, `src/sync.ts` | Shared editor commands, review windows and ghosts. The browser-only GPTel adapter and published artifact continue to have their own capabilities and key storage. |
 | `server/ai-external.mts`, `server/ai-acp-protocol.mts` | Shared external ACP driver, protocol, and review flow. The native owner connects directly to the pinned child; attached desktops relay its stdio. |
-| `native/js/pi-runtime.mts`, `server/agent.mts` | The standalone and daemon Markdown pi runtimes, respectively. `agent-sessions` is a separate hub transcript and steering surface. |
+| `scm/microagent-commands.scm`, `scm/microagent.scm`, `scm/ai-agent.scm` | Keys, conversation, reply filters and the bounded local tool loop. |
+| `native/js/pi-provider.mts`, `server/pi-worker.mts` | Private pipes between standalone V8 and the same Pi AI SDK adapter used in edwind. |
 
 ## 2. Building blocks
 
@@ -389,19 +390,20 @@ Never auto-evaluate a proposal or replay it in the editor image. If the user wan
 arbitrary Scheme, save the proposal as text for review and load it as user code.
 
 Check outbound messages, attachments, tool results and agent prompts against the
-actual recipient, including fallback and redirects. Remote default: typed prompt
-text only. Excerpts, filenames, selections and derived text need matching backend
-and project rules. Local-only endpoints allow scoped excerpts. Secret exclusions
+actual recipient, including fallback and redirects. Explicit scratch prompts go to the displayed recipient. A Pi profile
+without file rules can submit the current file prompt for one-time review.
+The user sees the exact messages. Additional file sources and derived text
+need matching backend and project rules. Local-only endpoints allow scoped excerpts. Secret exclusions
 and deny rules win everywhere. Preserve sources on derived text and memory
 results; unknown origin is not public. Show recipient and sources before granting
 a send. Log decisions and source IDs, never credentials; protect transcripts.
 Edwin cannot promise what a service retains or forwards.
 For example, allow `src/**` in one project but deny `src/private/**`; bind those
 rules to the backend's endpoint as well as its name.
-Native GPTel, attached GPTel and pi, and the single-round API use the editor
-owner's context policy and backend credential handles. Remote file sends
-need `M-x ai-review-disclosure` on the initiating frame. Plain chat and remote
-pi do not send saved history. Browser-only GPTel shows a separate send review.
+Microagent and the single-round API use the editor owner's context policy.
+Remote file sends need `M-x ai-review-disclosure` on the initiating frame.
+An explicit scratch turn authorizes its own text at the displayed recipient.
+Browser-only GPTel shows a separate send review.
 External agent turns do not carry file or tool capabilities; an explicit
 export includes only messages actually entered at an interactive chat prompt.
 
@@ -427,9 +429,8 @@ export includes only messages actually entered at an interactive chat prompt.
    its current loop while migrating provider formats one at a time. Keep the
    artifact sampling tool bridge where the host owns rounds; don't advertise it
    as supporting a Scheme-driven tool loop unless it can expose single rounds.
-3. Add context, disclosure rules, and the append-only session, with an importer
-   for daemon pi logs. Keep pi's commands and original files.
-   Ship a plain chat on the new path before moving tool-enabled presets.
+3. Reconstruct Microagent history from the buffer. Leave existing saved
+   sessions untouched.
 4. Ship the sole dispatcher, approval, and the Scheme loop; move local tools and
    compatible presets across together. Then add child sessions, versioned
    procedures and the second-brain example. Keep old-format transcripts readable.

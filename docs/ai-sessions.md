@@ -1,13 +1,13 @@
 # Plain chat, context and sessions in Scheme
 
-In `edwin`, `edwin -g`, or an attached frame, `M-x ai-chat` opens a read-only
+In `edwin`, `edwin -g`, or an attached frame, `M-x ai-chat-new-log` opens a read-only
 transcript. `M-x ai-chat-send` asks for the next message; it uses the editor
-owner's current GPTel backend but no preset or tools. Standalone Edwin keeps
-the log and runs the request in process; attached frames use edwind. `M-x list-jobs`
+owner's current chat backend but no preset or tools. Standalone Edwin keeps
+the log locally. Attached frames use edwind. `M-x list-jobs`
 shows the turn (`c` cancels). `M-x ai-chat-open`
 reopens an existing transcript. Killing the view does not cancel the turn;
 `M-x ai-chat-close-session` cancels active and queued turns and retains the log.
-These commands do not replace gptel or pi.
+For editable conversations use [Microagent](microagent.md) directly in the buffer.
 `M-x ai-chat-export` opens an editable Markdown copy of the finalized history
 in the current transcript. Use `M-x write-file` to save it as a `.md` file.
 This export is local and never sends anything to a model.
@@ -78,11 +78,9 @@ exclusions win. When notified, run `M-x ai-review-disclosure` on the initiating
 frame. Read the endpoint and paths, then type `yes` or decline. Changing or
 closing the source while reviewing invalidates the approval. A redirect to a
 different endpoint is not followed. No message provenance is encoded as model
-input. Standalone and attached `gptel-send` and `pi-send` use this check for
-buffer input. Remote pi does not replay saved messages or tool results.
-Loopback pi may reuse live tool history only while
-its file sources still pass policy. Tool history loaded from disk has no live
-file grants and is not resent.
+input. Microagent uses this check for files. In scratch the explicit prompt
+is scoped to the displayed backend and the exact message text. Recorded
+tool history requires a loopback backend.
 
 `ai-before-request-hook` chains message replacements (`#f` keeps them).
 `ai-transport-before-hook` can veto a send with `(deny reason)`;
@@ -92,12 +90,3 @@ direction and redacted envelope, not text, filenames or credentials.
 a summary; `ai-session-start-hook` and `ai-session-end-hook` observe lifecycle.
 `ai-turn-end-hook` is consulted only when a custom driver calls `ai-turn-next`;
 plain chat never continues on its own.
-
-## Bring over a saved pi chat
-
-Run `M-x ai-chat-import-pi` and enter the saved pi session name. Standalone
-reads the `pi/` directory under its state directory; attached frames read the
-daemon owner's `pi/` directory. The importer uses finished conversation text,
-not tool traffic, provider metadata, or incomplete replies. It opens a new
-session with local-only provenance and leaves the original log unchanged.
-Imported turns do not count as newly typed prompts.

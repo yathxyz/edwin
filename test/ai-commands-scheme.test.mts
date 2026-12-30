@@ -60,25 +60,25 @@ function show(f: Frame, name: string, text: string, pt: number) {
 }
 
 for (const mode of ['direct', 'gen'] as const) {
-  test(`ai-chat needs an owner before it asks for a topic, and says which is missing (${mode})`, async () => {
+  test(`ai-chat-new-log needs an owner before it asks for a topic, and says which is missing (${mode})`, async () => {
     const f = pageFrame(mode), { Ed, E } = f;
-    Ed.feedKey('<cmd:ai-chat>', true); await f.settle();
+    Ed.feedKey('<cmd:ai-chat-new-log>', true); await f.settle();
     assert.match(String(E.echo), /Plain AI chat is unavailable in this view/);
     assert.equal(E.mini ?? null, null, 'no topic was asked');
     const sync = Ed.sync, started = sync.started, state = sync.state;
     sync.started = true; sync.state = 'offline';
     try {
-      Ed.feedKey('<cmd:ai-chat>', true); await f.settle();
+      Ed.feedKey('<cmd:ai-chat-new-log>', true); await f.settle();
       assert.match(String(E.echo), /attached editor is disconnected/);
       assert.equal(E.mini ?? null, null);
     } finally { sync.started = started; sync.state = state; }
   });
 
-  test(`ai-chat opens the new view in the window it started from, and leaves a window chosen meanwhile alone (${mode})`, async () => {
+  test(`ai-chat-new-log opens the new view in the window it started from, and leaves a window chosen meanwhile alone (${mode})`, async () => {
     const f = pageFrame(mode), { Ed, E } = f;
     let open = Promise.resolve();
     const chats = fakeChats(Ed, () => open);
-    Ed.feedKey('<cmd:ai-chat>', true); await f.until(() => /AI chat topic: /.test(f.prompt()), 'the topic prompt');
+    Ed.feedKey('<cmd:ai-chat-new-log>', true); await f.until(() => /AI chat topic: /.test(f.prompt()), 'the topic prompt');
     await f.type('first\n');
     await f.until(() => E.current.name === '*AI Chat 1: first*', 'the new view');
     assert.equal(E.sel.buffer, E.current);
@@ -87,7 +87,7 @@ for (const mode of ['direct', 'gen'] as const) {
     const gate = Promise.withResolvers<void>(); open = gate.promise;
     const scratch = Ed.getBufferCreate('*elsewhere*');
     Ed.setWindowBuffer(scratch); E.current = scratch;
-    Ed.feedKey('<cmd:ai-chat>', true); await f.until(() => /AI chat topic: /.test(f.prompt()), 'the topic prompt');
+    Ed.feedKey('<cmd:ai-chat-new-log>', true); await f.until(() => /AI chat topic: /.test(f.prompt()), 'the topic prompt');
     // The command waits on the owner: the editor is not idle, so wait on time alone.
     for (const k of [...'second', 'RET']) Ed.feedKey(k, true, undefined, true);
     for (let i = 0; i < 200 && chats.calls.length < 2; i++) await new Promise(r => setTimeout(r, 5));
@@ -156,23 +156,11 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.match(String(E.echo), /Open an AI chat view before exporting it/);
   });
 
-  test(`ai-chat-import-pi asks for the saved name and shows the import (${mode})`, async () => {
-    const f = pageFrame(mode), { Ed, E } = f, chats = fakeChats(Ed);
-    Ed.feedKey('<cmd:ai-chat-import-pi>', true); await f.until(() => /Saved pi session name: /.test(f.prompt()), 'the name prompt');
-    await f.type('archive\n');
-    await f.until(() => E.current.name === '*AI Chat 1: pi archive*', 'the import');
-    assert.deepEqual(chats.calls.at(-1), ['ai-chat-import-pi-view', 'archive']);
-    Ed.feedKey('<cmd:ai-chat-import-pi>', true); await f.until(() => /Saved pi session name: /.test(f.prompt()), 'the name prompt');
-    await f.type('missing\n');
-    assert.match(String(E.echo), /No saved pi session named that/);
-  });
-
-  test(`a chat topic or pi name over 256 units is refused before the owner is asked (${mode})`, async () => {
+  test(`a chat topic over 256 units is refused before the owner is asked (${mode})`, async () => {
     const f = pageFrame(mode), { Ed, L } = f, chats = fakeChats(Ed), run = schemeRunner(Ed, L);
-    await assert.rejects(run(`(ai-chat (make-string 257 #\\a))`), /1 to 256/);
-    await assert.rejects(run(`(ai-chat-import-pi (make-string 257 #\\a))`), /1 to 256/);
+    await assert.rejects(run(`(ai-chat-new-log (make-string 257 #\\a))`), /1 to 256/);
     assert.deepEqual(chats.calls, []);
-    await run(`(ai-chat (make-string 256 #\\a))`);
+    await run(`(ai-chat-new-log (make-string 256 #\\a))`);
     assert.equal(chats.calls.length, 1);
   });
 
@@ -399,7 +387,7 @@ for (const mode of ['direct', 'gen'] as const) {
 
   test(`the browser gptel commands run in the frame (${mode})`, async () => {
     const f = pageFrame(mode), { L } = f;
-    for (const name of ['gptel-send', 'gptel-abort', 'gptel-rewrite', 'gptel', 'ai-chat', 'ai-chat-open'])
+    for (const name of ['gptel-send', 'gptel-abort', 'gptel-rewrite', 'gptel', 'ai-chat-new-log', 'ai-chat-open'])
       assert.equal(L.evalText(`(command-where '${name})`).name, 'frame', name);
   });
 }

@@ -1687,6 +1687,8 @@ interface EdHooks {
     open(id: string): EdBuffer | Promise<EdBuffer>;
     origin(url: string): string | null;
   };
+  piLogin?: (connected: (choice: string) => void) => Promise<void>;
+  cancelPiLogin?: () => boolean;
   localAi?: {
     call(cmd: string, args: unknown[], buffer?: EdBuffer): Promise<{ value?: unknown; error?: { report: string } }>;
     buffer(id: string): EdBuffer | null;
@@ -2122,6 +2124,7 @@ interface EdApi {
   keyTurnSlice(thread: SchemeThreadState): (waits: boolean) => void;
   endKeyTurn(thread: SchemeThreadState): void;
   /* the minibuffer */
+  readSecret(prompt: string): Promise<string>;
   readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts): Promise<string>;
   exitMini(inputOnly?: boolean): void;
   abortMini(): void;

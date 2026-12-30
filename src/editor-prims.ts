@@ -4636,7 +4636,7 @@ let deferredConfig: string[] | undefined;
 const bootErrors: string[] = Ed.bootErrors = [];
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');
-const markdownLibraries = ['notes-syntax', 'address', 'outline-headings', 'outline-folds', 'outline-edit', 'brain', 'babel', 'pi'];
+const markdownLibraries = ['notes-syntax', 'address', 'outline-headings', 'outline-folds', 'outline-edit', 'brain', 'babel'];
 let markdownLoadStarted = false;
 function ensureMarkdown(mode: string) {
   if (markdownLoadStarted) return;

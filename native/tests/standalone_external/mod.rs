@@ -1,7 +1,6 @@
-use super::{read, workdir, Provider, Pty};
+use super::{read, workdir, Pty};
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::Path;
 
 fn save_init(home: &Path, text: String) {
@@ -53,7 +52,7 @@ fn standalone_external_acp_reviews_literal_launch_permission_export_and_stdin() 
     };
     let mut t = Pty::spawn(&home, &["-nw"], &[]);
     t.ready().resize(122, 49);
-    t.keys_until("\x1bxai-chat\r", b"AI chat topic:");
+    t.keys_until("\x1bxai-chat-new-log\r", b"AI chat topic:");
     t.keys("External fixture\r");
     t.keys_until("\x1bxexternal-history-fixture\r", b"untyped-fixture-ready");
     t.keys_until("\x1bxai-chat-use-external\r", b"External AI selected");
@@ -105,87 +104,6 @@ fn standalone_external_acp_reviews_literal_launch_permission_export_and_stdin() 
     t.keys_until("\x1bxai-review-tool\r", b"Type yes to start this local process once:");
     t.keys_until("yes\r", b"program-fixture-result");
     assert_eq!(read(program_home.join("program-input")), "stdin $WORD\nsecond line");
-    t.keys("\x18\x03");
-    assert_eq!(t.exit(), 0);
-}
-
-#[test]
-fn standalone_legacy_pi_note_steers_reviewed_custom_tool_and_imports_only_text() {
-    let provider = Provider::start("standalone-legacy-pi", false);
-    let home = &provider.home;
-    let init = read(home.join("config/edwin/init.scm"));
-    save_init(home, init + r#"
-(define-pi-tool 'pi_fixture "A reviewed fixture tool." '((literal string "Exact argument"))
-  (lambda (args) (string-append "ran: " (assq-ref args 'literal))))
-(define-command (pi-session-fixture)
-  (interactive) (:where 'server)
-  (message "Pi saved messages: ~a" (assq-ref (%pi-session-info (pi--session (current-buffer))) 'messages))
-  #f)
-"#);
-    let notes = home.join("pi");
-    fs::create_dir_all(&notes).unwrap();
-    fs::write(notes.join("chat.md"), "## You\n\nRun the legacy Pi fixture").unwrap();
-    let state = home.join("state/edwin/pi");
-    fs::create_dir_all(&state).unwrap();
-    let saved_note = state.join("pi-chat.json");
-    fs::write(&saved_note, json!({"backend":"openai", "tier":"default", "messages":[
-        {"role":"user", "content":"earlier pi user"}, {"role":"assistant", "content":"earlier pi reply"}
-    ]}).to_string()).unwrap();
-    fs::write(state.join("archive.json"), json!({"messages":[
-        {"role":"user", "content":[{"type":"text", "text":"imported-user-marker"}, {"type":"image","data":"private-image"}]},
-        {"role":"assistant", "stopReason":"toolUse", "content":[{"type":"text", "text":"imported-reply-marker"}, {"type":"toolCall","name":"private-tool-marker"}]},
-        {"role":"toolResult", "content":"private-result-marker"},
-        {"role":"assistant", "stopReason":"aborted", "content":"partial-private-marker"}
-    ]}).to_string()).unwrap();
-    symlink(state.join("archive.json"), state.join("symlink.json")).unwrap();
-    let hard_target = home.join("hard-target.json");
-    fs::write(&hard_target, json!({"messages":[{"role":"user", "content":"hardlink-private-marker"}]}).to_string()).unwrap();
-    fs::hard_link(hard_target, state.join("hardlink.json")).unwrap();
-
-    let mut t = provider.editor(&["-nw", "pi/chat.md"]);
-    t.ready().resize(106, 44);
-    t.keys_until("\x03\r", b"M-x ai-review-tool");
-    let requests = provider.requests();
-    assert_eq!(requests.len(), 1);
-    let messages = requests[0]["body"]["messages"].as_array().unwrap();
-    assert_eq!(messages[messages.len()-3]["content"], "earlier pi user");
-    assert_eq!(messages[messages.len()-2]["content"], "earlier pi reply");
-    assert_eq!(messages.last().unwrap()["content"], "\nRun the legacy Pi fixture");
-    t.keys_until("\x1bxpi-steer\r", b"Steer pi:");
-    t.keys_until("Steered Pi text\r", b"steer: Steered Pi text");
-    let from = t.out.len();
-    t.keys_until("\x03\r", b"Approve this exact AI operation?");
-    t.wait_for(from, b"reviewed Pi argument");
-    assert_eq!(provider.requests().len(), 1, "custom tool ran before approval");
-    t.keys_until("yes\r", b"Tool round completed.");
-    let requests = provider.wait_for_requests(&mut t, 2);
-    let messages = requests[1]["body"]["messages"].as_array().unwrap();
-    assert_eq!(messages[messages.len()-2]["content"], "ran: reviewed Pi argument");
-    assert_eq!(messages.last().unwrap()["content"], "Steered Pi text");
-    t.wait_until("Pi saved the completed turn", |_| read(&saved_note).contains("Tool round completed.").then_some(()));
-    t.keys_until("\x18\x13", b"Wrote");
-    t.keys("\x18\x03");
-    assert_eq!(t.exit(), 0);
-
-    let mut t = provider.editor(&["-nw", "pi/chat.md"]);
-    t.ready().resize(106, 44);
-    t.keys_until("\x1bxpi-session-fixture\r", b"Pi saved messages: 5");
-    t.keys_until("\x1bxpi-forget\r", b"pi: forgot pi-chat");
-    assert!(!saved_note.exists(), "forget left the saved conversation");
-    assert!(read(notes.join("chat.md")).contains("Tool round completed."), "forget changed the note");
-    for link in ["symlink", "hardlink"] {
-        t.keys_until("\x1bxai-chat-import-pi\r", b"Saved pi session name:");
-        t.keys_until(&format!("{link}\r"), b"Cannot import that saved pi log");
-    }
-    t.keys_until("\x1bxai-chat-import-pi\r", b"Saved pi session name:");
-    let from = t.out.len();
-    t.keys("archive\r");
-    t.wait_for(from, b"imported-user-marker");
-    t.wait_for(from, b"imported-reply-marker");
-    let screen = String::from_utf8_lossy(&t.out[from..]);
-    for private in ["private-image", "private-tool-marker", "private-result-marker", "partial-private-marker", "hardlink-private-marker"] {
-        assert!(!screen.contains(private));
-    }
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }

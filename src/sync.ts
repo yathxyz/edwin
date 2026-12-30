@@ -2367,6 +2367,36 @@ function replayForms(msg: SyncImageMsg, forms: string[]) {
 /* ---------- server commands and evaluation (R4.27, R4.15) ---------- */
 const threadKeys = new Map([['threads-interrupt', 'i'], ['threads-visit', 'RET'], ['threads-debug', 'd'],
   ['threads-next-page', ']'], ['threads-previous-page', '[']]);
+// A frame-local scratch buffer has no corresponding daemon buffer. Send
+// projected data, never a Scheme expression or the surrounding manuscript.
+const scratchRequests = new WeakMap<EdBuffer, string>();
+function scratchSend(b: EdBuffer, start: number, end: number) {
+  if (b.file || b.readOnly || b.directory) return signal('user-error', 'Send from an editable scratch buffer or an attached file');
+  if (scratchRequests.has(b)) return signal('user-error', 'Microagent is already running here');
+  const [format, entries] = L.call('%ai-note-regions', [(b.restriction?.s ?? 0) + 1,
+    (b.restriction?.e ?? b.rope.length) + 1, end + 1, start + 1]) as [SchemeSym, SchemeValue];
+  const blocks = L.arr(entries) as [SchemeSym, number, number, number, SchemeValue][];
+  const parts = blocks.map(([role, lo, hi, , attrs]) =>
+    [role.name, b.rope.slice(lo - 1, hi - 1), Object.fromEntries((L.arr(attrs) as SchemePair[]).map(pair => [(pair.car as SchemeSym).name, pair.cdr]))]);
+  const at = blocks[blocks.length - 1][3] - 1, ver = b.ver, frame = E.frame, rid = newRid();
+  scratchRequests.set(b, rid);
+  void call({ cmd: 'ai-chat', args: [format.name, parts, b.mode === 'microagent-mode'], buf: null, ctx: {}, frame, rid }).then(r => {
+    if (scratchRequests.get(b) !== rid || (frame && !E.frames.includes(frame))) return;
+    if (r.error) throw new Error(r.error.report || r.error.condition);
+    if (r.msg) Ed.message(r.msg);
+    if (!Ed.bufferLive(b) || b.ver !== ver || b.file || b.readOnly) throw new Error('Buffer changed. Reply discarded.');
+    const result = L.readAll(String(r.value))[0];
+    const answer = Array.isArray(result) ? result[0] : result;
+    if (Array.isArray(result)) Ed.setLocal(b, 'microagent--usage', result[1]);
+    if (typeof answer !== 'string') throw new Error('Invalid scratch reply');
+    Ed.replaceText(b, at, at, answer);
+    if (format.name === 'plain') Ed.setTextProperty(b, at + 2, at + answer.length, 'ai-role', intern('assistant'), false);
+  }).catch(e => Ed.message(Ed.errorText(e))).finally(() => {
+    if (scratchRequests.get(b) === rid) scratchRequests.delete(b);
+    Ed.scheduleRender();
+  });
+  return false;
+}
 async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueuedKey) {
   const b = E.current;
   const threadKey = threadKeys.get(name);
@@ -2387,8 +2417,36 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
     if (sync.welcome?.caps.boundDebugger !== true) return signal('user-error', 'Update edwind to act on this debugger pause');
   }
   if (name === 'babel-tangle' && b.brainNote) L.signal('user-error', 'This second-brain note visits no file to tangle relative to');
-  const frame = E.frame, ctx = receipt ? { point: event!.commandPoint! + 1, debugStop: receipt,
+  const frame = E.frame, ctx: SyncCtx & { debugStop?: StepReceipt } = receipt ? { point: event!.commandPoint! + 1, debugStop: receipt,
     ...(threadKey && { ver: b.sver }) } : ctxNow(b);
+  if (name === 'microagent-login' && H.piLogin) {
+    await H.piLogin(choice => {
+      void call({ cmd: name, args: [choice], buf: null, ctx: {}, frame }).then(r => {
+        if (!r.error) L.call('%microagent-refresh', []);
+        Ed.message(r.error?.report || r.msg || 'Connected to Pi');
+        Ed.scheduleRender();
+      });
+    });
+    return false;
+  }
+  if (name === 'microagent-abort' && H.cancelPiLogin?.()) {
+    Ed.message('Sign-in cancelled');
+    return false;
+  }
+  if (name === 'microagent-abort' && !b.shared) {
+    const rid = scratchRequests.get(b);
+    if (rid) { scratchRequests.delete(b); send({ t: 'interrupt', rid }); }
+    Ed.message(rid ? 'Microagent stopped' : 'No active request here');
+    return false;
+  }
+  if (name === 'ai-chat') {
+    const [start, end] = L.call('%ai-send-range', []) as number[];
+    if (!b.shared) return scratchSend(b, start, end);
+    if (b.restriction) return signal('user-error', 'Widen this shared buffer before sending');
+    ctx.point = end + 1;
+    if (start !== end) ctx.mark = start + 1;
+    else delete ctx.mark;
+  }
   const exporting = name === 'babel-tangle';
   if (exporting && b.restriction) return signal('user-error', 'Widen the note before tangling all outputs');
   if (exporting) Ed.checkSaveContext();
@@ -2398,6 +2456,7 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
   if (exporting && !tangle?.()) return signal('user-error', 'The tangle source or frame is not available; export again');
   const p = call({ cmd: name, args: [], buf: b, ctx, frame, tangle }).then(r => {
     if (frame ? !E.frames.includes(frame) : E.frame !== null) return;
+    if (!r.error && (name === 'microagent-model' || name === 'microagent-preset-select')) L.call('%microagent-refresh', []);
     const text = r.error ? r.error.condition === 'quit' ? 'Quit' : `${name}: ${r.error.report || r.error.condition}` : r.msg;
     if (text) Ed.withFrame(frame, () => Ed.message(text));
     Ed.scheduleRender();
@@ -3035,11 +3094,11 @@ function bootFrame() {
   const notServer = L.D<SchemeProcedure>('%image-server?', '', '#f: this runtime is a frame (sync.js).', () => false); notServer.where = 'both';
   Ed.boot({ served: true, deferScratchMode: true });
   frameBooted = true;
-  /* gptel's commands are edwind's (scm/gptel.scm): they replace the page's own (ai.ts), which a served frame
+  /* Microagent commands are edwind's (scm/microagent-commands.scm): they replace the page's own (ai.ts), which a served frame
      cannot use, having neither the artifact runtime nor a key in the browser (R12.2). */
-  if (host.config('gptel.scm') !== null) {
-    try { L.evalText("(require 'gptel)"); }
-    catch (e) { const why = `Error in gptel.scm: ${Ed.errorText(e)}`; Ed.bootErrors.push(why); Ed.message(why); }
+  if (host.config('microagent-commands.scm') !== null) {
+    try { L.evalText("(require 'microagent-commands)"); }
+    catch (e) { const why = `Error in microagent-commands.scm: ${Ed.errorText(e)}`; Ed.bootErrors.push(why); Ed.message(why); }
   }
 }
 async function bootServed({ sources, transport, device, cid, pending, deferScratchMode = false }: NonNullable<Parameters<EdApi['bootServed']>[0]> = {}) {

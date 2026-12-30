@@ -6,8 +6,6 @@ import { installAi as installOwner } from './ai.mts';
 import type { AiOwner } from './ai-owner.mts';
 import { installAiExternal } from './ai-external.mts';
 import { installAcpPipe } from './ai-acp-pipe.mts';
-import { MAX_PI_IMPORT, PI_SESSION_DIR, readPiChat } from './ai-import.mts';
-import { readText } from './files.mts';
 import { planAiMemory } from './brain.mts';
 import { canonicalFilePath, under } from './paths.mts';
 import { isLoopback } from './models.mts';
@@ -90,21 +88,6 @@ export function installAi(server: Server, models: Models) {
     onMessage: (name, fn) => server.onMessage(name, fn),
     onDisconnect: fn => server.onDisconnect(fn),
     conditionOf: e => server.conditionOf(e),
-    readPiChat: name => readPiChat(name, session => {
-      const file = path.join(canonicalFilePath(server.cfg.stateDir), PI_SESSION_DIR, session + '.json');
-      const checkPath = () => {
-        if (canonicalFilePath(file) !== file) throw new Error('Legacy pi log must not be a symlink');
-        server.auth.checkRead(file);
-        server.auth.agent?.checkNamed(file);
-      };
-      checkPath();
-      const disk = readText(file, { limit: MAX_PI_IMPORT, check: fd => {
-        checkPath();
-        const named = fs.statSync(file), opened = fs.fstatSync(fd);
-        if (named.dev !== opened.dev || named.ino !== opened.ino) throw new Error('Legacy pi log changed during open');
-      } });
-      return disk.disk.format.binary ? null : disk.text;
-    }),
     brainMemory: {
       plan: planAiMemory,
       cancellation() {
@@ -116,22 +99,4 @@ export function installAi(server: Server, models: Models) {
   };
   const external = installAcpPipe(server);
   server.aiBoundary = installOwner(owner, models);
-  const noteBuffer = L.D('%gptel-note-buffer?', 'buffer', '#t if BUFFER is a GPTel chat under the configured notes root.',
-    ([buf]: unknown[]) => L.call('gptel-chat-buffer?', [buf, auth.realNotesDir()]));
-  noteBuffer.where = 'server';
-  server.defineCommand('gptel-note-files', () => {
-    const root = auth.realNotesDir();
-    const base = path.relative(root, path.resolve(root, String(L.get('gptel-chat-directory'))));
-    const memory = path.relative(root, path.resolve(root, String(L.get('gptel-memory-file'))));
-    const rows = server.notes?.query({ kind: 'file', path: base }) ?? [];
-    const files = new Map<string, string>();
-    for (const row of rows) if (row.path && row.path !== memory) files.set(row.path, row.title || row.path);
-    // A newly created chat may still be waiting to enter the index.
-    const prefix = base ? base + '/' : '';
-    for (const sb of buffers.byId.values()) {
-      if (!sb.file || !sb.id.startsWith(prefix) || sb.id === memory || !/\.(?:md|markdown|mdown)$/i.test(sb.id)) continue;
-      files.set(sb.id, /^# (.+)$/m.exec(sb.ed.rope.slice(0, 2000))?.[1].trim() || sb.id);
-    }
-    return { value: [...files].sort(([a], [b]) => b.localeCompare(a)) };
-  });
 }

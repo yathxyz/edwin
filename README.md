@@ -78,13 +78,20 @@ reused when available; cold syntax that would exceed the viewport's context budg
 
 ## AI in native Edwin
 
-Standalone `edwin` and `edwin -g` host [AI chat and scoped agent turns](docs/ai-sessions.md)
-and [inline completion](docs/ai-completion.md) in process. Configure the local
-[model backends and origin-bound credentials](docs/ai-backends.md). Attached
-frames use edwind's settings and run AI there, with the same disclosure and
-approval rules. The [standalone audit](docs/standalone.md) lists separate
-legacy and hub features that still lack a native backend. Organising in
-standalone Edwin goes through the local `second-brain` command.
+Use `M-x microagent-login` to connect any chat provider in the bundled Pi SDK.
+`M-x microagent-model` lists connected providers and models together.
+Start in `*scratch*` or any editable text buffer. Type a prompt and press
+`C-c i`. [AI chat](docs/microagent.md) (`M-x ai-chat`) inserts the reply inline.
+Type below it to continue, or select a passage to send just that text.
+`C-c a` opens the menu. Use `M-x ai-chat-set-topic` to branch at a Markdown
+heading. `M-x microagent` opens a dedicated Markdown session with editable
+context and a model, preset and token display. `C-c x` switches sections.
+
+Pi AI uses the editor owner's existing Pi credentials. Standalone Edwin runs
+the SDK in a private Node child. Attached frames use edwind. See
+[backend setup](docs/ai-backends.md) for local servers. [Read-only transcripts
+and external agent sessions](docs/ai-sessions.md) and [inline completion](docs/ai-completion.md)
+have their own commands.
 
 Standalone desktop Edwin installs modules by name: `M-x module-install RET edwin-example RET` or
 `edwin --module-install edwin-example`. Review the URL, version and SHA-256 before approving. Modules run
@@ -713,30 +720,17 @@ edit.sock client.
   message names none. It was always `board`.
 - **Edwin's own defaults**: `socket` defaults to `$XDG_RUNTIME_DIR/edwin/edit.sock` (where `edwin --daemon`
   listens; required when that is unset) and `stateDir` to `~/.local/state/edwin/edwind`, no longer Workbench's
-  paths. The default backend is named `anthropic`, like the `models.anthropic` it comes from (it was
-  `workbench`). The build id comes from `EDWIND_BUILD`. A CLI writer is labelled by its session alone. The
+  paths. The build id comes from `EDWIND_BUILD`. A CLI writer is labelled by its session alone. The
   desktop client (`edwinclient` since 2026-11-13) no longer falls back to Workbench's socket, and `--remote` must
   name the socket (`HOST:/PATH`).
 - **`edwin-web` ships `manifest.json`**: the runtime's scripts and Scheme sources in load order, with `api` 1,
   so a page that hosts frames reads the list from the runtime it serves instead of keeping its own copy.
   `api` changes only when a page has to load the runtime differently.
-- **The model layer speaks through pi-ai** (`@earendil-works/pi-ai`, pinned in `server/package.json`, packaged as
-  `nix/edwind-deps.nix`): the `anthropic` kind is its `anthropic-messages` API and `openai` its
-  `openai-completions`. Edwin keeps backends, tiers, the gate, the deadline, the retry, the tool loop, usage and
-  the credential rules (R14.4–R14.7): pi-ai gets a placeholder for the key and Edwin's own `fetch`, which posts
-  to the backend's URL only and puts the key in on the credential's origin. Requests now carry pi-ai's shape
-  (prompt-cache marks, adaptive thinking when an effort is given). `:stream nil` no longer changes anything:
-  pi-ai always streams. Iterator and generator prototypes keep only `next` read-only under the lockdown, since
-  the openai SDK assigns `return` on an async generator.
-- **pi agents in chat notes** (`server/agent.mts`, `scm/pi.scm`, `scm/pi-tools.scm`): `M-x pi` visits
-  `pi/chat.md`; any markdown note is a chat, its session named after the buffer. C-c RET (`pi-send`) sends the text
-  after the last `## You`; a pi-agent-core agent runs the loop on edwind's model layer and its text, tool calls and
-  questions stream into the note as the writer `pi:<session>`. Tools are Scheme (`define-pi-tool`): `list_buffers`,
-  `read_buffer`, `edit_buffer` and `eval_scheme` (both ask first: C-c RET allows, C-c C-k denies), `grep_notes`.
-  `pi-steer` adds to a running agent, `pi-abort` stops it, `pi-model` changes backend and tier mid-session (pi-ai
-  converts the conversation, tool calls included), `pi-forget` drops it. Sessions are saved in
-  `stateDir/pi/NAME.json` (0600). gptel's commands stay as they were, one-shot, on the same model layer; they are
-  in `scm/gptel.scm`, which a served frame loads, so `SPC g j` and `C-c i` run them in edwind.
+- **Microagent** uses `scm/microagent-commands.scm` for the UI, `scm/microagent.scm`
+  for conversation assembly and insertion, and `scm/ai-agent.scm` for local tool turns.
+  The two editor owners share `server/pi-provider.mts` for Pi AI authentication
+  and model streams. Edwin checks the recipient and source permissions before
+  sending. Pi owns the protocol and transport for its built-in accounts. No credentials enter Scheme.
 - **Image generations and safe mode** (`server/image.mts`): Edwin's image is the shipped Scheme (read-only, in the
   package) plus `init.scm` plus the image log replayed on top, so a snapshot is a copy of `image.jsonl`, not a heap
   dump. `stateDir/generations/` holds the copies (`<id>.jsonl`, `index.jsonl`); one is made at every start that
@@ -747,11 +741,6 @@ edit.sock client.
   text. Two starts in a row that end before settling (30 s up, or a clean stop) make the next start safe mode: no
   `init.scm`, no replay, frames get a `safe-` epoch and a message; `EDWIND_SAFE=1` forces it. The epoch line keeps a
   generation floor, so entry numbers never repeat after a rollback. Entries record the build they were made in.
-- **pi agents on the image** (`scm/pi-tools.scm`): `apropos`, `describe` (documentation, location, image entries,
-  shipped source), `read_source` (the shipped tree only, `%edwin-source`), `image_log`, `image_define` (asks; evaluates
-  definitional forms and logs them as `pi:<session>` through `%image-record`, so they persist and reach frames),
-  `image_checkpoint`, `image_generations` and `image_rollback` (asks; no restart, which stays the user's).
-  `eval_scheme` stays the exploratory tool: what it defines is the server's only and gone at the next start.
 
 ## Build steps
 

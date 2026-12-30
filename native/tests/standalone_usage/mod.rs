@@ -139,7 +139,7 @@ fn standalone_usage_persists_chat_gptel_and_infill_by_model_backend_and_caller()
              (if (and (= (assq-ref r 'input-tokens) 11) (= (assq-ref r 'output-tokens) 5))
                  (string-append "GPTel " "metered") (error "missing GPTel tokens")))"#, b"GPTel metered");
 
-    t.keys_until("\x1bxai-chat\r", b"AI chat topic:");
+    t.keys_until("\x1bxai-chat-new-log\r", b"AI chat topic:");
     t.keys("Usage fixture\r").keys_until("\x1bxai-chat-send\r", b"AI message:");
     let from = t.out.len();
     t.keys("unified-fixture-prompt\r");
