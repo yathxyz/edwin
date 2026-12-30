@@ -1166,8 +1166,10 @@ function groupAvailable(b: SyncBuffer, group: SharedGroup | null) {
 }
 function applyUndoBatch(b: SyncBuffer, ops: EdOTOp[], undo: NonNullable<SyncBufState['pendingUndo']>) {
   b.sync.pendingUndo = undo;
-  try { Ed.applyOps(b, ops, 'local'); }
-  finally {
+  try {
+    Ed.applyOps(b, ops, 'local');
+    if (undo.parts.every(part => part.asked)) Ed.giveBackProperties(b, ops);
+  } finally {
     b.sync.pendingUndo = null;
     if (undo.parts.length) b.modified = true;
     // Only all that was asked for counts as the undo of the group.

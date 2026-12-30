@@ -622,3 +622,17 @@ test('undo-together makes one step of changes that come one after another, until
   await ed.keys('u'); assert.equal(b.text, 'Ask one two three four five');
   await ed.keys('u'); assert.equal(b.text, 'Ask one two three');
 });
+
+test('text that undo or redo puts back has the text properties it had', async () => {
+  await ed.type(':e properties.txt\n');
+  const b = ed.E.current, runs = () => ed.eval("(map (lambda (range) (list (car range) (cadr range))) (text-property-ranges 'tag (point-min) (point-max)))");
+  const same = (expected: string) => assert.equal(ed.L.S.write(runs()), expected);
+  await insert('ione two three');
+  ed.eval("(begin (put-text-property 5 8 'tag 'mine) (put-text-property 9 14 'tag 'other))");
+  await ed.keys('0 w d w'); assert.equal(b.text, 'one three'); same('((5 10))');
+  await ed.keys('u'); assert.equal(b.text, 'one two three'); same('((5 8) (9 14))');
+  await ed.keys('C-r'); same('((5 10))');
+  await ed.keys('u'); same('((5 8) (9 14))');
+  await ed.keys('d d'); same('()');
+  await ed.keys('u'); assert.equal(b.text, 'one two three'); same('((5 8) (9 14))');
+});

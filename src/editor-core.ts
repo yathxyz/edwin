@@ -2918,6 +2918,37 @@ function shiftTextProperties(b: EdBuffer, pos: number, del: number, ins: number)
   }
 }
 
+/* As in Emacs, text that undo or redo puts back has the properties it had when it was deleted. They are kept by the text: the
+   edits of a shared undo are not those that were made. */
+const DELETED_TEXTS = 100;
+const deletedProperties = new WeakMap<EdBuffer, Map<string, [name: string, runs: EdTextSpan[]][]>>();
+function keepProperties(b: EdBuffer, pos: number, text: string) {
+  const kept = deletedProperties.get(b), properties: [string, EdTextSpan[]][] = [];
+  if (!text || !b.textProperties && !kept) return;
+  for (const [name, spans] of b.textProperties ?? []) {
+    const runs: EdTextSpan[] = [], end = pos + text.length;
+    for (let i = firstSpan(spans, pos); i < spans.length && spans[i].s < end; i++)
+      runs.push({ s: Math.max(spans[i].s, pos) - pos, e: Math.min(spans[i].e, end) - pos, value: spans[i].value });
+    if (runs.length) properties.push([name, runs]);
+  }
+  kept?.delete(text);
+  if (!properties.length) return;
+  const texts = kept ?? new Map<string, [string, EdTextSpan[]][]>();
+  if (!kept) deletedProperties.set(b, texts);
+  if (texts.size === DELETED_TEXTS) texts.delete(texts.keys().next().value!);
+  texts.set(text, properties);
+}
+/* After OPS, the edits of an undo or redo, were made in order. */
+function giveBackProperties(b: EdBuffer, ops: EdAppliedOp[]) {
+  ops.forEach(([pos, , ins], i) => {
+    for (const [name, runs] of ins && deletedProperties.get(b)?.get(ins) || []) {
+      const spans = runs.map(r => ({ s: r.s + pos, e: r.e + pos, value: r.value }));
+      for (const [pos, del, ins] of ops.slice(i + 1)) shiftTextSpans(spans, pos, del.length, ins.length);
+      for (const r of spans) setTextProperty(b, r.s, r.e, name, r.value, false);
+    }
+  });
+}
+
 /* The one marker-shift routine (R6.11, R6.12), for a change at POS of DEL characters into INS:
    - markers after the changed text, and at its end when text was deleted, move by INS - DEL;
    - a marker at POS, or inside the deleted text, goes to POS (before) or POS + INS (after);
@@ -2957,6 +2988,7 @@ function replayMarkerMoves(entry: EdLogEntry, undo: boolean) {
 function replayMarkers(b: EdBuffer, entry: EdLogEntry, undo: boolean) {
   const moved = replayMarkerMoves(entry, undo);
   const back = moved ? moved.filter(([m, , , q]) => b.markers.has(m) && m.pos === q) : null;
+  keepProperties(b, entry.pos, undo ? entry.ins : entry.del);
   shiftMarkers(b, entry.pos, (undo ? entry.ins : entry.del).length, (undo ? entry.del : entry.ins).length,
     entry, undo ? inverseMarkersMoved : markersMoved);
   if (back) for (const [m, p, dead] of back) { m.pos = p; m.dead = dead; }
@@ -3142,6 +3174,7 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, out: EdApplie
   else removed = ropeEdit(b, pos, n, ins);
   if (removed || ins) {
     const entry = b.log[b.log.length - 1];
+    keepProperties(b, pos, removed);
     shiftMarkers(b, pos, removed.length, ins.length, entry?.v === b.ver ? entry : null);
     out.push([pos, removed, ins]);   // before the hooks: C-g in one leaves the edit
   }
@@ -7146,6 +7179,7 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
     if (!out) ropeEdit(b, pre, oldMid.length, text);
     point = firstChange(r, pre, oldMid, text);
   }
+  giveBackProperties(b, ops.map(({ entry: e, undo }) => undo ? [e.pos, e.ins, e.del] : [e.pos, e.del, e.ins]));
   for (const n of up) tree.move(n.parent!);
   for (const n of down) tree.move(n);
   h.ver = b.ver; h.typeRun = 0;
@@ -9681,7 +9715,7 @@ globalThis.Ed = {
   applyCursorEdits,
   applyBufferEdits,
   checkHookLeft,
-  validTextFace, getTextProperty, setTextProperty, shiftTextSpans,
+  validTextFace, getTextProperty, setTextProperty, shiftTextSpans, giveBackProperties,
   planHitsReadOnlyText,
   setBufferFolds, getBufferFolds, revealFold,
   applyBackgroundEdit, applyBackgroundEdits, undoTogether,

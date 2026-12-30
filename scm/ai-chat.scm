@@ -190,12 +190,13 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
 
 ;; What gives CALLBACK the answer.
 (define (ai-chat--caller answer callback stream?)
-  (let ((nothing? #t))
+  (let ((text "") (between ""))
     (lambda (response)
-      (when (string? response) (set! nothing? #f))
-      (let ((response (if (and (eq? response #t) (not stream?)) (and nothing? "") response)))
-        (when (or response (memq (assq-ref (ai-chat-answer-info answer) 'status) '(error)))
-          (callback response (ai-chat-answer-info answer)))))))
+      (if (and (string? response) (not stream?))
+          (begin (set! text (string-append text between response)) (set! between ""))
+          (begin
+            (when (and (pair? response) (not (string-null? text))) (set! between "\n\n"))
+            (callback (if (and (eq? response #t) (not stream?)) text response) (ai-chat-answer-info answer)))))))
 
 ;; Put your turn between START and END, two markers, between the comments of a turn.
 (define (ai-chat--mark-turn! start end)

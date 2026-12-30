@@ -268,7 +268,7 @@ taken back first. What you set afterwards counts more."
         ((pair? entry)
          (with-current-buffer (car entry)
            (string-append (buffer-name) ", lines " (number->string (line-number-at-pos (marker-position (cadr entry)) #t))
-                          " to " (number->string (line-number-at-pos (marker-position (caddr entry)) #t)))))
+                          " to " (number->string (line-number-at-pos (max (marker-position (cadr entry)) (- (marker-position (caddr entry)) 1)) #t)))))
         (else (buffer-name entry))))
 (define (ai-chat--context-text entry)
   (if (not (pair? entry)) (with-current-buffer entry (buffer-string))

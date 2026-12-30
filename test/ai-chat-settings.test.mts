@@ -1,0 +1,367 @@
+// The Scheme side of ai-chat: settings, presets, context, requests of one's own, the state of a buffer, undo and point.
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Msg } from './edit-client.mts';
+import { startAi, until } from './ai-fixture.mts';
+import type { AiFixture, Exchange } from './ai-fixture.mts';
+import type { Edwin } from './headless.mts';
+
+let ai: AiFixture;
+const q = (s: string) => JSON.stringify(s);
+const sent = () => ai.provider.requests.at(-1)!.body;
+const turns = () => sent().messages.map((m: Msg) => [m.role, m.content]);
+const write = (source: string): string => ai.L.S.write(ai.frame(source));
+const busy = () => ai.L.truthy(ai.frame("(memq (ai-chat-state) '(waiting writing tool))"));
+const over = () => until(() => !busy(), 'the end of the request');
+const messages = () => ai.Ed.getBuffer('*Messages*').text.trimEnd() as string;
+const keys = async (s: string) => { for (const k of ai.Ed.kbd(s).split(' ')) ai.Ed.feedKey(k); await ai.Ed.whenIdle(); };
+let n = 0;
+/* A buffer of this frame with TEXT in MODE, shown, with point at its end. */
+async function show(text: string, mode = 'text-mode'): Promise<Edwin> {
+  const b = ai.Ed.getBufferCreate(`*b${++n}*`);
+  b.text = text; ai.Ed.setWindowBuffer(b); ai.E.current = b; b.pt = text.length;
+  ai.frame(`(set-major-mode! '${mode} (current-buffer))`);
+  await ai.Ed.whenIdle();
+  return b;
+}
+/* A note that edwind serves. */
+async function open(name: string, text: string): Promise<Edwin> {
+  fs.writeFileSync(path.join(ai.dir.dirs.notes, name), text);
+  const b = await ai.sync.open(name);
+  ai.Ed.setWindowBuffer(b); ai.E.current = b; b.pt = b.text.length;
+  await ai.Ed.whenIdle();
+  return b;
+}
+async function send(first = '') { ai.frame(`(begin ${first} (ai-chat))`); await over(); return ai.E.current.text as string; }
+/* Run SOURCE, and give the request it makes, which this test answers. */
+async function held(source: string): Promise<Exchange> { const next = ai.provider.next(); ai.frame(source); return next; }
+
+before(async () => {
+  ai = await startAi();
+  ai.provider.reply = x => { x.text('A reply.').end(); };
+  await ai.owner(`(begin (set! ai-chat-backend "Local")
+    (ai-make-backend "Other" 'openai-chat :url "${ai.provider.origin}/openai" :models '("other-one" "other-two"))
+    (ai-make-tool 'lookup :description "Story fact" :args '((name . string)) :tier 'read :run (lambda (name) "blue dish")) #t)`);
+  ai.frame('(set! ai-chat-system #f)');
+});
+after(() => ai?.stop());
+
+test('a setting is for one request, one buffer or all, and the nearest one counts', async () => {
+  await show('Ask');
+  ai.frame("(begin (setq-local ai-chat-backend \"Other\") (setq-local ai-chat-model \"other-two\") (set! ai-chat-temperature 0.5))");
+  ai.frame("(ai-chat-set-setting! 'temperature 0.25 'request)");
+  assert.equal(write("(map ai-chat-setting-scope '(model temperature stream))"), '(buffer request global)');
+  await send();
+  assert.deepEqual([sent().model, sent().temperature], ['other-two', 0.25]);
+  await show('Ask');
+  await send();
+  assert.deepEqual([sent().model, sent().temperature], ['local-model', 0.5], 'another buffer has the global ones');
+  ai.frame("(ai-chat-set-setting! 'temperature #f 'global)");
+  await show('Ask');
+  ai.frame('(setq-local ai-chat-model "other-one")');
+  await send('(ai-chat-set-setting! \'backend "Local" \'request)');
+  assert.equal(sent().model, 'local-model', 'a model does not go with a backend that was chosen nearer');
+  assert.equal(write("(ai-chat-setting-kind 'temperature)"), '(number 0 2)');
+  assert.equal(write(`(map (lambda (row) (ai-chat-read-value (car row) (cdr row)))
+    '((temperature . "3") (temperature . "1.5") (stream . "no") (use-context . "user") (use-context . "no") (max-tokens . "x")))`), '(#f (1.5) (#f) (user) (#f) #f)');
+});
+
+test('the system text is a text, a name, a procedure, or a text with turns', async () => {
+  for (const [value, expected] of [
+    ['"Be brief"', [['system', 'Be brief']]],
+    ["'rhyme", [['system', 'Answer in rhyme']]],
+    ['(lambda () (string-append "In " (symbol->string (major-mode))))', [['system', 'In text-mode']]],
+    ["'(\"Be brief\" \"Hello\" \"Hi\")", [['system', 'Be brief'], ['user', 'Hello'], ['assistant', 'Hi']]],
+  ] as const) {
+    await show('Ask');
+    ai.frame(`(begin (setq-local ai-chat-directives '((rhyme . "Answer in rhyme"))) (setq-local ai-chat-system ${value}))`);
+    await send();
+    assert.deepEqual(turns(), [...expected, ['user', 'Ask']]);
+  }
+});
+
+test('presets build on others, add to what is set, and can be taken back', async () => {
+  await show('Ask');
+  ai.frame(`(begin
+    (ai-chat-make-preset 'base :description "Base" :system "Be kind." :temperature 0.1 :max-tokens 50)
+    (ai-chat-make-preset 'prose :parents 'base :system '(:append " Write prose.") :temperature 0.9)
+    (setq-local ai-chat-max-tokens 7))`);
+  ai.frame("(ai-chat-apply-preset 'prose 'buffer)");
+  await send();
+  assert.deepEqual([turns()[0], sent().temperature, sent().max_tokens], [['system', 'Be kind. Write prose.'], 0.9, 50]);
+  ai.frame("(begin (setq-local ai-chat-temperature 1.5) (ai-chat-remove-preset 'buffer))");
+  assert.equal(write("(map ai-chat-setting '(preset system temperature max-tokens))"), '(#f #f 1.5 7)', 'what was set since stays');
+  await send("(goto-char (point-max)) (insert \"\\n\\nMore\") (ai-chat-apply-preset 'base 'request)");
+  assert.equal(sent().max_tokens, 50);
+  assert.equal(write("(ai-chat-setting 'max-tokens)"), '7', 'a preset for one request is gone after it');
+  ai.frame("(ai-chat-request \"Hi\" :preset 'prose :temperature 0.3)");
+  await over();
+  assert.deepEqual([turns()[0][1], sent().temperature], ['Be kind. Write prose.', 0.3]);
+  assert.throws(() => ai.frame("(ai-chat-make-preset 'bad :colour 1)"), /there is no setting :colour/);
+});
+
+test('a preset that is defined while an attached frame is open works there', async () => {
+  await ai.owner("(ai-chat-make-preset 'late :system \"From afar\")");
+  await until(() => ai.L.truthy(ai.frame("(assq 'late ai-chat-presets)")), 'the preset in the frame');
+  await show('Ask');
+  await send("(ai-chat-apply-preset 'late 'buffer)");
+  assert.deepEqual(turns()[0], ['system', 'From afar']);
+});
+
+test('a prompt transform gets the messages and the settings, and may change both', async () => {
+  await show('My name is Mara');
+  ai.frame(`(setq-local ai-chat-prompt-transform-functions
+    (list (lambda (messages settings)
+      (set-cdr! (assq 'temperature settings) 0.75)
+      (map (lambda (m) (ai-chat-message (assq-ref m 'role) (regexp-replace (regexp "Mara") (assq-ref m 'text) "NAME"))) messages))))`);
+  await send();
+  assert.deepEqual([turns(), sent().temperature], [[['user', 'My name is NAME']], 0.75]);
+  assert.equal(ai.E.current.text, 'My name is Mara\n\nA reply.');
+});
+
+test('a response filter works on the answer while it comes', async () => {
+  const b = await show('Ask');
+  ai.frame(`(setq-local ai-chat-response-filter-functions
+    (list (lambda (text) (regexp-replace (regexp "\\\\*([^*]*)\\\\*") text "_$1_")) string-upcase))`);
+  const x = await held('(ai-chat)');
+  x.text('So *th'); await until(() => b.text === 'Ask\n\nSO *TH', 'the first piece');
+  x.text('is* one'); await until(() => b.text === 'Ask\n\nSO _THIS_ ONE', 'the marks when they are closed');
+  x.end(); await over();
+  assert.equal(b.text, 'Ask\n\nSO _THIS_ ONE');
+});
+
+test('narrowing, the number of turns and track-response bound what is sent', async () => {
+  const b = await show('Hidden\nShown\nHidden too');
+  await send('(narrow-to-region 8 13) (goto-char 13)');
+  ai.frame('(widen)');
+  assert.deepEqual(turns(), [['user', 'Shown']]);
+  assert.equal(b.text, 'Hidden\nShown\n\nA reply.\nHidden too');
+  await show('One');
+  await send(); await send('(goto-char (point-max)) (insert "\\n\\nTwo")'); await send('(goto-char (point-max)) (insert "\\n\\nThree") (setq-local ai-chat-num-messages 2)');
+  assert.deepEqual(turns(), [['user', 'Two'], ['assistant', 'A reply.'], ['user', 'Three']]);
+  await send('(goto-char (point-max)) (insert "\\n\\nFour") (setq-local ai-chat-num-messages #f) (setq-local ai-chat-track-response #f)');
+  assert.equal(turns().length, 1);
+  assert.match(turns()[0][1], /^One\n\nA reply\.\n\nTwo[\s\S]*Four$/);
+});
+
+test('prefixes are per mode, stand around the turns and are not sent', async () => {
+  ai.frame(`(begin (set! ai-chat-prompt-prefix '((markdown-mode . "### ") (text-mode . "> "))) (set! ai-chat-response-prefix '((markdown-mode . "**AI** "))))`);
+  try {
+    await show('Ask', 'markdown-mode');
+    assert.equal(await send(), 'Ask\n\n**AI** A reply.\n\n### ');
+    await send('(goto-char (point-max)) (insert "More")');
+    assert.deepEqual(turns(), [['user', 'Ask'], ['assistant', 'A reply.'], ['user', 'More']]);
+    await show('Ask');
+    assert.equal(await send(), 'Ask\n\nA reply.\n\n> ');
+  } finally { ai.frame('(begin (set! ai-chat-prompt-prefix "") (set! ai-chat-response-prefix ""))'); }
+});
+
+test('hooks run before, during and after an answer, with its place', async () => {
+  await show('Ask');
+  ai.frame(`(begin (define log '()) (define (log! x) (set! log (append log (list x))))
+    (setq-local ai-chat-pre-response-hook (list (lambda () (log! (buffer-string)))))
+    (setq-local ai-chat-post-stream-hook (list (lambda () (log! 'piece))))
+    (setq-local ai-chat-post-response-functions (list (lambda (start end) (log! (buffer-substring start end)) (log! (ai-chat-state)) (goto-char end)))))`);
+  await send();
+  assert.equal(write('log'), '("Ask" piece "A reply." ready)');
+  assert.equal(ai.E.current.pt, 'Ask\n\nA reply.'.length, 'a hook may move point');
+});
+
+test('context is buffers, regions and files, with the system text or with the turn', async () => {
+  const file = path.join(ai.dir.dirs.notes, 'facts.txt'), secret = path.join(ai.dir.dirs.notes, '.env');
+  fs.writeFileSync(file, 'The dish is ``` blue'); fs.writeFileSync(secret, 'TOKEN=hidden');
+  const facts = await show('First line\nMara is ten\nLast');
+  ai.frame('(begin (goto-char 12) (set-mark 23) (ai-chat-add-context))');
+  assert.match(messages(), /, lines 2 to 2 is sent along from now on$/);
+  await show('Ask');
+  ai.frame(`(ai-chat-context-add ${q(file)})`);
+  await send();
+  const system = turns()[0];
+  assert.equal(system[0], 'system');
+  assert.match(system[1], /lines 2 to 2:\n```\nMara is ten\n```\n\n.*facts\.txt:\n````\nThe dish is ``` blue\n````$/);
+  assert.doesNotMatch(system[1], /First line/);
+  await send("(goto-char (point-max)) (insert \"\\n\\nMore\") (setq-local ai-chat-use-context 'user)");
+  assert.deepEqual(turns().map((m: string[]) => m[0]), ['user', 'assistant', 'user']);
+  assert.match(turns()[2][1], /Mara is ten[\s\S]*More$/);
+  const count = ai.provider.requests.length;
+  await show('Ask');
+  assert.equal(await send(`(ai-chat-set-setting! 'context (list ${q(secret)}) 'request)`), 'Ask');
+  assert.equal(ai.provider.requests.length, count);
+  assert.match(messages(), /AI request refused: that is a protected file$/);
+  assert.equal(write('(ai-chat-state)'), 'error');
+  ai.Ed.setWindowBuffer(facts); ai.E.current = facts;
+  ai.frame(`(begin (goto-char 15) (ai-chat-add-context) (ai-chat-context-remove ${q(file)}))`);
+  assert.equal(write('ai-chat-context'), '()');
+});
+
+test('ai-chat-request asks from a command of one\'s own', async () => {
+  const b = await show('Untouched');
+  ai.frame(`(begin (define got '())
+    (define (note! response info) (set! got (append got (list (if (pair? response) (car response) response) (assq-ref info 'status))))))`);
+  ai.frame('(ai-chat-request "Two words" :system "Be brief" :callback note!)'); await over();
+  assert.equal(write('got'), '("A reply." done)');
+  assert.deepEqual(turns(), [['system', 'Be brief'], ['user', 'Two words']]);
+  const x = await held("(begin (set! got '()) (ai-chat-request '(\"One\" \"Yes\" \"Two\") :stream #t :use-tools #f :callback note!))");
+  assert.deepEqual(turns(), [['user', 'One'], ['assistant', 'Yes'], ['user', 'Two']]);
+  x.text('A'); await until(() => write('got') === '("A" writing)', 'the first piece');
+  x.text(' b').end(); await over();
+  assert.equal(write('got'), '("A" writing " b" writing #t done)');
+  const tool = await held("(begin (set! got '()) (ai-chat-request \"Look\" :tools '(lookup) :callback note!))");
+  tool.text('I look.').call('a', 'lookup', { name: 'x' }).end('tools'); await over();
+  assert.equal(write('got'), '(tool-call tool tool-result waiting "I look.\\n\\nA reply." done)');
+  const stopped = await held("(begin (set! got '()) (define mine (ai-chat-request \"Stop\" :callback note!)))");
+  assert.equal(write('(ai-chat-cancel mine)'), '#t');
+  await stopped.closed; await over();
+  assert.equal(write('(ai-chat-cancel mine)'), '#f');
+  assert.equal(write('got'), '(abort cancelled)');
+  (await held("(begin (set! got '()) (ai-chat-request \"Fail\" :callback note!))")).answer(500); await over();
+  assert.equal(write('got'), '(#f error)');
+  assert.match(ai.frame("(assq-ref (ai-chat-info) 'error)"), /HTTP 500/);
+  assert.equal(b.text, 'Untouched');
+  ai.frame(`(begin (goto-char 1) (ai-chat-request "Title" :response-separator "" :position 1))`); await over();
+  assert.equal(b.text, 'A reply.Untouched');
+  assert.throws(() => ai.frame('(ai-chat-request "x" :colour 1)'), /there is no setting :colour/);
+});
+
+test('an answer can take the place of the selection', async () => {
+  const b = await show('Keep this old text here');
+  ai.frame('(begin (goto-char 11) (set-mark 19) (ai-chat-request #f :in-place #t))'); await over();
+  assert.equal(b.text, 'Keep this A reply. here');
+  assert.deepEqual(turns(), [['user', 'old text']]);
+  ai.frame('(undo)');
+  assert.equal(b.text, 'Keep this old text here', 'one step takes it back');
+});
+
+test('tools are written into the buffer when that is wished, and are read again', async () => {
+  await show('Look');
+  ai.frame("(begin (setq-local ai-chat-tools '(lookup)) (setq-local ai-chat-include-tool-results #t))");
+  const x = await held('(ai-chat)');
+  x.text('I look.').call('a', 'lookup', { name: 'Mara' }).end('tools'); await over();
+  assert.equal(ai.E.current.text, 'Look\n\nI look.\n\n<!-- ai:call id="a" name="lookup" -->\n```json\n{"name":"Mara"}\n```\n\n'
+    + '<!-- ai:result id="a" outcome="ok" -->\n```\nblue dish\n```\n\nA reply.');
+  await send('(goto-char (point-max)) (insert "\\n\\nMore")');
+  assert.deepEqual(sent().messages.map((m: Msg) => m.role), ['user', 'assistant', 'tool', 'assistant', 'user']);
+  assert.equal(sent().messages[1].content, 'I look.');
+  await send('(goto-char (point-max)) (insert "\\n\\nNo tools") (setq-local ai-chat-use-tools #f)');
+  assert.deepEqual(sent().tools ?? [], []);
+});
+
+test('a buffer knows what the model does, whom it asked last and what that took', async () => {
+  await show('Ask');
+  assert.equal(write('(list (ai-chat-state) (ai-chat-info) (ai-chat-tokens))'), '(ready () (0 . 0))');
+  ai.frame("(setq-local ai-chat-tools '(lookup))");
+  const x = await held('(ai-chat)');
+  assert.equal(write('(ai-chat-state)'), 'waiting');
+  x.text('One'); await until(() => write('(ai-chat-state)') === 'writing', 'writing');
+  x.end(); await over();
+  assert.equal(write("(map (lambda (key) (assq-ref (ai-chat-info) key)) '(status backend model input-tokens output-tokens))"), '(done "Local" "local-model" 9 2)');
+  assert.match(ai.frame("(assq-ref (ai-chat-info) 'recipient)"), /^http:\/\/127\.0\.0\.1:\d+\/openai/);
+  await send('(goto-char (point-max)) (insert "\\n\\nMore")');
+  assert.equal(write('(ai-chat-tokens)'), '(18 . 4)');
+  (await held('(begin (insert "\\n\\nFail") (ai-chat))')).answer(401); await over();
+  assert.equal(write('(ai-chat-state)'), 'error');
+});
+
+for (const place of ['scratch', 'file']) test(`one undo takes a whole answer back, and point stays (${place})`, async () => {
+  const b = place === 'file' ? await open('undo.txt', '') : await show('');
+  await keys('i A s k');
+  const x = await held('(call-interactively \'ai-chat)');
+  x.text('One'); await until(() => b.text === 'Ask\n\nOne', 'the first piece');
+  await new Promise(resolve => setTimeout(resolve, 60));
+  x.text(' two'); await until(() => b.text === 'Ask\n\nOne two', 'the second piece');
+  x.text(' three').end(); await over();
+  assert.equal(b.pt, 3);
+  await keys('ESC'); ai.frame('(evil-undo 1)'); await ai.Ed.whenIdle();
+  await until(() => b.text === 'Ask', `the undo of the answer, not ${b.text}`);
+  ai.frame('(evil-redo 1)');
+  await until(() => b.text === 'Ask\n\nOne two three', 'the redo');
+  b.pt = b.text.length; await keys('o RET M o r e ESC');
+  await send('(goto-char (point-max))');
+  assert.deepEqual(turns().map((m: string[]) => m[0]), ['user', 'assistant', 'user'], 'the answer is still an answer');
+});
+
+test('an edited answer stays one answer, also after its edit is undone', async () => {
+  const b = await show('Ask', 'markdown-mode');
+  ai.frame('(setq-local ai-chat-prompt-prefix "Me: ")');
+  const x = await held('(ai-chat)');
+  x.text('First\nSecond\nThird').end(); await over();
+  assert.equal(b.text, 'Ask\n\nFirst\nSecond\nThird\n\nMe: ');
+  b.pt = 'Ask\n\nFirst\n'.length;
+  await keys('d d u x i X ESC G A M o r e ESC');
+  await send();
+  assert.deepEqual(turns(), [['user', 'Ask'], ['assistant', 'First\nXecond\nThird'], ['user', 'More']]);
+});
+
+test('text that is typed during an answer is no part of it, and undo tells them apart', async () => {
+  const b = await show('Ask\nBelow');
+  b.pt = 3;
+  const x = await held('(ai-chat)');
+  x.text('One'); await until(() => b.text === 'Ask\n\nOne\nBelow', 'the first piece');
+  b.pt = b.text.length; await keys('i ! ESC');
+  x.text(' two').end(); await over();
+  assert.equal(b.text, 'Ask\n\nOne two\nBelow!');
+  assert.equal(b.pt, b.text.length - 1);
+  for (let i = 0; i < 3 && b.text.includes('One'); i++) await keys('u');
+  assert.doesNotMatch(b.text, /One|two/);
+  assert.match(b.text, /^Ask\nBelow/);
+});
+
+test('point stays in every window on the buffer, before the answer and behind it', async () => {
+  const b = await show('Ask\nBelow');
+  b.pt = 3;
+  ai.frame('(begin (split-window-right) (other-window 1) (goto-char 7) (other-window 1))');
+  await send();
+  assert.equal(b.text, 'Ask\n\nA reply.\nBelow');
+  assert.equal(b.pt, 3);
+  ai.frame('(other-window 1)');
+  assert.equal(b.text.slice(b.pt), 'low');
+  ai.frame('(delete-other-windows)');
+});
+
+test('C-c i in Insert state, and C-u before it opens the menu', async () => {
+  const b = await show(''), read = ai.Ed.readMini;
+  await keys('i H i C-c i'); await over();
+  assert.equal(b.text, 'Hi\n\nA reply.');
+  await keys('ESC u');
+  assert.equal(b.text, 'Hi');
+  const asked: string[] = [];
+  ai.Ed.readMini = async (prompt: string) => { asked.push(prompt); return prompt === 'AI chat: ' ? 'Model' : 'Other / other-two'; };
+  try { await keys('C-z C-u C-c i'); await until(() => asked.length === 2, 'the menu'); await ai.Ed.whenIdle(); }
+  finally { ai.Ed.readMini = read; await keys('C-z'); }
+  assert.equal(write('(list ai-chat-backend ai-chat-model)'), '("Other" "other-two")');
+  ai.frame('(begin (set! ai-chat-backend #f) (set! ai-chat-model #f))');
+});
+
+test('point in the middle of a word sends the word, in code too, and the text behind it stays', async () => {
+  const b = await show('(define (area r))\n', 'scheme-mode');
+  await send('(goto-char 13)');
+  assert.deepEqual(turns(), [['user', '(define (area']]);
+  assert.equal(b.text, '(define (area\n\nA reply. r))\n');
+  assert.equal(b.pt, 12);
+});
+
+test('the answers of a file are answers again when it is opened, where that is wished', async () => {
+  const b = await open('kept.md', 'Ask');
+  ai.frame('(begin (setq-local ai-chat-save-state #t) (setq-local ai-chat-temperature 0.4))');
+  await send();
+  ai.frame('(ai-chat--save-state)');
+  assert.equal(b.text, 'Ask\n\nA reply.\n<!-- ai:state answers="6-14" temperature="0.4" -->\n');
+  ai.frame('(ai-chat--save-state)');
+  assert.equal(b.text, 'Ask\n\nA reply.\n<!-- ai:state answers="6-14" temperature="0.4" -->\n', 'saving again changes nothing');
+  await show(b.text, 'markdown-mode');
+  await send('(ai-chat--restore-state) (goto-char 14) (insert "\\n\\nMore")');
+  assert.deepEqual([turns(), sent().temperature], [[['user', 'Ask'], ['assistant', 'A reply.'], ['user', 'More']], 0.4]);
+});
+
+test('a backend that is not there is said, and nobody else is asked', async () => {
+  await ai.owner('(set! ai-chat-backend "nowhere")');
+  try {
+    const count = ai.provider.requests.length;
+    await show('Ask');
+    assert.equal(await send(), 'Ask');
+    assert.equal(ai.provider.requests.length, count);
+    assert.match(messages(), /no backend named "nowhere" \(ai-backends lists them\)$/);
+  } finally { await ai.owner('(set! ai-chat-backend "Local")'); }
+});
