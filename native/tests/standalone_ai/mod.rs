@@ -111,6 +111,13 @@ fn chat_request(request: &Value) -> &Value {
     body
 }
 
+/// The messages of a request after the system text every ai-chat has.
+fn chat_turns(request: &Value) -> Value {
+    let mut turns = chat_request(request)["messages"].as_array().unwrap().clone();
+    assert_eq!(turns.remove(0)["role"], "system");
+    turns.into()
+}
+
 #[test]
 fn standalone_ai_chat_writes_the_reply_while_it_comes() {
     let provider = Provider::start("standalone-ai-chat", true);
@@ -119,7 +126,7 @@ fn standalone_ai_chat_writes_the_reply_while_it_comes() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
     let body = chat_request(&requests[0]);
-    assert_eq!(body["messages"], json!([{ "role": "user", "content": "Ask the local fixture" }]));
+    assert_eq!(chat_turns(&requests[0]), json!([{ "role": "user", "content": "Ask the local fixture" }]));
     assert!(body["tools"].is_null() || body["tools"] == json!([]), "plain chat advertised tools: {body}");
     assert!(!contains(&t.out, b"chat-tail-marker"), "the model has not written the end yet");
 
@@ -145,7 +152,7 @@ fn standalone_ai_cancel_and_exit_end_the_request_at_the_provider() {
         }
     };
     t.ready().keys("iAsk here").keys_until("\x1bxai-chat\r", b"chat-head-marker");
-    t.keys_until("\x1bxai-chat-abort\r", b"Microagent stopped");
+    t.keys_until("\x1bxai-chat-abort\r", b"The answer was stopped");
     closed(1);
     t.keys_until("\x18\x13", b"Wrote cancel.txt");
     assert_eq!(read(&file), "Ask here\n\nchat-head-marker\n", "the part that came stays");
@@ -166,7 +173,7 @@ fn standalone_ai_two_buffers_wait_for_answers_at_once() {
     t.keys("iSecond").keys_until("\x1bxai-chat\r", b"chat-head-marker");
     let requests = provider.requests();
     assert_eq!(requests.len(), 2, "the second request does not wait for the first");
-    assert_eq!(chat_request(&requests[1])["messages"], json!([{ "role": "user", "content": "Second" }]));
+    assert_eq!(chat_turns(&requests[1]), json!([{ "role": "user", "content": "Second" }]));
     let release = t.out.len();
     std::fs::write(provider.home.join("chat-continue"), "").unwrap();
     t.wait_for(release, b"chat-tail-marker");
@@ -193,7 +200,7 @@ fn standalone_ai_error_says_why_and_leaves_the_text() {
 }
 
 #[test]
-fn standalone_ai_microagent_sign_in_from_empty_scratch() {
+fn standalone_ai_sign_in_from_empty_scratch() {
     use std::os::unix::fs::PermissionsExt;
     let home = workdir("standalone-ai-login");
     let opener = home.join("xdg-open");
@@ -206,8 +213,7 @@ esac
     let mut t = Pty::spawn(&home, &["-nw"], &[("PATH", home.to_str().unwrap())]);
     t.ready().keys_until(":b *scratch*\r", b"*scratch*");
     t.keys("iKeep my draft").keys_until("\x03i", b"ai-login");
-    t.keys_until("\x03a", b"Connect provider");
-    t.keys_until("Connect provider\r", b"Connect provider:");
+    t.keys_until("\x1bxai-login\r", b"Sign in to:");
     t.keys_until("openai-codex / OAuth\r", b"Finish sign-in");
     t.wait_until("browser handed a Pi authorization URL", |_| home.join("browser").exists().then_some(()));
     t.keys_until("\x1bxai-chat-abort\r", b"Sign-in cancelled");
@@ -233,21 +239,18 @@ fn standalone_ai_uses_a_key_from_the_environment() {
 }
 
 #[test]
-fn standalone_ai_microagent_scratch_needs_no_note_or_project() {
+fn standalone_ai_scratch_needs_no_note_or_project() {
     let provider = Provider::start("standalone-ai-scratch", false);
     let mut t = provider.editor(&["-nw"]);
     t.ready().keys("iAsk here").keys_until("\x1bxai-chat\r", b"chat-tail-marker");
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
-    let body = chat_request(&requests[0]);
-    assert_eq!(body["messages"], json!([{ "role": "user", "content": "Ask here" }]));
+    assert_eq!(chat_turns(&requests[0]), json!([{ "role": "user", "content": "Ask here" }]));
     t.esc().keys("GoAgain").keys_until("\x03i", b"second-answer-marker");
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
-    let turns = chat_request(&requests[1])["messages"].as_array().unwrap();
-    assert_eq!(turns.len(), 3);
-    assert_eq!(turns[1]["role"], "assistant");
-    assert_eq!(turns[2]["content"].as_str().unwrap().trim(), "Again");
+    assert_eq!(chat_turns(&requests[1]), json!([{ "role": "user", "content": "Ask here" },
+        { "role": "assistant", "content": "chat-head-marker chat-tail-marker" }, { "role": "user", "content": "Again" }]));
     assert!(!provider.home.join("pi/chat.md").exists());
     t.keys_until("\x18\x03", b"discard unsaved changes");
     t.keys("y");
@@ -255,33 +258,29 @@ fn standalone_ai_microagent_scratch_needs_no_note_or_project() {
 }
 
 #[test]
-fn standalone_ai_microagent_session_keeps_metadata_out_of_the_prompt() {
+fn standalone_ai_microagent_sends_the_page_that_is_typed() {
     let provider = Provider::start("standalone-ai-session", false);
     let mut t = provider.editor(&["-nw"]);
-    t.ready().keys_until(" ga", b"C-c i send");
-    t.wait_for(0, b"fixture-chat");
+    t.ready().keys_until(" ga", b"*Microagent*");
     t.keys("## Context\rMara\rAsk here").keys_until("\x03i", b"chat-tail-marker");
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
-    let turns = chat_request(&requests[0])["messages"].as_array().unwrap();
-    assert_eq!(turns.len(), 1);
-    assert_eq!(turns[0]["content"], "## Context\nMara\nAsk here");
+    assert_eq!(chat_turns(&requests[0]), json!([{ "role": "user", "content": "## Context\nMara\nAsk here" }]));
     t.esc().keys(":qa!\r");
     assert_eq!(t.exit(), 0);
 }
 
 #[test]
-fn standalone_ai_microagent_keeps_unmarked_prose_local() {
+fn standalone_ai_marked_turns_are_all_that_is_sent() {
     let provider = Provider::start("standalone-ai-microagent", false);
     let file = provider.home.join("chapter.md");
     let text = "Private chapter\n\n<!-- ai:user -->\nTry a metaphor\n<!-- ai:end -->\n";
     std::fs::write(&file, text).unwrap();
     let mut t = provider.editor(&["-nw", "chapter.md"]);
-    t.ready().keys_until("\x1bxai-chat\r", b"chat-tail-marker");
+    t.ready().keys("G").keys_until("\x1bxai-chat\r", b"chat-tail-marker");
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
-    let body = chat_request(&requests[0]);
-    assert_eq!(body["messages"], json!([{ "role": "user", "content": "Try a metaphor" }]));
+    assert_eq!(chat_turns(&requests[0]), json!([{ "role": "user", "content": "Try a metaphor" }]));
     assert_eq!(read(&file), text);
     t.keys_until("\x18\x13", b"Wrote chapter.md");
     assert!(read(&file).contains("<!-- ai:assistant -->\nchat-head-marker chat-tail-marker\n<!-- ai:end -->"));
@@ -299,15 +298,14 @@ fn standalone_ai_rewrite_replaces_the_selection_only_after_review() {
     t.ready();
     for (round, answer) in ["no", "yes"].into_iter().enumerate() {
         t.keys("ggjv$h").keys_until(" gr", b"Rewrite how:");
-        t.keys_until("Much shorter\r", b"AI rewrite ready");
+        t.keys_until("Much shorter\r", b"The new text is ready");
         let requests = provider.requests();
         assert_eq!(requests.len(), round + 1);
-        let messages = chat_request(&requests[round])["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 2);
-        assert!(messages[0]["content"].as_str().unwrap().ends_with("Much shorter"));
-        assert_eq!(messages[1], json!({ "role": "user", "content": "old wording" }));
+        let turns = chat_turns(&requests[round]);
+        assert_eq!(turns[0], json!({ "role": "user", "content": "old wording" }));
+        assert_eq!(turns[2], json!({ "role": "user", "content": "Much shorter" }));
         let review = t.out.len();
-        t.esc().keys_until("\x1bxai-review-rewrite\r", b"Apply this AI rewrite?");
+        t.esc().keys_until("\x1bxai-review-rewrite\r", b"Make this change?");
         t.wait_for(review, b"- old wording");
         t.wait_for(review, b"+ chat-head-marker");
         t.keys(&format!("{answer}\r"));
@@ -320,6 +318,74 @@ fn standalone_ai_rewrite_replaces_the_selection_only_after_review() {
         }
     }
     t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn standalone_ai_answer_in_code_is_one_undo_step_and_point_stays() {
+    let provider = Provider::start("standalone-ai-code", true);
+    let file = provider.home.join("code.scm");
+    let text = "(define x 1)\n(define y 2)\n";
+    std::fs::write(&file, text).unwrap();
+    let mut t = provider.editor(&["-nw", "code.scm"]);
+    t.ready().keys("$").keys_until("\x1bxai-chat\r", b"chat-head-marker");
+    let requests = provider.requests();
+    assert_eq!(chat_turns(&requests[0]), json!([{ "role": "user", "content": "(define x 1)" }]));
+    let release = t.out.len();
+    std::fs::write(provider.home.join("chat-continue"), "").unwrap();
+    t.wait_for(release, b"chat-tail-marker");
+    t.keys("u").keys_until("\x18\x13", b"No changes need to be saved");
+    t.keys("\x12iZ").keys_until("\x18\x13", b"Wrote code.scm");
+    assert_eq!(read(&file), "(define x 1Z)\n\nchat-head-marker chat-tail-marker\n(define y 2)\n");
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+/// Everything about a request is said in init.scm: settings, presets, hooks and a command of one's own.
+#[test]
+fn standalone_ai_init_file_says_how_to_ask() {
+    let provider = Provider::start("standalone-ai-settings", false);
+    provider.init(r#"
+(set! ai-chat-system "Be brief.")
+(set! ai-chat-temperature 0.5)
+(ai-chat-make-preset 'base :system "Base." :max-tokens 50)
+(ai-chat-make-preset 'story :parents 'base :system '(:append " Story.") :temperature 1)
+(add-hook! 'ai-chat-prompt-transform-functions
+  (lambda (messages settings)
+    (map (lambda (m) (ai-chat-message (assq-ref m 'role) (regexp-replace (regexp "Mara") (assq-ref m 'text) "NAME"))) messages)))
+(add-hook! 'ai-chat-response-filter-functions 'string-upcase)
+(define-command (fixture-local) (setq-local ai-chat-temperature 0.25))
+(define-command (fixture-story) (ai-chat-apply-preset 'story 'buffer))
+(define-command (fixture-narrow) (narrow-to-region 9 21) (goto-char 21))
+(define-command (fixture-own)
+  (ai-chat-request "Own request" :temperature 0
+    :callback (lambda (answer info) (when (string? answer) (message "Own answer: ~a, ~a" answer (assq-ref info 'status)))))
+  #f)
+"#);
+    let file = provider.home.join("asked.txt");
+    std::fs::write(&file, "Private\nAsk for Mara\nPrivate too\n").unwrap();
+    let mut t = provider.editor(&["-nw", "asked.txt"]);
+    let sent = |number: usize| {
+        let requests = provider.requests();
+        assert_eq!(requests.len(), number);
+        let body = &requests[number - 1]["body"];
+        (body["messages"].clone(), body["temperature"].clone(), body["max_tokens"].clone())
+    };
+    t.ready().keys("\x1bxfixture-local\r").keys("\x1bxfixture-narrow\r");
+    t.keys_until("\x1bxai-chat\r", b"CHAT-TAIL-MARKER");
+    assert_eq!(sent(1), (json!([{ "role": "system", "content": "Be brief." }, { "role": "user", "content": "Ask for NAME" }]), json!(0.25), Value::Null));
+    t.keys("\x1bxwiden\r").keys_until("\x18\x13", b"Wrote asked.txt");
+    assert_eq!(read(&file), "Private\nAsk for Mara\n\nCHAT-HEAD-MARKER CHAT-TAIL-MARKER\nPrivate too\n");
+
+    t.keys_until("\x1bxfixture-own\r", b"Own answer: chat-head-marker chat-tail-marker, done");
+    assert_eq!(sent(2), (json!([{ "role": "system", "content": "Be brief." }, { "role": "user", "content": "Own request" }]), json!(0), Value::Null));
+
+    t.keys_until(":e other.txt\r", b"other.txt");
+    let other = t.out.len();
+    t.keys("iAsk").keys("\x1bxfixture-story\r").keys("\x1bxai-chat\r");
+    t.wait_for(other, b"CHAT-TAIL-MARKER");
+    assert_eq!(sent(3), (json!([{ "role": "system", "content": "Base. Story." }, { "role": "user", "content": "Ask" }]), json!(1), json!(50)));
+    t.esc().keys(":qa!\r");
     assert_eq!(t.exit(), 0);
 }
 
