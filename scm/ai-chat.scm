@@ -418,7 +418,8 @@ next turn goes after that. ai-chat-abort stops it. With C-u choose first how to 
              (for-each (lambda (setting) (ai-chat-set-setting! (car setting) (cdr setting) 'buffer))
                        (ai-chat--comment-settings (list entry) (lambda (at why) (message "~a" why))))))
        (ai-chat--attributes (caddr line))))))
-(add-hook! 'before-save-hook 'ai-chat--save-state)
+;; Last, since the places of the answers are those of the text that is written.
+(add-hook! 'before-save-hook 'ai-chat--save-state #t)
 (add-hook! 'find-file-hook 'ai-chat--restore-state)
 
 ;;;; Keys

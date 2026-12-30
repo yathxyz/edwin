@@ -368,6 +368,15 @@ test('the answers of a file are answers again when it is opened, where that is w
   assert.deepEqual([turns(), sent().temperature], [[['user', 'Ask'], ['assistant', 'A reply.'], ['user', 'More']], 0.4]);
 });
 
+test('the places of the answers are those of the text that is saved', async () => {
+  const b = await open('trimmed.md', 'Ask   \nmore');
+  b.editorconfig = new Map([['trim_trailing_whitespace', 'true']]); // as a file of one's own gets it from .editorconfig
+  await send('(setq-local ai-chat-save-state #t)');
+  await keys('ESC C-x C-s');
+  await until(() => !b.modified, 'the saved file');
+  assert.equal(b.text, 'Ask\nmore\n\nA reply.\n<!-- ai:state answers="11-19" -->\n');
+});
+
 test('a backend that is not there is said, and nobody else is asked', async () => {
   await ai.owner('(set! ai-chat-backend "nowhere")');
   try {

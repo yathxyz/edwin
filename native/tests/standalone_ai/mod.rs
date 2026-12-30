@@ -390,6 +390,65 @@ fn standalone_ai_init_file_says_how_to_ask() {
     assert_eq!(t.exit(), 0);
 }
 
+/// A model of one buffer beside the global one, an edited answer, a save that trims the text, a second start that knows
+/// the answers again, a selection, a topic, and the lists of models and tools.
+#[test]
+fn standalone_ai_answers_of_a_file_are_answers_after_the_next_start() {
+    let provider = Provider::start("standalone-ai-kept", false);
+    provider.init(&r#"
+(set! ai-chat-backend (ai-make-backend "Mine" 'openai-chat :url "@origin@" :key (credential "fake-model-key")
+  :models '("fixture-chat" "fixture-large")))
+(set! ai-chat-save-state #t)
+(define-command (fixture-large) (setq-local ai-chat-model "fixture-large"))
+(define-command (fixture-edit) (goto-char (point-min)) (search-forward "chat-head") (insert "-edited"))
+(define-command (fixture-more) (goto-char (point-min)) (search-forward "tail-marker") (insert "\n\nMore"))
+(define-command (fixture-topic) (ai-chat-set-topic) (goto-char (point-max)))
+(define-command (fixture-lists)
+  (let ((models (assq-ref (car (ai-models)) 'models)) (names (map (lambda (tool) (assq-ref tool 'name)) (ai-tools))))
+    (message "Lists: ~s ~a" models (if (memq 'list_buffers names) "tools" names))))
+(set-command-cooperative! 'fixture-lists)
+"#.replace("@origin@", provider.origin.trim()));
+    std::fs::write(provider.home.join(".editorconfig"), "root = true\n[*]\ntrim_trailing_whitespace = true\n").unwrap();
+    let file = provider.home.join("kept.md");
+    std::fs::write(&file, "Ask   \nmore").unwrap();
+    std::fs::write(provider.home.join("topic.md"), "# One\n\nPrivate\n\n# Two\n\nAbout two").unwrap();
+    let sent = |number: usize| {
+        let requests = provider.requests();
+        assert_eq!(requests.len(), number);
+        let mut turns = requests[number - 1]["body"]["messages"].as_array().unwrap().clone();
+        assert_eq!(turns.remove(0)["role"], "system");
+        (requests[number - 1]["body"]["model"].clone(), Value::from(turns))
+    };
+
+    let mut t = provider.editor(&["-nw", "kept.md"]);
+    t.ready().keys("\x1bxfixture-large\r").keys("G$").keys_until("\x1bxai-chat\r", b"chat-tail-marker");
+    assert_eq!(sent(1), (json!("fixture-large"), json!([{ "role": "user", "content": "Ask   \nmore" }])));
+    t.keys("\x1bxfixture-edit\r").keys_until("\x18\x13", b"Wrote kept.md");
+    let answer = "chat-head-edited-marker chat-tail-marker";
+    assert_eq!(read(&file), format!("Ask\nmore\n\n{answer}\n<!-- ai:state answers=\"11-51\" model=\"fixture-large\" -->\n"));
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+
+    let mut t = provider.editor(&["-nw", "kept.md"]);
+    t.ready().keys("\x1bxfixture-more\r").keys_until("\x1bxai-chat\r", b"second-answer-marker");
+    assert_eq!(sent(2), (json!("fixture-large"), json!([{ "role": "user", "content": "Ask\nmore" },
+        { "role": "assistant", "content": answer }, { "role": "user", "content": "More" }])));
+    t.esc().keys("ggviw").keys(" gj");
+    provider.wait_for_requests(&mut t, 3);
+    assert_eq!(sent(3), (json!("fixture-large"), json!([{ "role": "user", "content": "Ask" }])));
+
+    t.keys_until(":e topic.md\r", b"About two");
+    t.keys("G").keys("\x1bxfixture-topic\r").keys("\x1bxai-chat\r");
+    provider.wait_for_requests(&mut t, 4);
+    let (model, turns) = sent(4);
+    assert_eq!(model, "fixture-chat", "the model of kept.md is its own");
+    let text = turns.to_string();
+    assert!(text.contains("About two") && !text.contains("Private"), "only the topic is sent: {text}");
+    t.keys_until("\x1bxfixture-lists\r", b"Lists: (\"fixture-chat\" \"fixture-large\") tools");
+    t.esc().keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+}
+
 #[test]
 fn standalone_ai_inline_completion_only_edits_when_accepted() {
     let provider = Provider::start("standalone-ai-inline", false);
