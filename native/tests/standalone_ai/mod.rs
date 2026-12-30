@@ -168,7 +168,8 @@ fn standalone_ai_cancel_and_exit_end_the_request_at_the_provider() {
 fn standalone_ai_two_buffers_wait_for_answers_at_once() {
     let provider = Provider::start("standalone-ai-two", true);
     let mut t = provider.editor(&["-nw", "one.txt"]);
-    t.ready().keys("iFirst").keys_until("\x1bxai-chat\r", b"chat-head-marker");
+    // Two lines, so that the answers stand in different rows and the change of buffer draws the first one.
+    t.ready().keys("iFirst\rfile").keys_until("\x1bxai-chat\r", b"chat-head-marker");
     t.esc().keys_until(":e two.txt\r", b"two.txt");
     t.keys("iSecond").keys_until("\x1bxai-chat\r", b"chat-head-marker");
     let requests = provider.requests();
@@ -180,7 +181,7 @@ fn standalone_ai_two_buffers_wait_for_answers_at_once() {
     t.keys_until("\x18\x13", b"Wrote two.txt");
     t.esc().keys_until(":e one.txt\r", b"chat-tail-marker");
     t.keys_until("\x18\x13", b"Wrote one.txt");
-    for (name, asked) in [("one.txt", "First"), ("two.txt", "Second")] {
+    for (name, asked) in [("one.txt", "First\nfile"), ("two.txt", "Second")] {
         assert_eq!(read(provider.home.join(name)), format!("{asked}\n\nchat-head-marker chat-tail-marker\n"));
     }
     t.keys("\x18\x03");
