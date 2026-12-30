@@ -133,7 +133,7 @@ test('one key sends unsaved scratch, and replies keep their roles across turns',
   await keys('ESC');
 });
 
-test('Microagent opens a Markdown session with editable context and a private status line', async () => {
+test('Microagent opens an empty Markdown buffer, writes no heading and keeps its status out of the text', async () => {
   const read = Ed.readMini;
   await keys('SPC g a');
   const b = E.current;
@@ -144,16 +144,17 @@ test('Microagent opens a Markdown session with editable context and a private st
   const status = () => Ed.hooks.modeLine(b)?.join(' ') ?? '';
   await until(() => status().includes('tier-default'), 'session model');
   assert.match(status(), /plain/);
-  assert.equal(b.text, '## Context\n\n\n## Conversation\n\n');
-  await keys('C-c x M a r a C-c x T e s t ESC');
+  assert.equal(b.text, '');
+  await keys('# # SPC C o n t e x t RET M a r a RET RET T e s t ESC');
   Ed.readMini = async (prompt: string) => { assert.equal(prompt, 'Microagent: '); return 'Send'; };
   try {
     await keys('SPC g l');
     await until(() => b.text.endsWith('Test\n\nHello'), 'menu reply');
     assert.match(messages(), /Sending to anthropic .*tier-default/);
     const sent = JSON.stringify(lastModelMessages);
-    assert.match(sent, /Mara[\s\S]*Test/);
-    assert.doesNotMatch(sent, /## Context|## Conversation|tier-default|plain/);
+    assert.deepEqual((lastModelMessages as any[]).map(m => m.role), ['user']);
+    assert.match(sent, /## Context\\nMara\\n\\nTest/, 'a heading he wrote is text');
+    assert.doesNotMatch(sent, /tier-default|plain/);
     assert.match(status(), /9 in · 2 out/);
     assert.doesNotMatch(b.text, /9 in|tier-default/);
   } finally { Ed.readMini = read; }

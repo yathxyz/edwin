@@ -7,17 +7,14 @@ below it. `C-c a` opens the action menu.
 
 **For a dedicated session**, use `M-x microagent` or `SPC g a`. The
 `*Microagent*` buffer starts in Insert state in `microagent-mode`, derived
-from Markdown. Write your first prompt under **Conversation**. Press
-`C-c x` to add background in **Context** and again to return to the
-conversation. Use the same Send keys as everywhere else. Run `microagent`
-again to return to the session.
+from Markdown. It is empty: write your first prompt anywhere in it. Nothing is
+inserted but the replies, and a heading you write is text like any other. Use the
+same Send keys as everywhere else. Run `microagent` again to return to it.
 
-The context stays editable and accompanies each unselected prompt. The
-two section labels, model, preset and token counters stay out of the
+The model, preset and token counters stay out of the
 request. The mode line shows the current model and preset, then the
 provider's input and output token counts for the last completed round
-when reported. A selection overrides the context and conversation for
-one request. Keep the two headings intact.
+when reported. A selection overrides the conversation for one request.
 
 ## Connect once
 
@@ -52,7 +49,6 @@ below if you want to keep roles across visits.
 | Send in Markdown | `C-c RET` | `ai-chat` |
 | Choose an action | `C-c a` or `SPC g l` | `microagent-menu` |
 | Open or resume a Microagent session | `SPC g a` | `microagent` |
-| Switch between context and conversation | `C-c x` in Microagent | `microagent-context` |
 | Start or clear a Markdown topic | Action menu | `ai-chat-set-topic` |
 | Choose provider and model | `SPC g L` | `microagent-model` |
 | Connect provider | Action menu | `microagent-login` |

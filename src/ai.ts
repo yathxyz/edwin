@@ -895,20 +895,6 @@ D('%ai-chat-markdown', 'text final?', 'Keep streamed Markdown from creating anot
   chatMarkdown(str(text), final === true));
 D('%ai-note-close-fence', 'text', 'The closing fence for the unmatched Markdown fence in TEXT, or an empty string.', ([text]: SchemeValue[]) =>
   openFence(str(text)));
-// The session is a Markdown document. Keep model information and actual
-// usage out of its text, so neither the provider nor a saved draft gets it.
-function sessionSections(b: EdBuffer) {
-  const title = '## Context\n', chat = '\n## Conversation\n';
-  if (b.rope.slice(0, title.length) !== title)
-    return signal('user-error', 'Restore the ## Context heading or switch to Markdown mode');
-  const boundary = b.rope.slice(0, b.rope.length).indexOf(chat, title.length);
-  if (boundary < 0 || !Markdown.headingLevel(b, boundary + 1))
-    return signal('user-error', 'Restore the ## Conversation heading below ## Context');
-  return [title.length + 1, boundary + 1, boundary + chat.length + 1];
-}
-D('%microagent-sections', '', 'Session context bounds and conversation start.', () =>
-  sessionSections(cur()) ?? signal('user-error', 'Expected ## Context and ## Conversation headings'));
-
 const priorLine = Ed.hooks.modeLine;
 Ed.hooks.modeLine = b => {
   if (b.mode !== 'microagent-mode') return priorLine?.(b);
@@ -1042,18 +1028,9 @@ D('%ai-note-regions', 'from to point mark', 'Return #(format blocks) with one-ba
     if (!b.rope.slice(start - 1, end - 1).trim()) return signal('user-error', 'Empty selection');
     return [intern('plain'), listOf([[intern('user'), start, end, end, NIL]])];
   }
-  const sections = b.mode === 'microagent-mode' && sessionSections(b);
-  const conversation = sections ? sections[2] : from;
-  const context: SchemeValue[][] = [];
-  if (sections) {
-    if (from !== 1 || to !== b.rope.length + 1) return signal('user-error', 'Widen the session to include its context');
-    if (point < conversation) return signal('user-error', 'Use C-c x to return to the conversation');
-    const [a, z] = sections;
-    if (b.rope.slice(a - 1, z - 1).trim()) context.push([intern('context'), a, z, z, NIL]);
-  }
-  const text = Markdown.isMarkdown(b) ? b.rope.slice(conversation - 1, to - 1) : '';
-  const topic = text.includes('<!-- ai:topic') && chatTopic(b, text, conversation, point);
-  const ranges = topic || [{ start: conversation, end }];
+  const text = Markdown.isMarkdown(b) ? b.rope.slice(from - 1, to - 1) : '';
+  const topic = text.includes('<!-- ai:topic') && chatTopic(b, text, from, point);
+  const ranges = topic || [{ start: from, end }];
   const marked: SchemeValue[][] = [];
   if (text.includes('<!-- ai:')) {
     for (const range of ranges) {
@@ -1065,7 +1042,7 @@ D('%ai-note-regions', 'from to point mark', 'Return #(format blocks) with one-ba
       // More specific per-turn attributes win over heading defaults.
       const last = marked.at(-1)!;
       if (topic && topic[0].settings) last[4] = listOf([...L.arr(last[4]), ...L.arr(topic[0].settings)]);
-      return [intern('markdown'), listOf([...context, ...marked])];
+      return [intern('markdown'), listOf(marked)];
     }
   }
   const spans: SchemeValue[][] = [];
@@ -1085,7 +1062,7 @@ D('%ai-note-regions', 'from to point mark', 'Return #(format blocks) with one-ba
   }
   if (topic && spans.length) spans.at(-1)![4] = topic[0].settings ?? NIL;
   if (spans.at(-1)?.[0] !== intern('user')) return signal('user-error', 'Type a prompt after the reply or select text to send');
-  return [intern('plain'), listOf([...context, ...spans])];
+  return [intern('plain'), listOf(spans)];
 });
 D('%ai-note-answer', 'text', 'Quote reserved markers in generated text and close incomplete code fences.', ([value]: SchemeValue[]) => {
   let fence: string | null = null;

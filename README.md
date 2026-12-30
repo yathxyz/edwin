@@ -84,8 +84,8 @@ Start in `*scratch*` or any editable text buffer. Type a prompt and press
 `C-c i`. [AI chat](docs/microagent.md) (`M-x ai-chat`) inserts the reply inline.
 Type below it to continue, or select a passage to send just that text.
 `C-c a` opens the menu. Use `M-x ai-chat-set-topic` to branch at a Markdown
-heading. `M-x microagent` opens a dedicated Markdown session with editable
-context and a model, preset and token display. `C-c x` switches sections.
+heading. `M-x microagent` opens an empty Markdown buffer for a conversation, with
+the model, preset and tokens in its mode line.
 
 Pi AI uses the editor owner's existing Pi credentials. Standalone Edwin runs
 the SDK in a private Node child. Attached frames use edwind. See

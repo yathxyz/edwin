@@ -184,16 +184,14 @@ fn standalone_ai_microagent_scratch_needs_no_note_or_project() {
 fn standalone_ai_microagent_session_keeps_metadata_out_of_the_prompt() {
     let provider = Provider::start("standalone-ai-session", false);
     let mut t = provider.editor(&["-nw"]);
-    // Markdown colors the hashes separately from the heading text.
-    t.ready().keys_until(" ga", b"C-c x context");
+    t.ready().keys_until(" ga", b"C-c i send");
     t.wait_for(0, b"fixture-chat");
-    t.keys("\x03xMara\x03xAsk here").keys_until("\x03i", b"second-answer-marker");
+    t.keys("## Context\rMara\rAsk here").keys_until("\x03i", b"chat-tail-marker");
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
     let turns = chat_request(&requests[0])["messages"].as_array().unwrap();
-    assert_eq!(turns.len(), 2);
-    assert_eq!(turns[0]["content"].as_str().unwrap().trim(), "Mara");
-    assert_eq!(turns[1]["content"].as_str().unwrap().trim(), "Ask here");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["content"], "## Context\nMara\nAsk here");
     t.esc().keys(":qa!\r");
     assert_eq!(t.exit(), 0);
 }

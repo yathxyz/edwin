@@ -122,7 +122,7 @@
   (let* ((session? (derived-mode-p 'microagent-mode))
          (choices (append '(("Send" . ai-chat) ("Model" . microagent-model)
                             ("Preset" . microagent-preset-select) ("Connect provider" . microagent-login))
-                          (if session? '(("Context" . microagent-context)) '(("Open Microagent" . microagent)))
+                          (if session? '() '(("Open Microagent" . microagent)))
                           (if (derived-mode-p 'markdown-mode)
                               '(("Set topic" . ai-chat-set-topic) ("Mark prompt" . microagent-prompt)) '())
                           '(("Cancel" . microagent-abort))))
@@ -167,31 +167,20 @@
   #f)
 
 (define-derived-mode microagent-mode markdown-mode "Microagent"
-  "A Markdown session with editable context and a session status line."
+  "A Markdown conversation with the model, preset and tokens in its mode line."
   (%microagent-refresh))
 
-(define-command (microagent-context)
-  "Move between the session's context section and the end of the conversation."
-  (interactive)
-  (unless (derived-mode-p 'microagent-mode) (user-error "Open M-x microagent first"))
-  (let ((bounds (%microagent-sections)))
-    (goto-char (if (< (point) (vector-ref bounds 2))
-                   (point-max) (vector-ref bounds 1)))))
-
 (define-command (microagent)
-  "Open or resume the dedicated Markdown session."
+  "Open or resume the dedicated Markdown conversation."
   (interactive)
   (let ((buf (get-buffer-create "*Microagent*")))
     (set-window-buffer (selected-window) buf)
     (with-current-buffer buf
-      (when (= (point-min) (point-max)) (insert "## Context\n\n\n## Conversation\n\n"))
       (if (derived-mode-p 'microagent-mode) (%microagent-refresh)
           (microagent-mode))
       (goto-char (point-max))
       (when (and evil-state (not (eq? evil-state 'insert))) (evil-insert-state))
-      (message "C-c i send · C-c x context · C-c a menu"))))
-
-(define-key microagent-mode-map "C-c x" 'microagent-context)
+      (message "C-c i send · C-c a menu"))))
 
 (when (bound? 'evil-insert-state-map)
   (evil-define-key '(normal visual) 'global
