@@ -36,19 +36,16 @@ alists with `kind` and `request-id`. `start` has `backend` and `model`; `text` h
 `stop` has `reason` and an optional `condition` (`#f` if none). After it,
 `ai-next` returns `#f`. `ai-collect` returns `text`, `calls`, `usage`, `reason`,
 `condition`, and `applied`. Calls are data, not executed: the collector returns
-them only when `reason` is `tools`. Anthropic and OpenAI chat support this API;
-browser-only GPTel and artifact sampling have separate adapters and tool loops.
+them only when `reason` is `tools`. Anthropic and OpenAI chat support this API.
 
 In native and attached Edwin, `ai-chat` accepts an explicit scratch
 prompt without a file. A Pi profile without project rules can ask for one-time
 approval of the exact current-file prompt. Additional file context still needs
 an allowed canonical source. Approve remote file sends in the initiating frame
 with `M-x ai-review-disclosure`. A stale or declined snapshot sends
-nothing and inserts no separator. For a Scheme `gptel-request`, pass
-`:source snap` with `(assq-ref snap 'text)` when the string came from a buffer,
-or include a `source` field in each structured message with buffer provenance;
-`:project` supplies the project root when needed. Unsourced system and
-assistant history are loopback-only.
+nothing and inserts no separator. Give `ai-message` the `ai-region` snapshot as
+its source when the string came from a buffer. Unsourced system and assistant
+history are loopback-only.
 
 To observe text, evaluate `(add-hook! 'ai-chunk-hook 'my-chunk)` after defining
 `(my-chunk request-id delta scope)`. The scope includes `recipient` and `session`.
@@ -80,7 +77,3 @@ same buffer and initiating frame. Read the diff (`C-v`/`M-v` or `PgDn`/`PgUp`
 to scroll). Type `yes` and `RET` to apply one replacement. Editing or closing
 the target invalidates the proposal. Declining, cancelling, or a truncated
 answer leaves the region alone.
-
-To render a session log, pass `(ai-destination 'chat (cons session buffer))`
-and run the job on that session's queue. The output-only `(ai-destination 'chat
-buffer)` still appends deltas at a marker without ever reading the buffer as input.

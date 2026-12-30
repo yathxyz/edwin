@@ -1,18 +1,10 @@
 # Scoped AI tools in Edwin
 
-In standalone Edwin or an attached frame, set the editor owner's current
-backend to a loopback model, visit a file buffer and run `M-x ai-agent`.
-Only that buffer is in scope. When an edit is proposed, run
-`M-x ai-review-tool` on the initiating frame. Review the exact arguments and
-buffer diff, then type `yes` to apply one attributed edit, or `no` to decline.
-Nothing saves the file. `M-x list-jobs` shows progress (`c` cancels). Reopen the
-transcript with `M-x ai-chat-open`; `M-x ai-agent` there continues the session.
-
-The tool driver uses the shared gptel preset catalog (`ai-agent-preset` selects
-one; default `assistant`). This assistant advertises only scoped
-`list_buffers`, `read_buffer`, `edit_buffer`, and `insert_text`, not the legacy
-assistant's whole-store access or automatic memory. The `default`, `quick-lookup`
-and `complex` presets retain their tier and sampling options. For editable Markdown turns, attach tools to a
+A tool is a Scheme procedure with a name, a schema and an effect tier. When a
+tool that writes is proposed, run `M-x ai-review-tool` on the initiating frame.
+Review the exact arguments and buffer diff, then type `yes` to apply one
+attributed edit, or `no` to decline. Nothing saves the file. `M-x list-jobs`
+shows progress (`c` cancels). For editable Markdown turns, attach tools to a
 [Microagent preset](microagent.md).
 
 ## Paste a tool into `M-x scheme-repl`
@@ -33,13 +25,19 @@ file, process, or network tool; the only transport is the selected model.
         (let ((text (string-trim (assq-ref args 'text))))
           (if (string-null? text) 0 (length (regexp-split (regexp "\\s+") text)))))))
   (define (allow-local-read tool args scope) '(allow))
+  (define (ask-with-tools session text tools)
+    (ai-start "Tools"
+      (lambda (cancel)
+        (ai-run-turn session (ai-message 'user text) tools local-tools-model '()
+          allow-local-read (ai-destination 'value #f) cancel))
+      session))
   (define local-tool-job
-    (ai-agent-submit local-tool-chat "Use count_words on: pairs hold two values"
-      (list count-words) local-tools-model '() allow-local-read))
+    (ask-with-tools local-tool-chat "Use count_words on: pairs hold two values"
+      (list count-words)))
   #f)
 ```
 
-`ai-run-turn` is the underlying Scheme driver. It collects one round, appends it,
+`ai-run-turn` collects one round, appends it,
 dispatches valid calls, appends their results, and asks again within its budget.
 It never retries an effect. Only complete call/result groups can reach the next
 request, and tool traffic in this path is loopback-only. A persisted result whose
@@ -55,9 +53,8 @@ model reply pasted into Scheme. A resolver returns `(allow)`, `(ask reason)`, or
 resolver says `allow`. A trusted tool's optional preparation callback must only
 prepare a preview and target recheck, not perform the effect.
 
-The standalone browser artifact has a separate `ai-allow-model-scheme`
-setting. Microagent never advertises an evaluator by default. Register
-only tools whose code and scope you trust.
+No tool evaluates Scheme from a model. Register only tools whose code and scope
+you trust.
 
 ## Enable second-brain explicitly
 
@@ -77,8 +74,7 @@ service request.
   (define memory-tool-chat (ai-session "second-brain memory" #f #f))
   (define-command (ask-local-memory text)
     (interactive "sMemory question: ") (:where 'server)
-    (ai-agent-submit memory-tool-chat text (list (car (ai-brain-tools)))
-      local-tools-model '() allow-local-read)
+    (ask-with-tools memory-tool-chat text (list (car (ai-brain-tools))))
     #f)
   #f)
 ```

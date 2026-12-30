@@ -1,6 +1,6 @@
 # Edwin AI: requests, tools, and hooks
 
-Rewrites, completions, chats, and assistants should differ in the Scheme that connects them.
+Rewrites, completions and chats should differ in the Scheme that connects them.
 A request does not edit text or run tools; the caller decides what happens next.
 
 ## 1. What exists today
@@ -11,12 +11,11 @@ attached to edwind instead uses the daemon as its editor owner.
 | Code | Responsibility |
 | --- | --- |
 | `server/ai.mts`, `server/ai-context.mts`, `server/ai-tools.mts` | Shared jobs, provenance, disclosure and narrow tool dispatch. |
-| `server/ai-session.mts`, `server/ai-chat.mts`, `server/ai-inline.mts` | Shared transcript, approval decisions, and completion controller. |
+| `server/ai-session.mts`, `server/ai-inline.mts` | Shared session log and completion controller. |
 | `server/ai-models.mts`, `server/pi-provider.mts` | Same catalog, origin-bound credentials, and HTTP provider rounds on both owners. |
 | `server/ai-daemon.mts`, `native/js/ai-runtime.mts` | Owner-specific frame I/O, cooperative evaluation, and file identity. Native V8 loads the shared modules in process and uses native HTTP(S); edwind uses its journal and frame protocol. |
-| `src/ai.ts`, `src/sync.ts` | Shared editor commands, review windows and ghosts. The browser-only GPTel adapter and published artifact continue to have their own capabilities and key storage. |
-| `server/ai-external.mts`, `server/ai-acp-protocol.mts` | Shared external ACP driver, protocol, and review flow. The native owner connects directly to the pinned child; attached desktops relay its stdio. |
-| `scm/microagent-commands.scm`, `scm/microagent.scm`, `scm/ai-agent.scm` | Keys, conversation, reply filters and the bounded local tool loop. |
+| `src/ai.ts`, `src/sync.ts` | Backend data, prompt markers, review windows and ghosts. A page without an editor owner has no AI. |
+| `scm/microagent-commands.scm`, `scm/microagent.scm` | Keys, conversation, reply filters and the bounded local tool loop. |
 | `native/js/pi-provider.mts`, `server/pi-worker.mts` | Private pipes between standalone V8 and the same Pi AI SDK adapter used in edwind. |
 
 ## 2. Building blocks
@@ -37,8 +36,8 @@ ports and model names to match the servers actually running.
 ```
 
 Plain data, no live connection. `openai-chat` names the OpenAI-compatible chat
-adapter; `llama-infill` names llama.cpp's prefix/suffix adapter. Anthropic and
-artifact adapters use the same shape. `credential` is an opaque handle or `#f`,
+adapter; `llama-infill` names llama.cpp's prefix/suffix adapter. The
+Anthropic adapter uses the same shape. `credential` is an opaque handle or `#f`,
 never a secret; `file-rules` are allow/deny rules for this recipient (see §5).
 Step 1 ships registration and lookup; see [the worked backend example](ai-backends.md).
 
@@ -50,8 +49,7 @@ Step 1 ships registration and lookup; see [the worked backend example](ai-backen
 `(ai-start label (lambda (cancel) ...) [session]) -> job`
 
 These calls run on either editor owner for OpenAI chat and Anthropic. See the
-[worked request and rewrite](ai-requests.md). The artifact continues to own
-its multi-round sampling bridge; it is not a single-round adapter.
+[worked request and rewrite](ai-requests.md).
 
 ```scheme
 (ai-start "Hello" (lambda (cancel)
@@ -132,7 +130,7 @@ snapshots. Preserve sources; don't change the log. Check disclosure after hooks.
 Use the `transforms` request option or call
 `ai-context` directly. Keep unchanged prompt objects; label derived file text
 with its `ai-region` snapshot or use `ai-sources` for multiple snapshots.
-See [the worked context and chat example](ai-sessions.md).
+See [the worked context and session example](ai-sessions.md).
 
 ### Session
 
@@ -153,7 +151,7 @@ A failed save does not advance the log. Inspect all entries with
 projects messages and finished replies, not partial replies from failed turns.
 Only complete call/result groups join the projection. Replayed results without
 live source provenance retain the call ID, but not the lost source's payload.
-Closing a view has no effect; `(ai-session-close! session)` cancels work, not the log.
+`(ai-session-close! session)` cancels work, not the log.
 
 Compaction summarizes through `cut`, keeps the suffix and retains old entries
 for inspection and forks. Never cut inside a call/result pair. `ai-fork!` links to
@@ -177,14 +175,11 @@ pin the version for the turn, and run each step through `ai-dispatch!`.
 (define value-target (ai-destination 'value #f))
 ```
 
-`value` leaves the reply to the caller; `chat` takes a `(session . buffer)` pair,
-renders the log and streams a pending answer without reading headings as input.
+`value` leaves the reply to the caller.
 `region` previews a diff and commits one undo group after a `done` and user
 approval. A snapshot carries `text`, buffer identity, bounds, revision and source;
 recheck at commit. `ghost` takes an `(ai-inline-point)` snapshot in a frame's
 server command and displays an inline insertion without editing.
-`ai-chat-view` returns a read-only transcript and `ai-chat-submit` is
-the plain driver. The original output-only buffer target remains usable.
 Region jobs wait for `ai-review-rewrite` in the target buffer on the initiating
 frame; the editor owner checks the revision again after approval.
 
@@ -205,28 +200,11 @@ requests; both triggers run the suppression hook. `llama-infill` is
 loopback-only and can send supplemental context but not a one-off instruction.
 See [the worked completion example](ai-completion.md).
 
-### External I/O and ownership
-
-`(ai-agent-client argv rules resolver) -> driver`  
-`(driver session user-message destination cancel) -> reply`  
-`(ai-program argv input cancel [directory]) -> stdout or condition`
-
-The Agent Client Protocol uses JSON-RPC over the child's input/output pipes.
-The editor owner runs the driver, session log, policy and job. The initiating
-desktop owns the pipes and requires a live, one-time launch review. In
-standalone both run in the same process; in attached Edwin the desktop relays
-the child's stdio and edwind never starts it. The driver sends fresh text,
-streams agent text, and mediates once-only permissions. It resumes only when
-the same peer supports it, and rejects peer requests for editor file or
-terminal access.
-`ai-program` is for trusted tools: approved literal arguments and separate
-stdin, bounded stdout and time, nonzero status as an error, no shell.
-See [the external agent walkthrough](ai-external.md).
+### Ownership
 
 The editor owner runs Scheme tasks, policy, hooks, log writes and buffer effects.
 In attached Edwin the daemon owns shared state; the frame owns prompts and ghost
-text. Transport and child I/O wait asynchronously. Use workers only for expensive
-pure scans or transforms; send snapshots and plain results, not live buffers,
+text. Transport waits asynchronously. Use workers only for expensive pure scans or transforms; send snapshots and plain results, not live buffers,
 credentials, hooks or tool procedures.
 
 ## 3. Hooks
@@ -286,21 +264,19 @@ commands. A command that starts a job returns `#f` so keys keep working.
 ;; A frame command can call (ai-inline-accept! 'word).
 ```
 
-### c. Chat in a buffer
+### c. Chat in a session
 
 ```scheme
 (define chat-log (ai-session "Chat" #f #f))
-(define (chat-model session prompt destination cancel)
+(define (chat-turn session prompt destination cancel)
   (ai-append! session 'message prompt)
   (let ((r (ai-collect (ai-request (ai-history session) '() local-chat '() cancel) destination)))
     (ai-append! session 'reply r) r))
-(define chat-driver chat-model)
 (define-command (chat-send text)
   (interactive "sChat: ")
-  (let ((driver chat-driver) (b (get-buffer-create "*AI chat*")))
-    (switch-to-buffer b)
-    (ai-start "Chat" (lambda (cancel)
-      (driver chat-log (ai-message 'user text) (ai-destination 'chat (cons chat-log b)) cancel)) chat-log))
+  (:where 'server)
+  (ai-start "Chat" (lambda (cancel)
+    (chat-turn chat-log (ai-message 'user text) (ai-destination 'value #f) cancel)) chat-log)
   #f)
 ```
 
@@ -318,7 +294,7 @@ commands. A command that starts a job returns `#f` so keys keep working.
   (let ((s (ai-session "Agent" #f #f)))
     (ai-start "Agent" (lambda (cancel)
       (run-agent s (ai-message 'user text) (list word-count day-number) ask-first
-                 (ai-destination 'chat (cons s (ai-chat-view s))) cancel)) s))
+                 (ai-destination 'value #f) cancel)) s))
   #f)
 ```
 
@@ -336,19 +312,9 @@ valid call/result pairs. When cancelled, dispatch refuses any remaining calls.
 (ask-child chat-log "Count the words in this sentence.")
 ```
 
-### f. An external agent in the same buffer
+### f. An assistant with opt-in second-brain memory
 
-Set `ai-chat-external-driver` to a configured `ai-agent-client`, then use
-`M-x ai-chat-use-external` and `M-x ai-chat-send` in the same chat view.
-`M-x ai-chat-use-local` switches back. Neither switch sends old history;
-`M-x ai-chat-export-to-agent` can send a separately reviewed Markdown export of
-original typed prompts. Peer permissions use `M-x ai-review-tool`. Peer operations are
-never dispatched to Edwin's tools, files or terminal.
-
-### g. An assistant with opt-in second-brain memory
-
-edwind never launches local processes (R4.45). Its Step 4 example uses the
-connection to second-brain that edwind has, not `ai-program`. Both fixed operations show
+The tools use the connection to second-brain of the editor owner. Both fixed operations show
 the second-brain recipient and exact inputs through `ai-review-tool`. A timer has no
 live initiating frame and cannot authorize service access.
 
@@ -356,7 +322,9 @@ live initiating frame and cannot authorize service access.
 (define assistant-log (ai-session "Assistant" #f #f))
 (define-command (ask-assistant text)
   (interactive "sAssistant: ") (:where 'server)
-  (ai-agent-submit assistant-log text (list (car (ai-brain-tools))) local-chat '() ask-first)
+  (ai-start "Assistant" (lambda (cancel)
+    (run-agent assistant-log (ai-message 'user text) (list (car (ai-brain-tools)))
+               ask-first (ai-destination 'value #f) cancel)) assistant-log)
   #f)
 ```
 
@@ -370,7 +338,6 @@ adding the tool that saves notes. Neither operation is part of the default prese
 | Read buffers, files, or memory | Check scope before access and again before disclosure. Read is not permission to send. Keep secrets, auth output, and credential files out of all tool results. |
 | Edit buffers, write files, or add memory | Approve the exact arguments and target. Prefer a diff, use one attributed editor undo group, and invalidate approval on a changed target. A file or service write needs its own undo/backup if available; don't imply buffer undo reverses it. |
 | Launch a program, evaluate Scheme, load a native module | These can run with the user's rights. No generic shell, `eval_scheme`, `image_define`, or `load-module` in default tool lists. User-added execute tools require live per-call approval of the full code or executable, arguments and scope; no timer grants. Native modules are loaded by the user, not a model tool. A worker does not make arbitrary code safe. |
-| Start or grant access to an external agent | Approve the executable, directory, environment and recipients before launch; mediate permission prompts and cancel when no owner can answer. Unless isolated by the host, a process can read files or use the network without asking Edwin. Trust the executable or refuse to launch it. |
 
 Use `project-trust` from the in-flight branch as a ceiling, not as tool approval.
 Main has no such gate to call today. Until it lands, refuse project-provided AI
@@ -389,7 +356,7 @@ replay honors revocations and pending calls must recheck the grant before runnin
 Never auto-evaluate a proposal or replay it in the editor image. If the user wants
 arbitrary Scheme, save the proposal as text for review and load it as user code.
 
-Check outbound messages, attachments, tool results and agent prompts against the
+Check outbound messages, attachments and tool results against the
 actual recipient, including fallback and redirects. Explicit scratch prompts go to the displayed recipient. A Pi profile
 without file rules can submit the current file prompt for one-time review.
 The user sees the exact messages. Additional file sources and derived text
@@ -403,9 +370,6 @@ rules to the backend's endpoint as well as its name.
 Microagent and the single-round API use the editor owner's context policy.
 Remote file sends need `M-x ai-review-disclosure` on the initiating frame.
 An explicit scratch turn authorizes its own text at the displayed recipient.
-Browser-only GPTel shows a separate send review.
-External agent turns do not carry file or tool capabilities; an explicit
-export includes only messages actually entered at an interactive chat prompt.
 
 ## 6. What Edwin must supply
 
@@ -416,7 +380,7 @@ export includes only messages actually entered at an interactive chat prompt.
 | Jobs, progress, cancel | `Ed.jobs.start` tracks owner-side jobs; `list-jobs` shows them. | `ai-start` runs bodies on the editor owner's cooperative evaluator. Approval waits are job progress, not tool results. |
 | Ghost text | The frame renders inline items in native windows, terminals and attached web views. | One transient, revision-bound display item, never buffer text; use regular undo for inserts. |
 | Timers | **Present.** `run-with-timer`, `cancel-timer` in `src/editor-prims.ts` and `server/threads.mts`; daemon also has `run-at-time`. | Schedule triggers; keep the task out of the timer callback and don't overlap runs. |
-| Process I/O and project trust | **Present on the desktop.** `Ed.proc` owns native argv pipes. `project-trust` does not waive AI approval. | Relay bounded pipes from the initiating desktop through live approval; no subprocesses in edwind or the browser, no inherited environment or automatic project grants. |
+| Project trust | **Present on the desktop.** `project-trust` does not waive AI approval. | No automatic project grants. |
 
 ## 7. Build order
 
@@ -424,35 +388,21 @@ export includes only messages actually entered at an interactive chat prompt.
    data shape and registry per owner, one place for shared endpoint defaults.
    Import model settings from `edit.json`; leave host-specific credential reads
    and HTTP I/O in adapters.
-2. Add the single-round event stream and run it in the existing editor job registry. Move chat display and
-   rewrites to destinations. Keep the existing tool-enabled chat working through
-   its current loop while migrating provider formats one at a time. Keep the
-   artifact sampling tool bridge where the host owns rounds; don't advertise it
-   as supporting a Scheme-driven tool loop unless it can expose single rounds.
-3. Reconstruct Microagent history from the buffer. Leave existing saved
-   sessions untouched.
-4. Ship the sole dispatcher, approval, and the Scheme loop; move local tools and
-   compatible presets across together. Then add child sessions, versioned
-   procedures and the second-brain example. Keep old-format transcripts readable.
-   `ai-agent` uses the shared preset catalog and scoped tools;
-   legacy provider-owned loops keep their existing commands and transcripts.
+2. Add the single-round event stream and run it in the existing editor job registry. Move
+   rewrites to destinations.
+3. Reconstruct Microagent history from the buffer.
+4. Ship the sole dispatcher, approval, and the Scheme loop. Then add child
+   sessions, versioned procedures and the second-brain example.
 5. Ship the completion source and ghost destination, manual first. Add partial
    acceptance, suppression and opt-in automatic scheduling without changing Corfu.
    The frame owns scheduling and insertion; the editor owner runs policy and the request job.
-6. Ship the external protocol driver against the same chat view and permission
-   gates. Leave the existing hub viewer and chat behavior intact.
-   The attached desktop provides the reviewed stdio transport; edwind remains the owner.
 
 ## 8. Questions for the author
 
-1. Make the session log or the chat buffer authoritative? **Log.** Import old
-   chats and let edits to past turns make a fork; never silently change history.
-2. Can a model define a Scheme tool body live? **Not by default.** Let it propose
+1. Can a model define a Scheme tool body live? **Not by default.** Let it propose
    versioned steps over approved tools; user review and ordinary loading for code.
-3. How much context should leave the machine? **Typed text only by default.**
+2. How much context should leave the machine? **Typed text only by default.**
    Grant per-backend, per-project file rules rather than a global sharing toggle.
-4. Carry history to an external agent on switch? **No.** Keep the same view and
-   offer a separate, reviewed export if the user wants continuity.
-5. Where should the first general I/O jobs run? **On the editor owner's scheduler.**
+3. Where should the first general I/O jobs run? **On the editor owner's scheduler.**
    Use workers only for measured pure work or nonblocking transport; keep live
    Scheme objects on the editor owner.

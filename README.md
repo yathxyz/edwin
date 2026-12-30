@@ -89,9 +89,9 @@ the model, preset and tokens in its mode line.
 
 Pi AI uses the editor owner's existing Pi credentials. Standalone Edwin runs
 the SDK in a private Node child. Attached frames use edwind. See
-[backend setup](docs/ai-backends.md) for local servers. [Read-only transcripts
-and external agent sessions](docs/ai-sessions.md) and [inline completion](docs/ai-completion.md)
-have their own commands.
+[backend setup](docs/ai-backends.md) for local servers,
+[inline completion](docs/ai-completion.md), and [requests](docs/ai-requests.md),
+[sessions](docs/ai-sessions.md) and [tools](docs/ai-tools.md) for use from Scheme.
 
 Standalone desktop Edwin installs modules by name: `M-x module-install RET edwin-example RET` or
 `edwin --module-install edwin-example`. Review the URL, version and SHA-256 before approving. Modules run
@@ -655,7 +655,7 @@ See [Buffer history](docs/history.md) for branching undo and the daemon journal 
 | `scm/lsp.scm`, `src/lsp.ts`, `test/lsp-servers.test.mts` | the server table, evaluated by edwin and by each edwinclient frame alike: nixd (its nixpkgs the root's flake's, else `<nixpkgs>`), rust-analyzer, gopls, pyright, terraform-ls, clangd, typescript-language-server and harper-ls (Markdown), each found on PATH (in edwinclient the table as shipped: edwind's init.scm cannot redeclare a server there); `define-language-server`'s `:settings` (JSON as Scheme, or a procedure of the root), answered by section to `workspace/configuration` and sent in `workspace/didChangeConfiguration`; a stand-in server, and the table's nixd, pyright and harper-ls (`edwin-lsp`); stand-in `nixd`s found on PATH by edwin and edwinclient (`tests/terminal.rs`) |
 | `src/lsp.ts`, `src/editor-core.ts`, `src/editor-prims.ts`, `src/file-tree.ts`, `test/lsp-watched-files.test.mts` | watched files: a server's `workspace/didChangeWatchedFiles` registrations (globs as strings or relative to a base, by kind), told of the files Edwin writes or removes through `Ed.Store`, the visited files auto-revert's look finds changed, gone or back, and the names a followed dired listing gains or loses; nothing under the temporary directory or in a --private session; no inotify (`edwin-lsp`) |
 | `src/lsp.ts`, `src/proc.ts`, `test/lsp-direnv.test.mts` | Language server startup and restart use the project tool trust decision: clean environment and an absolute outside executable when untrusted, revalidated direnv environment when trusted. Visits do not wait on background startup (`edwin-lsp`). |
-| `test/models.test.mts` | the model layer against a real edwind and a loopback backend (`edit-security`): credentials, http-request, backends, sample, gptel, usage, and the backends an init.scm declares, which edwind loads after its modules |
+| `test/models.test.mts` | the model layer against a real edwind and a loopback backend (`edit-security`): credentials, http-request, backends, sample, and the backends an init.scm declares, which edwind loads after its modules |
 | `test/term.test.mts`, `test/native.test.mts` | the terminal encoder and decoder (with the colour-scheme reports a terminal frame follows), and the core's seams for the program: files on a disk, exit statuses, input events (`edwin-native`) |
 | `docs/hub-protocol.md` | the protocol edwind speaks to a hub, the process server that runs its PTYs (R4.45) |
 | `console/manifest.json` | what a page that hosts frames loads, in order: `files` (the scripts) and `scm` (the Scheme sources), with `api` 1; `edwin-web` ships it as `manifest.json` |
@@ -716,8 +716,6 @@ edit.sock client.
 - **Task rows carry `fields`**: every `key::` field of a task, by its lowercased key, in
   `notes-tasks`, `notes-task` and the reply of `notes-task-set`. The rows no longer single out `session`,
   `dispatched` and `target`, which only Workbench's dispatch gives a meaning.
-- **`sample` takes `caller`**: the label of the request in the usage log (`[a-z0-9-]`, 1 to 32), `web` when the
-  message names none. It was always `board`.
 - **Edwin's own defaults**: `socket` defaults to `$XDG_RUNTIME_DIR/edwin/edit.sock` (where `edwin --daemon`
   listens; required when that is unset) and `stateDir` to `~/.local/state/edwin/edwind`, no longer Workbench's
   paths. The build id comes from `EDWIND_BUILD`. A CLI writer is labelled by its session alone. The
@@ -726,8 +724,8 @@ edit.sock client.
 - **`edwin-web` ships `manifest.json`**: the runtime's scripts and Scheme sources in load order, with `api` 1,
   so a page that hosts frames reads the list from the runtime it serves instead of keeping its own copy.
   `api` changes only when a page has to load the runtime differently.
-- **Microagent** uses `scm/microagent-commands.scm` for the UI, `scm/microagent.scm`
-  for conversation assembly and insertion, and `scm/ai-agent.scm` for local tool turns.
+- **Microagent** uses `scm/microagent-commands.scm` for the UI and `scm/microagent.scm`
+  for conversation assembly, insertion and local tool turns.
   The two editor owners share `server/pi-provider.mts` for Pi AI authentication
   and model streams. Edwin checks the recipient and source permissions before
   sending. Pi owns the protocol and transport for its built-in accounts. No credentials enter Scheme.

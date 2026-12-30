@@ -81,9 +81,8 @@ The review shows the file, recipient and exact messages. Protected files,
 additional file context and configured project restrictions keep their checks.
 A hook cannot use a scratch source to authorize other text.
 
-Microagent creates no chat file or transcript journal. Job output can remain
-in editor memory and usage accounting records model, token counts, timing
-and status. An attached owner processes the request. Provider retention
+Microagent creates no chat file or journal. Job output can remain
+in editor memory. An attached owner processes the request. Provider retention
 depends on the service. Opening or saving Markdown runs no model or tool.
 
 ## Keep Markdown topics separate
@@ -256,13 +255,3 @@ example, to strip leading and trailing spaces from each completed reply, use
 Restore `#f` to preserve the original text. Markdown quoting runs after the
 filter. For input changes, use the preset's `transforms` or `ai-before-request-hook`.
 The provider receives ordinary messages and structured tool calls.
-
-## Other AI commands
-
-The editable workflow replaces the old GPTel and Pi chat commands in native
-and attached Edwin. Existing saved notes and sessions remain untouched.
-`ai-chat-new-log` provides a read-only transcript for queued jobs and reviewed ACP
-handoffs. `ai-agent` scopes reviewed tools to a file. Both share the owner’s
-request primitives. Browser-only artifacts still have their separate GPTel
-interface. The lower-level `gptel-request` function remains available to
-existing Scheme callers.

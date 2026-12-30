@@ -49,7 +49,7 @@ To serve Edwin to other machines, use `services.edwind.front` behind an authenti
 
 ## Native coverage
 
-Local file editing, Dired, disk diff and revert, undo, project search, SSH files, compilation, language servers, native modules, editor jobs, Markdown editing and reviewed Babel, second-brain CLI commands, model chat, inline completion, and reviewed `ai-agent` turns do not need edwind. `room` reports local buffer sizes, `list-threads` reports the local evaluator and worker pool, the inspector pages through large values, and a cooperative Scheme evaluation can use `future-wait`.
+Local file editing, Dired, disk diff and revert, undo, project search, SSH files, compilation, language servers, native modules, editor jobs, Markdown editing and reviewed Babel, second-brain CLI commands, model chat and inline completion do not need edwind. `room` reports local buffer sizes, `list-threads` reports the local evaluator and worker pool, the inspector pages through large values, and a cooperative Scheme evaluation can use `future-wait`.
 
 SSH visits, disk checks, and reverts work on hosts whose Python lacks extended-attribute APIs. SSH saves, exports, and recovery writes need those APIs to verify permissions; Edwin refuses to write when it cannot verify them.
 
@@ -136,12 +136,6 @@ has a value of is recorded. `image-log`, `image-problems`, `image-compact`,
 `image-generations`, `image-rollback` and `image-restart` manage that image.
 Rollback and restart relaunch Edwin after you save or discard any modified
 buffers. Set `EDWIN_IMAGE_SAFE=1` to skip init and replay for recovery.
-
-On Linux, [reviewed external ACP agents](ai-external.md) connect directly to
-standalone Edwin over the approved child's stdio. The initiating frame reviews
-the pinned executable, directory and literal arguments, plus stdin for
-`ai-program`. ACP permissions are once-only and chat export is typed-only.
-Platforms without executable pinning cannot launch these reviewed children.
 
 Use `M-x microagent-login` to connect a Pi provider and `M-x microagent-model` to
 choose a connected model. Use [AI chat](microagent.md) in `*scratch*` with `C-c i` or open `M-x microagent` for a dedicated Markdown session.

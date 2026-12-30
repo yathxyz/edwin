@@ -1,16 +1,8 @@
-# Plain chat, context and sessions in Scheme
+# Context and sessions in Scheme
 
-In `edwin`, `edwin -g`, or an attached frame, `M-x ai-chat-new-log` opens a read-only
-transcript. `M-x ai-chat-send` asks for the next message; it uses the editor
-owner's current chat backend but no preset or tools. Standalone Edwin keeps
-the log locally. Attached frames use edwind. `M-x list-jobs`
-shows the turn (`c` cancels). `M-x ai-chat-open`
-reopens an existing transcript. Killing the view does not cancel the turn;
-`M-x ai-chat-close-session` cancels active and queued turns and retains the log.
-For editable conversations use [Microagent](microagent.md) directly in the buffer.
-`M-x ai-chat-export` opens an editable Markdown copy of the finalized history
-in the current transcript. Use `M-x write-file` to save it as a `.md` file.
-This export is local and never sends anything to a model.
+A session is a log of messages, replies and tool results that Scheme code keeps
+and sends. For conversations in a buffer use [Microagent](microagent.md).
+`M-x list-jobs` shows a running turn (`c` cancels).
 
 ## Paste into `M-x scheme-repl`
 
@@ -31,29 +23,37 @@ The sink below collects detached journal entries without writing a file.
   (define (chat-demo-brief messages scope)
     (cons (ai-message 'system "Use at most two sentences." 'user-instruction)
           messages))
-  (define chat-demo-job
-    (ai-chat-submit chat-demo "What is a Scheme pair?" chat-demo-backend
-      (list (cons 'transforms (list chat-demo-brief)))))
+  (define (chat-demo-ask text)
+    (ai-start "Pairs"
+      (lambda (cancel)
+        (ai-append! chat-demo 'message (ai-message 'user text))
+        (let ((reply (ai-collect
+                       (ai-request (ai-history chat-demo) '() chat-demo-backend
+                         (list (cons 'transforms (list chat-demo-brief))) cancel)
+                       (ai-destination 'value #f))))
+          (ai-append! chat-demo 'reply reply)
+          reply))
+      chat-demo))
+  (define chat-demo-job (chat-demo-ask "What is a Scheme pair?"))
   #f)
 ```
 
-After `(job-wait chat-demo-job)`, open **Pairs** with `M-x ai-chat-open`. Try
-`(ai-history chat-demo)` or, from the transcript, `(ai-history (ai-chat-session))`.
+After `(job-wait chat-demo-job)`, try `(ai-history chat-demo)`.
 The context instruction is not history. If a turn fails or is cancelled after
 its prompt was appended, the prompt stays in the log and replayed history;
-any partial assistant reply is dropped. Another `ai-chat-submit` on this
-session queues before appending its input. Use
+any partial assistant reply is dropped. Another `chat-demo-ask` waits for this
+one, because both name the session, before it appends its input. Use
 `(ai-session-entries chat-demo)` to inspect the full log, including compacted
 entries. `(ai-session-replay "Copy" (reverse chat-demo-entries))` reconstructs
 it without calling the sink again. A real persistence procedure controls where
 it saves each entry; use private storage, and return `#f` or raise on failure.
-A failed save does not advance the log. Interactive and imported chats are
-in memory unless you use a Scheme persistence procedure.
+A failed save does not advance the log. A session made with `#f` for its
+persistence procedure is in memory only.
 
 To revise past text, create a new session with the chosen parent entry and
 append your replacement there. The new session starts empty. `ai-compact!`
 adds a summary through a cut entry, leaves the suffix, and keeps the old entries.
-Neither action edits old entries or parses text from the transcript view.
+Neither action edits old entries.
 
 ## Add file context explicitly
 
@@ -65,7 +65,7 @@ contributing snapshots). Read a selection explicitly; no project configuration
 or file discovery is run on your behalf. A non-file symbol such as
 `'user-instruction` is local-only, and only works without a project scope.
 
-The remote default is the fresh typed prompt, not the transcript. To disclose
+The remote default is the fresh typed prompt, not the history. To disclose
 file context remotely, set an absolute canonical `project` request option and
 configure `file-rules` on that backend value, for example:
 
@@ -88,5 +88,5 @@ tool history requires a loopback backend.
 direction and redacted envelope, not text, filenames or credentials.
 `ai-chunk-hook` still observes deltas. `ai-compact-hook` can rewrite or decline
 a summary; `ai-session-start-hook` and `ai-session-end-hook` observe lifecycle.
-`ai-turn-end-hook` is consulted only when a custom driver calls `ai-turn-next`;
-plain chat never continues on its own.
+`ai-turn-end-hook` is consulted only when a custom driver calls `ai-turn-next`,
+as `ai-run-turn` does.
