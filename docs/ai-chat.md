@@ -8,7 +8,7 @@ an answer back whole, unless you typed while it came.
 | Action | Keys | Command |
 | --- | --- | --- |
 | Send | `C-c i`, in Markdown also `C-c RET`, in Normal and Visual state `SPC g j` | `ai-chat` |
-| Choose first how to ask | `C-c a` or `SPC g l`; `C-u` before Send | `ai-chat-menu` |
+| Choose first how to ask | `C-c a` or `SPC g l`; `C-u` before Send where `C-u` is Emacs' own | `ai-chat-menu` |
 | Stop | `SPC g k`, in Markdown also `C-c C-k` | `ai-chat-abort` |
 | Rewrite the selection | `SPC g r` | `ai-chat-rewrite`, then `ai-review-rewrite` |
 | Send a buffer, region or file along | | `ai-chat-add-context` |
@@ -86,7 +86,8 @@ A preset is a name for several settings:
 
 `(ai-chat-apply-preset 'prose)` sets them for all buffers, with `'buffer` or
 `'request` for less. `ai-chat-remove-preset` takes back what the preset set and you
-have not changed since. `:pre` and `:post` are procedures run around it. `(:append X)`,
+have not changed since. The variable `ai-chat-preset` only holds the name; setting it
+applies nothing. `:pre` and `:post` are procedures run around it. `(:append X)`,
 `(:prepend X)` and `(:function F)` start from what is set already.
 
 ## Hooks
