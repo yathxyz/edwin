@@ -138,8 +138,9 @@ of the request. `ai-send` under it is described in [requests](ai-requests.md).
 
 `(ai-chat-state)` is what the model does for this buffer: `ready`, `waiting`,
 `writing`, `tool` or `error`. `(ai-chat-info)` has the backend, model, recipient,
-tokens, error and place of the last answer and where point was when you asked, `(ai-chat-tokens)` the tokens of all of
-them, and `(ai-chat-conversation)` what would be sent from here.
+tokens, error and place of the last answer and where point was when you asked,
+`(ai-chat-tokens)` the tokens of all of them, and `(ai-chat-conversation)` what would
+be sent from here.
 
 ## What is sent along
 

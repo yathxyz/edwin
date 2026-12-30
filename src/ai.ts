@@ -99,6 +99,7 @@ let backendHost: EdAIBackendHost = { credential: ownerOnly, bind: ownerOnly, usa
 function register<B extends AIBackend>(backend: B): B {
   backendHost.bind(backend);
   backends.set(backend.name, backend);
+  modelsStale = true;
   return backend;
 }
 globalThis.EdAIBackends = {
@@ -271,7 +272,10 @@ Ed.onFrameEvent(({ type, frame }) => {
   if (type === 'blur' && frame && !E.frames.includes(frame)) for (const r of [...requests.values()]) if (r.frame === frame) cancel(r);
 });
 Ed.ai = { onEvent, tellOwner,
-  disconnected() { for (const r of [...requests.values()]) cancel(r, 'error', 'The connection to edwind closed'); },
+  disconnected() {
+    for (const r of [...requests.values()]) cancel(r, 'error', 'The connection to edwind closed');
+    modelsStale = true;
+  },
   signedIn() { // the account of edwind
     for (const setting of ['ai-chat-backend', 'ai-chat-model']) Ed.setDefault(setting, false);
     modelsStale = true;
@@ -295,10 +299,10 @@ async function askModels(): Promise<SchemeValue> {
     listOf([L.cons(intern('name'), name), L.cons(intern('models'), listOf(models))])));
 }
 Ed.blockingEditorPrimitive('ai-models', '', 'What can be asked now: a list of alists, each with the name of a backend and its models. The first of them is the default.', askModels);
-D('ai-known-models', '', 'What ai-models gave last, for what is drawn and cannot wait: #f before the first. After a request or a sign-in it is asked for again, and the screen is drawn when that has come.', () => {
+D('ai-known-models', '', 'What ai-models gave last, for what is drawn and cannot wait: #f before the first. When that may have changed, as after a request or a sign-in, it is asked for again, and the screen is drawn when the answer has come.', () => {
   if (modelsStale) {
     modelsStale = false;
-    void Promise.resolve().then(askModels).then(() => Ed.scheduleRender(), () => {}); // no owner to ask: what is known stays
+    void Promise.resolve().then(askModels).then(() => Ed.scheduleRender(), () => { modelsStale = true; }); // no owner to ask now
   }
   return knownModels;
 });

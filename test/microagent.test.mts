@@ -67,6 +67,8 @@ test('M-x microagent opens an empty page, comes back to it, and with C-u opens a
   ai.frame('(switch-to-buffer "*scratch*")');
   await command('microagent');
   assert.equal(ai.E.current, first);
+  await keys('ESC', '1', 'SPC', 'g', 'a');
+  assert.equal(ai.E.current.name, '*Microagent*<3>', 'a number is the prefix argument where C-u scrolls');
 });
 
 test('typing and sending makes a page that reads as Markdown and is the whole conversation', async () => {
@@ -220,6 +222,21 @@ test('the line above says what the next turn is sent with, comments on the page 
     ai.frame('(goto-char 1)'); await keys('<right>');
     await until(() => header()[0] === 'Local / local-model', 'point before the comment');
   } finally { ai.frame("(set! ai-chat-context '())"); }
+});
+
+test('after edwind was away the line knows its models again', async () => {
+  await page();
+  assert.equal(header()[0], 'Local / local-model');
+  ai.drop();
+  await until(() => ai.sync.state !== 'online', 'the lost connection');
+  assert.equal(header()[0], 'Local / local-model');
+  await ai.owner('(set! ai-chat-backend "Other")');
+  await until(() => ai.sync.state === 'online', 'the connection to come back');
+  await until(() => header()[0] === 'Other / small', 'the default of edwind');
+  await ai.owner('(set! ai-chat-backend "Local")');
+  type('Back again?');
+  await send();
+  await until(() => header()[0] === 'Local / local-model', 'the default of edwind after a request');
 });
 
 test('its parts are a list: a change is on the screen the next time it is drawn', async () => {
