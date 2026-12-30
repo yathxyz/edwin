@@ -10,7 +10,7 @@ import type { ModelHttpResponse, ModelURL } from '../../server/ai-models.mts';
 import { driveModelRoundG, modelSlotG } from '../../server/ai-model-slot.mts';
 import { installSchemeHttp } from '../../server/scheme-http.mts';
 import type { SchemeHttpHop } from '../../server/scheme-http.mts';
-import { Aborted, jsonToScheme } from '../../server/scheme-values.mts';
+import { Aborted } from '../../server/scheme-values.mts';
 import type { WireMessage } from '../../server/proto.mts';
 import type { SchemeGen } from '../../server/threads.mts';
 import { merge3 } from '../../src/disk-merge.mts';

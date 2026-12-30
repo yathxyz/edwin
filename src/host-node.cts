@@ -30,7 +30,7 @@ interface NodeHostPage {
 }
 /* What a pool thread starts with (core.d.ts EdPoolWorkerData). */
 interface NodeHostWorkerData { k: number; withScheme: boolean; lexSource: string; limits: { SCHEME_TIMEOUT: number; MIRROR_BUDGET: number } }
-/* The named jobs: their functions by name, and the names kept on the main thread. */
+/* The named jobs: their functions by name. */
 interface NodeHostJobs { fns: Map<string, Function> }
 interface NodeHostOpts { scmDir?: string; configDir?: string | null; storage?: NodeHostStorage; workers?: boolean }
 interface NodeHost {

@@ -19,7 +19,6 @@ interface EdAIBackendHost {
 }
 interface EdAIBackendRegistry {
   readonly entries: ReadonlyMap<string, EdAIBackend>;
-  readonly httpDefaults: Readonly<Record<EdAIHttpAdapter, { base: string; path: string }>>;
   endpointFor(adapter: EdAIHttpAdapter, base?: string): string;
   create<A extends string, C>(name: string, adapter: A, endpoint: string, model: string | false, credential: C,
     fileRules: unknown, models?: readonly string[], tiers?: Record<string, string>): EdAIBackend<A, C>;

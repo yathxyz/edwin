@@ -102,7 +102,10 @@ for (const adapter of ['anthropic', 'openai-chat'] as const) {
         (define fixture-tally (ai-tool 'tally "Count text" '((text . string)) 'read
           (lambda (args scope cancel)
             (set! fixture-calls (+ fixture-calls 1)) (assq-ref args 'text))))
-        (define (fixture-tool-before tool args scope) '((text . "rewritten by hook")))
+        (define fixture-seen #f)
+        (define (fixture-tool-before tool args scope)
+          (set! fixture-seen (list (ai-tool-name tool) (ai-tool-tier tool)))
+          '((text . "rewritten by hook")))
         (define (fixture-tool-after tool args result scope) (error "observer only"))
         (add-hook! 'ai-before-tool-hook 'fixture-tool-before)
         (add-hook! 'ai-after-tool-hook 'fixture-tool-after)
@@ -110,8 +113,8 @@ for (const adapter of ['anthropic', 'openai-chat'] as const) {
         (define fixture-tool-job (submit-turn fixture-tool-session "Count test words" (list fixture-tally)
           ${backend(adapter, route)} '() (lambda (tool args scope) '(allow))))
         (let ((r (job-wait fixture-tool-job)))
-          (list (assq-ref r 'text) fixture-calls (map (lambda (e) (assq-ref e 'kind)) (ai-session-entries fixture-tool-session)))))`);
-      assert.equal(value(result), '("Final reply." 1 (message reply tool-approval result reply))');
+          (list (assq-ref r 'text) fixture-calls fixture-seen (map (lambda (e) (assq-ref e 'kind)) (ai-session-entries fixture-tool-session)))))`);
+      assert.equal(value(result), '("Final reply." 1 ("tally" read) (message reply tool-approval result reply))');
       const wire = streams.filter(s => s.route === route);
       assert.equal(wire.length, 2);
       if (adapter === 'anthropic') {

@@ -35,7 +35,7 @@ function contextOf(req: ModelRequest, model: Model<Api>): Context {
       messages.push({ role: 'user', content: images.length ? [{ type: 'text', text: m.content }, ...images] : m.content, timestamp });
     }
   }
-  const systemPrompt = [...req.messages.filter(m => m.role === 'system').map(m => m.content), req.system].filter(Boolean).join('\n\n');
+  const systemPrompt = req.messages.filter(m => m.role === 'system').map(m => m.content).filter(Boolean).join('\n\n');
   const tools = req.tools.map(t => ({ name: t.name, description: t.description ?? '', parameters: t.inputSchema ?? { type: 'object', properties: {} } }));
   return { messages, systemPrompt: systemPrompt || undefined, tools: tools.length ? tools as Context['tools'] : undefined };
 }

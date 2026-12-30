@@ -603,7 +603,7 @@ See [Buffer history](docs/history.md) for branching undo and the daemon journal 
 | Path | What |
 | --- | --- |
 | `src/*.js` | the editor, in [the page's script order](index.html) |
-| `scm/*.scm` | the shipped Scheme configuration, including `emacs`, `evil`, `ai`, `init`, `notes-syntax`, `address`, `markdown`, `babel`, `brain`, programming modes (`prog`), Lisp structural editing (`lispy`), the shared navigation list (`next-error`), and language server declarations (`lsp`); fetched by `index.html` and the console from `scm/` |
+| `scm/*.scm` | the shipped Scheme configuration, including `emacs`, `evil`, `init`, `notes-syntax`, `address`, `markdown`, `babel`, `brain`, programming modes (`prog`), Lisp structural editing (`lispy`), the shared navigation list (`next-error`), and language server declarations (`lsp`); fetched by `index.html` and the console from `scm/` |
 | `index.html` | the page: styles and the script tags. It loads `src/*.js` and fetches `scm/*.scm` relative to itself, so serving this directory runs it, and a published copy keeps the `src/` and `scm/` paths |
 | `src/host-browser.ts`, `src/host-node.cts` | the host layer (R4.1): storage, the shipped Scheme, page attributes, suspend, clipboard, scheduling. The core reaches the page only through it and through frame objects |
 | `test/headless.mts` | loads and boots the editor in Node on `host-node.cts` (no page objects exist in the process) and drives it with keys |

@@ -19,7 +19,7 @@ type Entry = Readonly<{
   message?: Message; toolReply?: ToolReply; toolResult?: ToolResult; compaction?: Compaction;
 }>;
 type Session = {
-  handle: SchemeValue; id: string; label: string; parent: string | false; persist: SchemeValue;
+  handle: SchemeValue; id: string; parent: string | false; persist: SchemeValue;
   log: Entry[]; index: Map<string, number>; compaction?: Compaction;
   jobs: Map<EdJob<SchemeValue>, AiThread | undefined>;
   closed: boolean; writing: AiThread | boolean; writeDone?: PromiseWithResolvers<void>;
@@ -40,7 +40,6 @@ export function installAiSessions(server: AiOwner, D: Define) {
   const providerReplies = new WeakMap<object, ToolHistoryBlock[]>();
   const error = (msg: string) => new S.SchemeError('user-error', msg, []);
   const intern = (name: string): SchemeValue => S.intern(name);
-  const importedSource = intern('ai-imported-source');
   const historySource = intern('ai-history-source');
   const unavailableSource = intern('ai-unavailable-source');
   const replayedSource = intern('ai-replayed-source');
@@ -95,7 +94,6 @@ export function installAiSessions(server: AiOwner, D: Define) {
   }
   const isSession = (handle: SchemeValue): boolean => sessions.has(handle);
   const assertOpen = (handle: SchemeValue): void => open(getSession(handle, 'ai-session'), 'ai-session');
-  const label = (handle: SchemeValue): string => getSession(handle, 'ai-session-label').label;
 
   // Copy only readable Scheme data. Live handles and procedures can't appear in public snapshots.
   // Use an explicit stack so a long list doesn't consume the host call stack.
@@ -211,7 +209,7 @@ export function installAiSessions(server: AiOwner, D: Define) {
   }
   function newSession(label: string, parent: string | false, persist: SchemeValue, id: string = randomUUID()): Session {
     const handle = Object.freeze({ __print: () => `#<ai-session ${JSON.stringify(label)}>` });
-    return { handle, id, label, parent, persist, log: [], index: new Map(), jobs: new Map(), closed: false, writing: false };
+    return { handle, id, parent, persist, log: [], index: new Map(), jobs: new Map(), closed: false, writing: false };
   }
   function* publishSession(s: Session): Gen<SchemeValue> {
     sessions.set(s.handle, s);
@@ -328,7 +326,7 @@ export function installAiSessions(server: AiOwner, D: Define) {
       const m = message(value, who), { role, text, source } = m;
       // The live provenance handle is opaque and never crosses the persistence boundary.
       // Replayed user text does not acquire the trust granted to a newly typed prompt.
-      const stored = source === false || source === importedSource || source === replayedSource || source === compactedSource
+      const stored = source === false || source === replayedSource || source === compactedSource
         || source === historySource ? source : unavailableSource;
       if (replay) m.source = source === false && role === 'user' ? replayedSource : stored;
       else if (toolHistoryOf(source)) m.source = unavailableSource;
@@ -504,7 +502,6 @@ export function installAiSessions(server: AiOwner, D: Define) {
       if (OWNER_ENTRIES.has(kind)) throw error('ai-append!: entry kind is reserved for the AI owner');
       return yield* append(handle, kind, data);
     });
-  D('ai-session-label', 'session', 'Return the label of SESSION.', ([handle]) => label(handle));
   D('ai-history', 'session', 'Project messages and complete tool call/result groups, omitting failed replies and incomplete tool traffic.', ([handle]) => history(handle));
   D('ai-session-entries', 'session', 'Return detached copies of all entries, including compacted history, in log order.', ([handle]) => entries(handle));
   blocking('ai-session-close!', 'session [reason]', 'Close and cancel SESSION without deleting its log. Returns #t after closing or #f if already closed or called by its own job or writer. A job closing itself requests cancellation but does not wait for itself. An in-flight save outside a cancelled job may finish before the end hooks run.',

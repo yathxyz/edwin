@@ -33,7 +33,7 @@ export interface ImageInput { data: string; media_type?: string }
 export interface ChatMessage { role: string; content: string; images?: ImageInput[]; toolHistory?: ToolHistory }
 export interface ToolSpec { name: string; description?: string; inputSchema?: unknown }
 export interface ModelRequest {
-  model: string | null; tier: string; system?: string; messages: ChatMessage[]; tools: ToolSpec[];
+  model: string | null; tier: string; messages: ChatMessage[]; tools: ToolSpec[];
   maxTokens?: number; effort?: string | null; temperature?: number;
 }
 export interface InfillRequest {
@@ -353,8 +353,8 @@ export class ProviderModels {
     if (id) return usablePiEntry(id, this.piEntries()[id], this.platform.piCatalog);
     return b.credential ? this.credentialAvailable(b.credential) : this.isLoopback(b.endpoint);
   }
-  requireUsable<B extends Backend>(b: B, who: string, usable = this.usable(b)): B {
-    if (usable) return b;
+  requireUsable<B extends Backend>(b: B, who: string): B {
+    if (this.usable(b)) return b;
     if (this.profiles.has(b)) return this.error('user-error', `${b.name} needs a current Pi credential. Run M-x microagent-login for ChatGPT.`);
     if (b.credential) return this.error('user-error', `${who}: backend ${b.name} has no usable credential: ${b.credential.__print()} is not loaded (LoadCredential)`);
     return this.error('user-error', `${who}: backend ${b.name} at ${this.originOf(b.endpoint)} has no credential and is not local`);
@@ -372,11 +372,6 @@ export class ProviderModels {
     return b as InfillBackend;
   }
   *chatBackends(): IterableIterator<ChatBackend> { for (const b of this.backends.values()) if (isChatBackend(b)) yield b; }
-  backendInfo(b: Backend, usable = this.usable(b)) {
-    return { name: b.name, kind: b.adapter === 'openai-chat' ? 'openai' : b.adapter, url: b.endpoint,
-      origin: this.originOf(b.endpoint), credential: b.credential ? b.credential.name : null,
-      models: b.models, tiers: b.tiers, usable };
-  }
   resolve(b: Backend, requestedTier: unknown, model: unknown): { model: string | null; tier: string } {
     const tier = typeof requestedTier === 'string' && b.tiers[requestedTier] ? requestedTier : 'default';
     return { tier, model: typeof model === 'string' && model && b.models.includes(model) ? model : b.tiers[tier] || b.model || null };

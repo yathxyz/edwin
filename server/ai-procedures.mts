@@ -8,8 +8,8 @@ type Define = (name: string, args: string, doc: string, fn: (args: SchemeValue[]
   gen?: (args: SchemeValue[]) => SchemeGen) => void;
 type Host = {
   entries(session: SchemeValue): SchemeValue;
-  assertOpen?(session: SchemeValue): void;
-  onChange?(invalidate: (session: SchemeValue) => void): void;
+  assertOpen(session: SchemeValue): void;
+  onChange(invalidate: (session: SchemeValue) => void): void;
   append(session: SchemeValue, kind: string, data: SchemeValue): Gen<SchemeValue>;
   author(session: SchemeValue): string | false;
   review(session: SchemeValue, cancel: SchemeValue, text: string): Gen<boolean>;
@@ -53,8 +53,8 @@ export function installAiProcedures(server: AiOwner, D: Define, host: Host) {
   const blocking = (name: string, args: string, doc: string, gen: (args: SchemeValue[]) => SchemeGen) =>
     D(name, args, doc, () => { throw error(`${name}: cannot wait here`); }, gen);
   const unavailable = sym('ai-unavailable-source');
-  const projections = host.onChange && new WeakMap<object, Projection>();
-  host.onChange?.(session => projections!.delete(session));
+  const projections = new WeakMap<object, Projection>();
+  host.onChange(session => projections.delete(session));
   function* items(value: SchemeValue, max: number, who: string): IterableIterator<SchemeValue> {
     while (value instanceof S.Pair && max-- > 0) { yield value.car; value = value.cdr; }
     if (value !== S.NIL) throw error(`${who}: expected a proper list within its size limit`);
@@ -175,7 +175,7 @@ export function installAiProcedures(server: AiOwner, D: Define, host: Host) {
   // Journal IDs pin a particular activation, not just a name and version. A revoke/restore changes
   // the lineage revision even when the version now active happens to have been active before.
   function project(session: SchemeValue): Projection {
-    const cached = projections?.get(session);
+    const cached = projections.get(session);
     if (cached) return cached;
     const p: Projection = { sourceTurn: false, names: new Map(), proposals: new Map() };
     const approvals = new Map<string, Approval>();
@@ -217,7 +217,7 @@ export function installAiProcedures(server: AiOwner, D: Define, host: Host) {
         lineage.revision = id;
       }
     }
-    projections?.set(session, p);
+    projections.set(session, p);
     return p;
   }
 
@@ -276,7 +276,7 @@ export function installAiProcedures(server: AiOwner, D: Define, host: Host) {
   }
   function* propose(session: SchemeValue, value: SchemeValue): Gen<SchemeValue> {
     const who = 'ai-procedure-propose!';
-    host.assertOpen?.(session);
+    host.assertOpen(session);
     const d = definitionOf(value, who, authorOf(host.author(session), who), false), p = project(session);
     if (p.names.get(d.name)?.versions.has(d.version)) throw error(`${who}: that name and version already have a saved proposal`);
     return yield* host.append(session, PROPOSE, alist([['definition', definitionDatum(d)], ['source-turn', p.sourceTurn]]));

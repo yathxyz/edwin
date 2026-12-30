@@ -156,6 +156,9 @@ const ask = (text: string, backend: string, options = '') => `(let ((reply (job-
   (if (assq-ref reply 'condition) (raise (assq-ref reply 'condition)) reply))`;
 const register = (name: string, adapter: string, url: string, credential: string, model = 'tier-default') =>
   `(ai-register-backend! (ai-backend "${name}" '${adapter} ${JSON.stringify(url)} "${model}" ${credential} '()))`;
+/* What the owner says of a registered backend: its adapter, endpoint, credential's name, models and whether it can be used now. */
+const described = (name: string) => `(let ((b (ai-backend-info "${name}")))
+  (list (assq-ref b 'name) (assq-ref b 'adapter) (assq-ref b 'endpoint) (credential-name (assq-ref b 'credential)) (assq-ref b 'models) (%backend-usable? "${name}")))`;
 const ANTHROPIC_KEY = '(credential "anthropic-api-key")';
 const note = (name: string, text: string) => { fs.writeFileSync(path.join(dir.dirs.notes, name), text); return name; };
 
@@ -163,9 +166,8 @@ test('R12.3, R12.4, R15.11: the default backend comes from edit.json models; sta
   const c = await client();
   const st = (await c.call('status')).value;
   assert.equal(st.sample, true); assert.deepEqual(st.models, TIERS);
-  const bs = (await c.call('model-backends')).value;
-  assert.equal(bs.length, 1); assert.equal(bs[0].name, 'anthropic'); assert.equal(bs[0].kind, 'anthropic'); assert.equal(bs[0].credential, 'anthropic-api-key'); assert.equal(bs[0].usable, true);
-  assert.equal(bs[0].url, A.origin + '/v1/messages'); assert.deepEqual(bs[0].models, ['tier-default', 'tier-quick']);
+  assert.equal(await value(c, described('anthropic')),
+    `("anthropic" anthropic "${A.origin}/v1/messages" "anthropic-api-key" ("tier-default" "tier-quick") #t)`);
   assert.equal(await value(c, 'ai-chat-backend'), '"anthropic"');
   assert.equal(await value(c, '(ai-backends)'), '("anthropic")');
   assert.equal(await value(c, '(%backend-usable? ai-chat-backend)'), '#t');
@@ -587,11 +589,8 @@ const LOCAL_INIT = (origin: string) => `(when (featurep 'models)
 
 test('R4.11: a backend init.scm declares with a LoadCredential name is listed, current, and used against its endpoint', async () => {
   await withInit(LOCAL_INIT(A.origin!), async (c, d, e) => {
-    const bs = (await c.call('model-backends')).value;
-    const local = bs.find((b: Msg) => b.name === 'local');
-    assert.ok(local, JSON.stringify(bs));
-    assert.equal(local.kind, 'openai'); assert.equal(local.credential, 'local-key'); assert.equal(local.usable, true);
-    assert.equal(local.url, A.origin + '/v1/chat/completions'); assert.deepEqual(local.models, ['m-init']);
+    assert.equal(await value(c, described('local')),
+      `("local" openai-chat "${A.origin}/v1/chat/completions" "local-key" ("m-init") #t)`);
     assert.equal(await value(c, '(ai-backends)'), '("anthropic" "local")');
     assert.equal(await value(c, 'ai-chat-backend'), '"local"');
     /* A request to it: the key goes to the declared origin only, as a bearer token. */

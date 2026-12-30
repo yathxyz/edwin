@@ -170,7 +170,6 @@ export class Models {
   declare gate: Gate;
   declare provider: ProviderModels;
   declare streams: Map<Client, Map<string, SampleStream>>;
-  declare stopped: boolean;
   constructor(server: Server) {
     this.server = server; this.log = server.log; this.L = server.L; this.S = server.L.S;
     this.cfg = server.cfg.models && typeof server.cfg.models === 'object' ? server.cfg.models : {};
@@ -192,7 +191,6 @@ export class Models {
     this.backends = this.provider.backends;
     this.gate = new Gate(MAX_CONCURRENT);
     this.streams = new Map();                           // connection -> sid -> sample stream
-    this.stopped = false;
   }
 
   /* ---------- configuration (R12.3, §15.2) ---------- */
@@ -202,16 +200,12 @@ export class Models {
     return this.provider.backendNamed(x instanceof this.S.Sym ? x.name : x, who, v => this.S.write(v));
   }
   infillBackend(x: SchemeValue): InfillBackend { return this.provider.infillBackend(x instanceof this.S.Sym ? x.name : x); }
-  chatBackends(): IterableIterator<ChatBackend> { return this.provider.chatBackends(); }
   currentBackend(): ChatBackend | null {
     let nm: string | null = null;
     try { const v = this.L.get('ai-chat-backend'); nm = v instanceof this.S.Sym ? v.name : typeof v === 'string' ? v : null; } catch (e) { /* unbound */ }
     const preferred = nm ? this.backends.get(nm) : undefined;
     return preferred && isChatBackend(preferred) ? preferred : null;
   }
-  /* The backend a request may use now: the current one when usable, else a user-error naming what is missing (R12.4). */
-  requireUsable<B extends Backend>(b: B, who: string): B { return this.provider.requireUsable(b, who, this.usable(b)); }
-  backendInfo(b: Backend) { return this.provider.backendInfo(b, this.usable(b)); }
   resolve(b: Backend, requestedTier: unknown, model: unknown) { return this.provider.resolve(b, requestedTier, model); }
   status() {
     const b = this.currentBackend();
@@ -220,7 +214,7 @@ export class Models {
   }
 
   /* ---------- the rounds of a sample ---------- */
-  /* REQ: {model, tier, system, messages: [{role, content, images?}], tools: [{name, description, inputSchema}],
+  /* REQ: {model, tier, messages: [{role, content, images?}], tools: [{name, description, inputSchema}],
      maxTokens, effort, temperature}. HOOKS: onText(full) (synchronous) and toolG({callId, name, input}) (a
      generator returning the result string). Returns {text, truncated, model, tier}. */
   *completeG(b: ChatBackend, req: ModelRequest, hooks: ModelHooks): Gen<ModelResult> {
@@ -413,7 +407,6 @@ export class Models {
     server.onDisconnect(client => this.onDisconnect(client));
     /* `call{cmd: "sample-limits"}` (§12.2): what a sample may carry. */
     server.defineCommand('sample-limits', () => ({ value: this.limits() }));
-    server.defineCommand('model-backends', () => ({ value: Array.from(this.chatBackends(), b => this.backendInfo(b)) }));
     this.definePrimitives();
     installAi(server, this);
     L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));
@@ -442,7 +435,6 @@ export class Models {
     D('%current-backend', '', 'The backend ai-chat-backend names, or #f.', () => this.currentBackend() || false);
   }
   shutdown() {
-    this.stopped = true;
     for (const streams of this.streams.values()) for (const stream of streams.values()) {
       stream.ended = true;
       stream.job?.cancel();

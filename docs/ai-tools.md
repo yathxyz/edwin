@@ -46,7 +46,9 @@ on the wire. `ai-fork!` links to the parent head without copying history, tools,
 resources, active procedures, or persistence; launch the child on its own queue.
 
 `ai-before-tool-hook` can replace validated arguments or return `(deny reason)`;
-`ai-after-tool-hook` observes the result, including denial. `ai-dispatch!` accepts
+`ai-after-tool-hook` observes the result, including denial. Hooks and resolvers get
+the tool itself: `ai-tool-name` gives its name as a string, `ai-tool-tier` its tier
+as a symbol. `ai-dispatch!` accepts
 an authentic, unspent call and its advertised tool version, not an alist from a
 model reply pasted into Scheme. A resolver returns `(allow)`, `(ask reason)`, or
 `(deny reason)`. Write and execute effects always need live approval, even if the

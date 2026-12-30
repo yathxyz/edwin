@@ -337,7 +337,7 @@ adding the tool that saves notes. Neither operation is part of the default prese
 | --- | --- |
 | Read buffers, files, or memory | Check scope before access and again before disclosure. Read is not permission to send. Keep secrets, auth output, and credential files out of all tool results. |
 | Edit buffers, write files, or add memory | Approve the exact arguments and target. Prefer a diff, use one attributed editor undo group, and invalidate approval on a changed target. A file or service write needs its own undo/backup if available; don't imply buffer undo reverses it. |
-| Launch a program, evaluate Scheme, load a native module | These can run with the user's rights. No generic shell, `eval_scheme`, `image_define`, or `load-module` in default tool lists. User-added execute tools require live per-call approval of the full code or executable, arguments and scope; no timer grants. Native modules are loaded by the user, not a model tool. A worker does not make arbitrary code safe. |
+| Launch a program, evaluate Scheme, load a native module | These can run with the user's rights. No generic shell, Scheme evaluation, image definition or module loading in default tool lists. User-added execute tools require live per-call approval of the full code or executable, arguments and scope; no timer grants. Native modules are loaded by the user, not a model tool. A worker does not make arbitrary code safe. |
 
 Use `project-trust` from the in-flight branch as a ceiling, not as tool approval.
 Main has no such gate to call today. Until it lands, refuse project-provided AI
@@ -363,7 +363,7 @@ The user sees the exact messages. Additional file sources and derived text
 need matching backend and project rules. Local-only endpoints allow scoped excerpts. Secret exclusions
 and deny rules win everywhere. Preserve sources on derived text and memory
 results; unknown origin is not public. Show recipient and sources before granting
-a send. Log decisions and source IDs, never credentials; protect transcripts.
+a send. Log decisions and source IDs, never credentials; protect saved session logs.
 Edwin cannot promise what a service retains or forwards.
 For example, allow `src/**` in one project but deny `src/private/**`; bind those
 rules to the backend's endpoint as well as its name.

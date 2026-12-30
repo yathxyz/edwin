@@ -94,7 +94,7 @@ function register<B extends AIBackend>(backend: B): B {
   return backend;
 }
 globalThis.EdAIBackends = {
-  entries: backends, httpDefaults, endpointFor, register,
+  entries: backends, endpointFor, register,
   create: (...args) => new Backend(...args),
   is: (value): value is AIBackend => value instanceof Backend,
   useHost: host => { backends.clear(); backendHost = host; },
@@ -133,10 +133,10 @@ function requireChatOwner() {
   if (Ed.sync?.started && Ed.sync.state !== 'online')
     return signal('user-error', 'The attached editor is disconnected; reconnect to continue this chat.');
 }
-async function chatRpc(cmd: string, args: unknown[] = []): Promise<unknown> {
+async function chatRpc(cmd: string): Promise<unknown> {
   requireChatOwner();
   const local = !Ed.sync?.started && Ed.hooks.localAi;
-  const result = await (local ? local.call(cmd, args) : Ed.sync.call({ cmd, args }));
+  const result = await (local ? local.call(cmd, []) : Ed.sync.call({ cmd, args: [] }));
   if (result.error) return signal('user-error', result.error.report);
   return result.value;
 }
