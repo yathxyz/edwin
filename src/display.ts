@@ -766,7 +766,8 @@ function windowRects(): EdWindowRect[] {
   }
   const place = (win: EdWindow, x: number, y: number, w: number, h: number) => { out.push({ win, left: x, top: y, right: x + w, bottom: y + h }); };
   const drawn = f?._layout as DispLayout | undefined, size = f?.backend?.size() ?? { cols: 80, rows: 25 };
-  const top = drawn?.tabs.length ? 1 : 0, echo = drawn ? drawn.rows - drawn.echoY : 1;
+  const top = drawn?.tabs.length ? 1 : 0;
+  const echo = drawn ? echoRows(Ed.windowState(E.sel!).look, size.cols, mostEchoRows(size.rows, top)).rows.length : 1; // a question may have ended since
   if (!layout(E.root!, 0, top, size.cols, size.rows - top - echo, place)) {
     out.length = 0;
     layout(E.root!, 0, 0, 1 << 20, 1 << 20, place);
@@ -804,6 +805,12 @@ function resized(w: EdWindow, dir: 'h' | 'v', delta: number) {
   return Math.abs(sizes[at] - before) >= 0.5 ? { split, sizes } : null; // half a pixel is rounding
 }
 let lastResize: { command: typeof E.thisCommand; step: EdWinConfig | undefined } | undefined;
+/* Make W as tall as its text, as far as the other windows can spare the room. This is no step of winner-undo. */
+function fitWindow(w: EdWindow) {
+  const { top, bottom } = windowRects().find(r => r.win === w)!;
+  const change = resized(w, 'v', Ed.lineCountB(w.buffer) - (w.view ? Ed.windowRows(w) : bottom - top - 1));
+  if (change) { change.split.sizes = change.sizes; Ed.scheduleRender(); }
+}
 function resizeWindow(w: EdWindow, cols: number, rows: number, repeat = false) {
   Ed.requireWindow(w);
   const changes = [cols ? resized(w, 'h', cols) : null, rows ? resized(w, 'v', rows) : null].filter(change => change !== null);
@@ -1357,6 +1364,7 @@ function presenceOf(g: Grid, rects: DispRect[], out: EdDisplayModel['presence'])
 }
 
 /* The model of frame F (the frame being drawn: withFrame). */
+const mostEchoRows = (rows: number, top: number) => Math.max(1, Math.min(Math.floor(rows / 2), rows - top - 2));
 function frameModel(f: EdFrame): EdDisplayModel {
   const size: { cols?: number; rows?: number } = f.backend!.size() || {}, cols = Math.max(1, size.cols! | 0), rows = Math.max(1, size.rows! | 0);
   const theme = themeOf(f);
@@ -1366,7 +1374,7 @@ function frameModel(f: EdFrame): EdDisplayModel {
   const winY = items.length ? 1 : 0;
   const tabs = winY ? drawTabStrip(g, items) : [];
   const sel = E.sel!, selectedState = Ed.windowState(sel);
-  const echo = echoRows(selectedState.look, cols, Math.max(1, Math.min(Math.floor(rows / 2), rows - winY - 2)));
+  const echo = echoRows(selectedState.look, cols, mostEchoRows(rows, winY));
   const echoY = rows - echo.rows.length, winH = echoY - winY;
   const rects: DispRect[] = [], divs: DispDivider[] = [];
   const root = E.root!, view = Ed.displayRoot(f)!;
@@ -1802,5 +1810,5 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   st.from = at.pos; st.win = at.window; st.dragged = false; Ed.frameEvent('point', f, b); Ed.render();
 }
 
-Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, cut, clip, glyphsOf, wrap, textColumns, textRoom, wrapBreak, pageTextLayout, windowRects, fits, resizeWindow, balanceWindows, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
+Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, cut, clip, glyphsOf, wrap, textColumns, textRoom, wrapBreak, pageTextLayout, windowRects, fits, resizeWindow, fitWindow, balanceWindows, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
 })();

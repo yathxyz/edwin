@@ -69,7 +69,7 @@ const getter = L.magic;
 getter('kill-ring', () => listOf(Ed.yankState().killRing.slice()), v => { Ed.yankState().killRing = arr(v).filter((s): s is string => typeof s === 'string'); });
 getter('this-command', () => E.thisCommand, v => { E.thisCommand = v; });
 getter('last-command', () => E.lastCommand, v => { E.lastCommand = v; });
-getter('current-prefix-arg', () => E.prefixArg ?? false, null, 'The raw prefix argument of this command.');
+getter('current-prefix-arg', () => E.prefixArg ?? false, v => { E.prefixArg = v === false ? null : v; }, 'The raw prefix argument of this command.');
 getter('deactivate-mark', () => bool(!E.keepMark), v => { E.keepMark = !truthy(v); });
 L.defvar('post-command-hook', NIL, 'Procedures called after each command.');
 L.set('inhibit-read-only', new L.S.Param(false, null, 'inhibit-read-only')); L.S.gdoc.set('inhibit-read-only', 'Parameter: non-#f lets read-only buffers be changed. (parameterize ((inhibit-read-only #t)) ...)');
@@ -1409,6 +1409,16 @@ withCurrentBuffer.gen = function* ([bufArg, f]) {
   try { return yield* L.S.applyG(f, []); } finally { E.current = saved; }
 };
 
+const catchQuit = D<SchemeProcedure>('catch-quit', 'THUNK', 'Call THUNK and give a list of its value, or #f when C-g ended it.', ([thunk]) => {
+  try { return listOf([L.callProc(L.toFn(thunk), [])]); } catch (e) { return pressedQuit(e); }
+});
+catchQuit.slicesCalls = true;
+catchQuit.gen = function* ([thunk]) {
+  try { return listOf([yield* L.S.applyG(L.toFn(thunk), [])]); } catch (e) { return pressedQuit(e); }
+};
+/* A quiet quit is no key: the frame or window of the command went away. */
+function pressedQuit(e: unknown): false { if (L.isQuit(e) && !L.isQuietQuit(e)) return false; throw e; }
+
 /* ---------- windows ---------- */
 D('selected-window', '', 'The selected window.', () => E.sel);
 D('quit-leaves-window?', '', 'Whether quitting the selected window leaves another to go on in; one aside does not count.', () => Ed.quitLeavesWindow(E.sel!));
@@ -1419,6 +1429,7 @@ D('window-row-count', '[WINDOW]', 'Number of displayed text rows in WINDOW.', ([
   const win = w instanceof Ed.Window ? w : E.sel!;
   return win.rows || Ed.windowRows(win);
 });
+D('window-column-count', '[WINDOW]', 'Number of text columns that WINDOW has room for.', ([w]) => Ed.display.textRoom(w instanceof Ed.Window ? w : E.sel!).cols || 80);
 D('window?', 'x', '#t if X is a window.', ([x]) => x instanceof Ed.Window);
 D('get-buffer-window', 'buffer', 'A window showing BUFFER, or #f.', ([b]) => Ed.windowFor(Ed.toBuffer(b)) || false);
 D('select-window', 'window', 'Make WINDOW the selected window.', ([w]) => { if (!(w instanceof Ed.Window)) signal('wrong-type-argument', 'expected a window, got', w); Ed.selectWindow(w as EdWindow); return w; });
@@ -1442,6 +1453,9 @@ D('display-buffer', 'buffer', 'Show BUFFER in another window without selecting i
 CMD('split-window-below', 'P', '[size]', 'Split the selected window in two, one above the other (C-x 2).', () => { Ed.splitWindow(E.sel, 'below'); return E.sel; });
 CMD('split-window-right', 'P', '[size]', 'Split the selected window in two, side by side (C-x 3).', () => { Ed.splitWindow(E.sel, 'right'); return E.sel; });
 CMD('delete-window', '', '', 'Close the selected window (C-x 0).', () => { Ed.deleteWindow(E.sel!); return false; });
+D('open-bottom-window', 'BUFFER', 'Show BUFFER in a window across the bottom of the frame and give the window. It is not selected, and not a step for winner-undo.', ([b]) => Ed.openBottomWindow(Ed.toBuffer(b)));
+D('close-bottom-window', 'WINDOW', 'Close a window that open-bottom-window gave, and its buffer without a question.', ([w]) => { Ed.closeBottomWindow(windowArg(w)); return false; });
+D('fit-window-to-buffer', 'WINDOW', 'Make WINDOW as tall as its text, as far as the other windows can spare the room.', ([w]) => { Ed.display.fitWindow(windowArg(w)); return false; });
 CMD('delete-other-windows', '', '', 'Make the selected window the only one (C-x 1).', () => { Ed.deleteOtherWindows(E.sel!); return false; });
 const windowArg = (w: SchemeValue): EdWindow => w instanceof Ed.Window ? w : signal('wrong-type-argument', 'expected a window, got', w);
 D('window-geometry', '', 'Visible windows as a list of #(WINDOW LEFT TOP RIGHT BOTTOM) in frame coordinates.', () => {

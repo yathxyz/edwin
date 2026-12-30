@@ -722,8 +722,8 @@ edit.sock client.
 - **`edwin-web` ships `manifest.json`**: the runtime's scripts and Scheme sources in load order, with `api` 1,
   so a page that hosts frames reads the list from the runtime it serves instead of keeping its own copy.
   `api` changes only when a page has to load the runtime differently.
-- **`ai-chat`** is Scheme in the frame: `scm/ai-chat-settings.scm`, `scm/ai-chat-conversation.scm` (what a buffer says) and
-  `scm/ai-chat.scm` (requests, writing, commands), on `ai-send` (`src/ai.ts`), which the editor owner answers (`server/ai.mts`).
+- **`ai-chat`** is Scheme in the frame: `scm/ai-chat-settings.scm`, `scm/ai-chat-conversation.scm` (what a buffer says),
+  `scm/ai-chat-menu.scm` (the menu) and `scm/ai-chat.scm` (requests, writing, commands), on `ai-send` (`src/ai.ts`), which the editor owner answers (`server/ai.mts`).
   `scm/microagent.scm` is the Markdown page.
   The two editor owners share `server/pi-provider.mts` for Pi AI authentication
   and model streams. Pi owns the protocol and transport for its built-in accounts. No credentials enter Scheme.

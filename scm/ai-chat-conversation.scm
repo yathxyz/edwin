@@ -367,15 +367,24 @@ ATTRIBUTES is an alist of symbols and strings, TEXT a string. Without :read the 
           (cons 'marked? marked?) (cons 'mark? (and marked? (eq? kind 'text)))
           (cons 'warnings warnings))))
 
+;; What a request from here takes its settings from, the strongest first, each as (SOURCE . ALIST).
+(define (ai-chat--layers given conversation)
+  (list (cons 'request (ai-chat--with-preset (or given '())))
+        (cons 'request ai-chat--next)
+        (cons 'comment (ai-chat--with-preset (assq-ref conversation 'comment)))
+        (cons 'buffer (ai-chat--layer 'buffer))
+        (cons 'topic (ai-chat--with-preset (assq-ref conversation 'topic)))
+        (cons 'global (ai-chat--layer 'global))))
+(define (ai-chat-setting-source name #!optional conversation)
+  "Where a request from here has the value of the setting NAME from: request, comment, buffer, topic or global. A model comes
+from where its backend does, if that counts more. CONVERSATION is as for ai-chat-effective-settings."
+  (car (find (lambda (layer) (or (assq name (cdr layer)) (and (eq? name 'model) (assq 'backend (cdr layer)))))
+             (ai-chat--layers '() (or conversation (ai-chat-conversation))))))
 (define (ai-chat-effective-settings #!optional given conversation)
   "Every setting of a request from here as an alist: those of GIVEN count most, then those set for this request, by comments, for
 this buffer, by the topic, and for all buffers. CONVERSATION is what ai-chat-conversation gave, when it is known already."
   (let ((conversation (or conversation (ai-chat-conversation given))))
-    (ai-chat--merge (list (ai-chat--with-preset (or given '())) ai-chat--next
-                          (ai-chat--with-preset (assq-ref conversation 'comment))
-                          (ai-chat--layer 'buffer)
-                          (ai-chat--with-preset (assq-ref conversation 'topic))
-                          (ai-chat--layer 'global)))))
+    (ai-chat--merge (map cdr (ai-chat--layers given conversation)))))
 
 (provide 'ai-chat-conversation)
 ;;; ai-chat-conversation.scm ends here

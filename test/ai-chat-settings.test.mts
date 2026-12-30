@@ -330,17 +330,16 @@ test('point stays in every window on the buffer, before the answer and behind it
 });
 
 test('C-c i in Insert state, and C-u before it opens the menu', async () => {
-  const b = await show(''), read = ai.Ed.readMini;
+  const b = await show('');
   await keys('i H i C-c i'); await over();
   assert.equal(b.text, 'Hi\n\nA reply.');
   await keys('ESC u');
   assert.equal(b.text, 'Hi');
-  const asked: string[] = [];
-  ai.Ed.readMini = async (prompt: string) => { asked.push(prompt); return prompt === 'AI chat: ' ? 'Model' : 'Other / other-two'; };
-  try { await keys('C-z C-u C-c i'); await until(() => asked.length === 2, 'the menu'); await ai.Ed.whenIdle(); }
-  finally { ai.Ed.readMini = read; await keys('C-z'); }
-  assert.equal(write('(list ai-chat-backend ai-chat-model)'), '("Other" "other-two")');
-  ai.frame('(begin (set! ai-chat-backend #f) (set! ai-chat-model #f))');
+  const count = ai.provider.requests.length;
+  for (const k of ['C-z', 'C-u', 'C-c', 'i']) ai.Ed.feedKey(k);
+  await until(() => ai.E.prompt === 's sends, q closes', 'the menu');
+  await keys('q C-z');
+  assert.equal(ai.provider.requests.length, count);
 });
 
 test('point in the middle of a word sends the word, in code too, and the text behind it stays', async () => {

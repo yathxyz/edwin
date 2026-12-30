@@ -23,6 +23,40 @@ says who gets the text; when that fails, it says why. See
 `ai-chat-rewrite` asks how to change the selection. When the new text is ready,
 `ai-review-rewrite` shows both. `yes` puts it in place, anything else keeps the old.
 
+## The menu
+
+`C-c a` or `SPC g l` shows below the text what the next request takes, a line for each
+key:
+
+| Group | Keys |
+| --- | --- |
+| Send | `s` sends, `k` stops the answer |
+| Model | `m` provider and model, `i` sign in, `t` temperature, `l` most tokens in an answer, `e` reasoning effort |
+| Prompt | `d` instructions, by name or in your own words, `p` preset, `n` how many of your turns are sent |
+| Context | `a` add the selection or this buffer, `f` add a file, `x` remove one, `w` how it is sent |
+| Tools | `u` use them or not, `o` which, `c` when to ask before one runs |
+| Scope | `=` what a change counts for: this request, this buffer or everywhere |
+
+A key changes the value and the menu stays. `s` sends, `q` or `C-g` closes it, and
+`C-g` in a question goes back to it. Behind a value stands where it comes from, unless
+it counts everywhere. When a comment in the text or a topic counts more than your
+change, the last line says so. An answer that is coming is written on when the menu
+closes.
+
+The lines are the list `ai-chat-menu-entries`, each `(GROUP KEY WORDS SHOW DO
+(VALUE . WORDS) ...)`. `SHOW` is what stands beside the words: a setting, a procedure
+that gives a value, or `#f`. `DO` is what the key does: a setting is changed, a
+procedure is called, and a command closes the menu and runs. The pairs say values in
+words. Other texts of the menu are in `ai-chat-menu-texts`. A change shows the next
+time the menu is drawn:
+
+```scheme
+(set! ai-chat-menu-entries
+  (append ai-chat-menu-entries
+          '(("Send" "r" "Rewrite the selection" #f ai-chat-rewrite)
+            ("Tools" "v" "Write while it comes" stream stream (#t . "yes") (#f . "no")))))
+```
+
 ## Settings
 
 Every setting is a Scheme variable, `ai-chat-` and its name. `set!` it in `init.scm`

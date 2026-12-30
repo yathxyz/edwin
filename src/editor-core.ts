@@ -1067,6 +1067,24 @@ function splitWindow(w: EdWindow | null, dir: string, size?: number) {
   Ed.layouts?.changed();
   return nw;
 }
+const aboveBottom = new WeakMap<EdWindow, [EdWindow, EdBuffer, number][]>();
+/* Show B in a window across the bottom of the frame until closeBottomWindow. The other windows keep their shares of what
+   is left. None of this is a step for winner-undo. */
+function openBottomWindow(b: EdBuffer) {
+  const w = new Window(b);
+  aboveBottom.set(w, windowList().map(x => [x, x.buffer, viewStart(x)]));
+  E.root = new Split('v', [E.root!, w]);
+  rearranged();
+  if (E.frame?.root) ensureWindowDom();
+  return w;
+}
+/* Close W and its buffer. The other windows show the text again that they showed before. */
+function closeBottomWindow(w: EdWindow) {
+  if (windowList().includes(w)) deleteWindow(w, false);
+  for (const [x, b, start] of aboveBottom.get(w)!) if (x.buffer === b) restoreViewStart(x, clampPoint(b, start));
+  Ed.retireOwnedBuffer(w.buffer, () => true);
+  rearranged();
+}
 // Leave tombstones until traversal: a killed current slot still has an older
 // and a newer neighbour, even though its marker must stop retaining the buffer.
 function forgetBufferJumps(b: EdBuffer) {
@@ -9748,7 +9766,7 @@ globalThis.Ed = {
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
-  posFromPoint, windowAt, lineHeight, nextReplayedKey, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, quitLeavesWindow, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  posFromPoint, windowAt, lineHeight, nextReplayedKey, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, quitLeavesWindow, selectWindow, splitWindow, openBottomWindow, closeBottomWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; }, get inCommand() { return E.cmdSeq === commandStep; },
   onForegroundQuit, takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;

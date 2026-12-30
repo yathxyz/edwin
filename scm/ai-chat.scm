@@ -4,6 +4,7 @@
 ;; procedure under it, for commands of your own. Everything here runs in the frame that shows the buffer; ai-send takes the
 ;; request to the editor owner, which has the backends and the tools.
 (require 'ai-chat-conversation)
+(require 'ai-chat-menu)
 
 ;;;; Requests
 
@@ -360,29 +361,7 @@ next turn goes after that. ai-chat-abort stops it. With C-u choose first how to 
       (set! ai-chat-model #f)
       (message "~a" (%ai-recipient (%current-backend) #f)))))
 
-(define (ai-chat-read-model)
-  "Ask for a model and give it as (BACKEND . MODEL). Only a command can wait for the answer."
-  (let ((rows (append-map (lambda (backend)
-                            (map (lambda (model) (cons (string-append (assq-ref backend 'name) " / " model) (cons (assq-ref backend 'name) model)))
-                                 (assq-ref backend 'models)))
-                          (ai-models))))
-    (when (null? rows) (user-error "No account for a model. Sign in with M-x ai-login"))
-    (cdr (assoc (completing-read "Model: " (map car rows) #f #t) rows))))
-(define-command (ai-chat-menu)
-  "Choose what to ask the model with, and ask."
-  (interactive)
-  (define (model!)
-    (let ((model (ai-chat-read-model)))
-      (ai-chat-set-setting! 'backend (car model) 'global)
-      (ai-chat-set-setting! 'model (cdr model) 'global)))
-  (define (preset!)
-    (let ((name (completing-read "Preset: " (cons "none" (map (lambda (preset) (symbol->string (car preset))) ai-chat-presets)) #f #t)))
-      (ai-chat-set-setting! 'preset (and (not (equal? name "none")) (string->symbol name)) 'global)))
-  (let* ((items (list (cons "Send" 'ai-chat) (cons "Model" model!) (cons "Preset" preset!) (cons "Sign in" 'ai-login) (cons "Stop" 'ai-chat-abort)))
-         (action (cdr (assoc (completing-read "AI chat: " (map car items) #f #t) items))))
-    (if (symbol? action) (call-interactively action) (action))))
-
-(for-each set-command-cooperative! '(ai-chat ai-chat-menu ai-login ai-chat-rewrite ai-review-rewrite))
+(for-each set-command-cooperative! '(ai-chat ai-login ai-chat-rewrite ai-review-rewrite))
 
 ;;;; Kept in the file
 

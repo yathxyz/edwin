@@ -302,6 +302,10 @@ taken back first. What you set afterwards counts more."
   (let ((left (remove (lambda (other) (ai-chat--same-entry? entry other)) ai-chat-context)))
     (and (< (length left) (length ai-chat-context)) (begin (set! ai-chat-context left) #t))))
 
+(define (ai-chat-context-entry)
+  "The region as an entry of ai-chat-context, or else this buffer."
+  (let ((region (ai-chat--selected)))
+    (if region (list (current-buffer) (copy-marker (car region)) (copy-marker (cdr region) #t)) (current-buffer))))
 (define-command (ai-chat-add-context #!optional file)
   "Send the region along with every request, or else this buffer, or with C-u a file. A second time takes it out again."
   (interactive (list (and current-prefix-arg (read-file-name "Send which file along: "))))
@@ -309,8 +313,7 @@ taken back first. What you set afterwards counts more."
          (inside (and (not file) (not region)
                       (find (lambda (entry) (and (pair? entry) (eq? (car entry) (current-buffer)) (<= (marker-position (cadr entry)) (point) (marker-position (caddr entry)))))
                             ai-chat-context)))
-         (entry (or file inside
-                    (if region (list (current-buffer) (copy-marker (car region)) (copy-marker (cdr region) #t)) (current-buffer))))
+         (entry (or file inside (ai-chat-context-entry)))
          (label (ai-chat-context-label entry)))
     (when region (ai-chat--deselect))
     (if (ai-chat-context-remove entry) (message "~a is no longer sent along" label)
