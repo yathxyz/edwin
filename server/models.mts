@@ -23,10 +23,9 @@
 // edits out to every frame (R4.41). A `sample` runs on a background thread too, with JS callbacks that send
 // the stream to its web client.
 //
-// Limits and accounting (§12.4): at most MAX_CONCURRENT model requests run at once (the rest queue), each
+// Limits (§12.4): at most MAX_CONCURRENT model requests run at once (the rest queue), each
 // under a 10 min deadline, with the provider's rate-limit retry (3 attempts, exponential, retry-after
-// honoured). Each request logs one line (backend, model, tier, tokens, latency, caller; never the prompt or
-// the key) and appends the same to <stateDir>/usage.jsonl, available to Scheme via `model-usage-summary`.
+// honoured).
 import fs from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -49,7 +48,7 @@ import { Credential, piLoginChoices, Gate, INFILL_DEADLINE_MS, isChatBackend,
   readCredentialSecret } from './ai-models.mts';
 import type { Backend, ChatBackend, ChatMessage, InfillBackend, InfillRequest, ModelHttpRequest, ModelHttpResponse,
   ModelRequest, ModelSignal, RoundResult, ToolCallRequest, Usage } from './ai-models.mts';
-import { defineModelAccounting, driveModelRoundG, legacyModelCaller, ModelAccounting, modelErrorCode, validModelCaller } from './ai-model-accounting.mts';
+import { driveModelRoundG, modelSlotG } from './ai-model-slot.mts';
 import { installSchemeHttp } from './scheme-http.mts';
 import type { SchemeHttpHop } from './scheme-http.mts';
 
@@ -182,7 +181,7 @@ export class Models {
   declare credentials: Map<string, string>;
   declare catalog: EdAIBackendRegistry;
   declare backends: ReadonlyMap<string, Backend>;
-  declare gate: Gate; declare accounting: ModelAccounting;
+  declare gate: Gate;
   declare provider: ProviderModels;
   declare streams: Map<Client, Map<string, SampleStream>>;
   declare stopped: boolean;
@@ -206,14 +205,6 @@ export class Models {
     this.credentials = this.provider.credentials;
     this.backends = this.provider.backends;
     this.gate = new Gate(MAX_CONCURRENT);
-    const usageFile = path.join(server.cfg.stateDir, 'usage.jsonl');
-    this.accounting = new ModelAccounting(this.S, {
-      read() {
-        try { return fs.readFileSync(usageFile, 'utf8'); }
-        catch (e) { if (e.code !== 'ENOENT') throw e; return null; }
-      },
-      append(line) { fs.appendFileSync(usageFile, line, { mode: 0o600 }); },
-    }, this.log);
     this.streams = new Map();                           // connection -> sid -> sample stream
     this.stopped = false;
   }
@@ -239,22 +230,23 @@ export class Models {
   status() {
     const b = this.currentBackend();
     const on = this.usable(b) && !this.provider.piProfile(b);
-    return { sample: on, models: on ? { ...b!.tiers } : {}, modelRequests: this.accounting.running, modelQueued: this.gate.queued };
+    return { sample: on, models: on ? { ...b!.tiers } : {}, modelRequests: this.gate.busy, modelQueued: this.gate.queued };
   }
 
   /* ---------- one model request (shared by sample and gptel) ---------- */
   /* REQ: {model, tier, system, messages: [{role, content, images?}], tools: [{name, description, inputSchema}],
-     maxTokens, effort, temperature, caller}. HOOKS: onText(full) (synchronous), onTextG(full) (a generator run
+     maxTokens, effort, temperature}. HOOKS: onText(full) (synchronous), onTextG(full) (a generator run
      between chunks, for Scheme callbacks) and toolG({callId, name, input}) (a generator returning the result
      string). Returns {text, truncated, model, tier, usage: {input, output}, rounds}. */
   *completeG(b: ChatBackend, req: ModelRequest, hooks: ModelHooks): Gen<ModelResult> {
     const self = this, abort = new AbortController();
-    return yield* this.accounting.trackG(this.gate, b, req, error => abort.abort(error), function* (deadline, usage) {
+    return yield* modelSlotG(this.S, this.gate, error => abort.abort(error), function* (deadline) {
+      const usage = { input: 0, output: 0 };
       const messages = req.messages.slice();
       let text = '';
       for (let rounds = 1; ; rounds++) {
         const round = self.provider.singleRound(b, { ...req, messages }, {
-          signal: abort.signal, deadline, usage, checkSend: hooks.checkSend ?? (() => {}),
+          signal: abort.signal, deadline, checkSend: hooks.checkSend ?? (() => {}),
         });
         let part = '', result: RoundResult;
         try {
@@ -269,6 +261,7 @@ export class Models {
           }
         } finally { void round.return(undefined!).catch(() => {}); }
         text = joinRounds(text, part);
+        usage.input += result.usage?.input ?? 0; usage.output += result.usage?.output ?? 0;
         // Only the web sample protocol takes tab-supplied tool results. The
         // editor's agent loop is ai-run-turn in Scheme.
         if (!result.calls.length || !hooks.toolG || rounds >= MAX_TOOL_ROUNDS)
@@ -277,20 +270,20 @@ export class Models {
         for (const call of result.calls) results.push({ id: call.callId, name: call.name, text: String(yield* hooks.toolG(call)), isError: false, source: null });
         messages.push({ role: 'assistant', content: part, toolHistory: { text: part, blocks: result.toolBlocks!, results, bytes: 0 } });
       }
-    }, true);
+    });
   }
 
   *singleRoundG(b: ChatBackend, req: ModelRequest, checkSend: () => void, beginReceive: () => Gen<void>): Gen<RoundResult> {
     const abort = new AbortController();
-    return yield* this.accounting.trackG(this.gate, b, req, error => abort.abort(error), (deadline, usage) =>
-      driveModelRoundG(this.S, this.provider.singleRound(b, req, { checkSend, signal: abort.signal, deadline, usage }), abort.signal, beginReceive), true);
+    return yield* modelSlotG(this.S, this.gate, error => abort.abort(error), deadline =>
+      driveModelRoundG(this.S, this.provider.singleRound(b, req, { checkSend, signal: abort.signal, deadline }), abort.signal, beginReceive));
   }
 
   *infillG(b: InfillBackend, req: InfillRequest, checkSend: () => void, beginReceive: () => Gen<void>): Gen<RoundResult> {
     const abort = new AbortController();
-    return yield* this.accounting.trackG(this.gate, b, req, error => abort.abort(error), deadline =>
+    return yield* modelSlotG(this.S, this.gate, error => abort.abort(error), deadline =>
       driveModelRoundG(this.S, this.provider.infill(b, req, { checkSend, signal: abort.signal, deadline }), abort.signal, beginReceive),
-    true, INFILL_DEADLINE_MS);
+    INFILL_DEADLINE_MS);
   }
   messageOf(e: any): string { // any: a condition of the evaluator, or whatever else was thrown
     const S = this.S;
@@ -301,10 +294,9 @@ export class Models {
 
   /* ---------- sample: a completion streamed to a web client (§12.2) ---------- */
   /* The request of a sample: INPUT is a string or a list of {role, content}; IMAGES go on the last user
-     message; CALLER labels it in the usage log (default `web`). */
+     message. */
   sampleRequest(b: Backend, msg: WireMessage): ModelRequest {
-    const { input, images, tools, effort, caller } = msg;
-    if (caller !== undefined && !validModelCaller(caller)) throw new ProtoError('bad_request', 'sample.caller is 1 to 32 of a-z, 0-9 and -');
+    const { input, images, tools, effort } = msg;
     let messages: ChatMessage[];
     if (typeof input === 'string') messages = [{ role: 'user', content: input }];
     else if (Array.isArray(input)) messages = input.filter(m => m && typeof m === 'object' && typeof m.role === 'string').map(m => ({ role: m.role, content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '') }));
@@ -316,7 +308,7 @@ export class Models {
       messages[i] = { ...messages[i], images: images.filter(x => x && typeof x === 'object' && typeof x.data === 'string') };
     }
     const { model, tier } = this.resolve(b, msg.modelTier, msg.model);
-    return { model, tier, messages, tools: Array.isArray(tools) ? tools.filter(t => t && typeof t.name === 'string') : [], effort: typeof effort === 'string' && effort ? effort : null, caller: caller || 'web' };
+    return { model, tier, messages, tools: Array.isArray(tools) ? tools.filter(t => t && typeof t.name === 'string') : [], effort: typeof effort === 'string' && effort ? effort : null };
   }
   onSample(client: Client, msg: WireMessage) {
     const S = this.S;
@@ -377,7 +369,7 @@ export class Models {
         return r;
       } catch (e) {
         failure = { error: e };
-        const m: SampleError = { t: 'sample.error', sid, code: modelErrorCode(self.S, e), message: self.messageOf(e) };
+        const m: SampleError = { t: 'sample.error', sid, code: errorCode(self.S, e), message: self.messageOf(e) };
         if (stream.text) m.text = stream.text;
         send(m);
       } finally { finish(); }
@@ -454,8 +446,7 @@ export class Models {
     if (!messages.length) throw new S.SchemeError('user-error', `${who}: nothing to send`, []);
     const { model, tier } = this.resolve(b, strOrNull(o.tier), strOrNull(o.model));
     if (typeof o.system === 'string' && o.system) messages.push({ role: 'system', content: o.system });
-    const caller = legacyModelCaller(S, o.caller, who);
-    const req: ModelRequest = { model, tier, messages: [], tools: [], caller };
+    const req: ModelRequest = { model, tier, messages: [], tools: [] };
     if (typeof o['max-tokens'] === 'number') req.maxTokens = o['max-tokens'];
     if (typeof o.temperature === 'number') req.temperature = o.temperature;
     const effort = strOrNull(o.effort); if (effort) req.effort = effort;
@@ -607,7 +598,6 @@ export class Models {
       if (marker && !(marker instanceof server.Ed.Marker)) throw S.typeErr('marker', marker, '%model-stream');
       return gptelThread(b, req, marker?.buffer || null, marker, cb, done, fail).thread;
     });
-    defineModelAccounting(S, this.accounting, D);
   }
   shutdown() {
     this.stopped = true;
@@ -626,6 +616,21 @@ export function* tellG(server: Server, asked: Thread | null, body: SchemeGen): G
   if (E.echo && asked?.client) asked.client.send({ t: 'msg', frame: asked.frame?.id, level: 'info', text: E.echo });
 }
 const joinRounds = (a: string, b: string) => (a && b ? a + '\n\n' + b : a || b || '');
+
+/* A condition's code, never the condition's text or irritants. */
+function errorCode(S: Scheme, error: unknown): string {
+  if (error instanceof Aborted || error instanceof S.Unwind || error instanceof S.Interrupt) return 'cancelled';
+  if (error instanceof S.SchemeError && error && typeof error === 'object' && 'kind' in error) {
+    switch (error.kind) {
+      case 'cancelled': case 'quit': return 'cancelled';
+      case 'timeout': return 'timeout';
+      case 'user-error': return 'sampling_disabled';
+      case 'credential-origin': return 'credential_origin';
+      case 'http-error': return 'upstream_error';
+    }
+  }
+  return 'error';
+}
 
 export async function install(server: Server) {
   const m = new Models(server);

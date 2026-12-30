@@ -40,7 +40,6 @@
     (put! 'max-tokens (gptel--plist-get keys ':max-tokens))
     (put! 'effort (gptel--plist-get keys ':effort))
     (put! 'temperature (gptel--plist-get keys ':temperature))
-    (put! 'caller (gptel--plist-get keys ':caller "gptel"))
     alist))
 
 ;; The conditions of this layer: credential-origin (R14.4) and cancelled (a request stopped by cancel or
@@ -50,7 +49,7 @@
 
 (define (gptel-request prompt . keys)
   "Send PROMPT (a string, or a list of ((role . \"user\") (content . \"...\")) alists) to the current backend.
-Keys: :backend NAME, :model, :tier, :system, :max-tokens, :effort, :temperature, :caller,
+Keys: :backend NAME, :model, :tier, :system, :max-tokens, :effort, :temperature,
 :source (the ai-region snapshot for a string prompt), :project (canonical source root),
 :buffer B and :position P (a marker or position: the answer streams in there), :separator (inserted
 with the first nonempty answer text), :stream (lambda (text) ...)
@@ -82,10 +81,6 @@ answer and returns the result alist. Otherwise it returns the owner-side produce
                          (lambda (result) (finish result #f))
                          (lambda (condition) (finish #f condition))
                          marker)))))
-
-(define (model-usage-summary . days)
-  "The usage of the last DAYS days (default 30) as an alist (R12.14)."
-  (%model-usage (if (pair? days) (car days) 30)))
 
 (provide 'models)
 ;;; models.scm ends here

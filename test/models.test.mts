@@ -281,7 +281,7 @@ test('R12.1, R12.2: Scheme defines backends with credential handles only; a loca
   assert.equal(e.condition, 'credential-origin');
   assert.equal(await value(c, `(gptel-make-openai "local" :host "${A.origin}" :models (quote ("m1" "m2")) :tiers (quote ((default . "m1"))))`), '#<gptel-backend local>');
   assert.equal(await value(c, '(gptel-backends)'), '("anthropic" "local")');
-  const r = await value(c, '(gptel-request "hi there" :backend "local" :caller "wb")');
+  const r = await value(c, '(gptel-request "hi there" :backend "local")');
   assert.match(r, /\(text . "Local"\)/); assert.match(r, /\(model . "m1"\)/); assert.match(r, /\(input-tokens . 5\)/);
   const last = A.requests[A.requests.length - 1];
   assert.equal(last.path, '/v1/chat/completions'); assert.equal(last.headers.authorization, undefined);
@@ -354,8 +354,6 @@ test('§12.2 sample: the stream of a web client in the shape edit_client.rs rout
   /* Bad input, and a non-web client (§7.9). */
   web.send({ t: 'sample', sid: 's5', tab: 'tab1', input: 42 });
   assert.equal((await web.next(m => m.sid === 's5')).code, 'bad_request');
-  web.send({ t: 'sample', sid: 's6', tab: 'tab1', input: 'hi', caller: 'Not OK' });
-  assert.equal((await web.next(m => m.sid === 's6')).code, 'bad_request');
   const cli = await client();
   cli.send({ t: 'sample', sid: 'c1', input: 'hi' });
   const refused = await cli.next(m => m.t === 'sample.error');
@@ -396,7 +394,7 @@ test('a sample waiting for a tool is cancelled when its exact connection closes'
 
 test('R12.8, R12.13: cancel aborts the HTTP request; rate limits are retried; four requests run at once and the rest queue', async () => {
   const web = await client({ kind: 'web' });
-  web.send({ t: 'sample', sid: 'slow1', tab: 't', input: 'slow please', caller: 'board' });
+  web.send({ t: 'sample', sid: 'slow1', tab: 't', input: 'slow please' });
   const first = await web.next(m => m.sid === 'slow1' && m.t === 'sample.text');
   assert.equal(first.text, 'He');
   const aborted = A.aborted;
@@ -453,7 +451,7 @@ test('R12.13: a model slot granted to a request whose thread is interrupted befo
   d.cancel(); assert.equal(g.busy, 0);
 });
 
-test('R12.9, R12.14: a programmatic request streams into the buffer as the agent gptel:<backend>; usage is accounted', async t => {
+test('R12.9: a programmatic request streams into the buffer as the agent gptel:<backend>', async t => {
   const resume = Promise.withResolvers<void>(); A.resumeGptel = resume.promise;
   t.after(() => { resume.resolve(); delete A.resumeGptel; });
   const id = note('chat.md', 'Say hi');
@@ -484,18 +482,6 @@ test('R12.9, R12.14: a programmatic request streams into the buffer as the agent
   assert.equal((await w.request({ t: 'call', form: '(with-current-buffer (get-buffer-create "*empty*") (ai-chat))', ctx: {} })).error.condition, 'user-error');
   for (let i = 0; i < 50 && (await w.request({ t: 'call', form: '(%gptel-running? (current-buffer))', ctx: {}, buf: id })).value !== '#f'; i++) await sleep(20);
   assert.equal((await w.request({ t: 'call', form: '(microagent-abort)', ctx: {}, buf: id })).msg, 'No active request here');
-  /* Accounting: one line per request, never the prompt or the key; the Scheme summary sums them. */
-  // The request is no longer running, so its usage has already been appended.
-  const usage = fs.readFileSync(path.join(dir.dirs.state, 'usage.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-  assert.ok(usage.length >= 10, String(usage.length));
-  assert.equal(await value(w, "(assq-ref (model-usage-summary 30) 'requests)"), String(usage.length));
-  assert.equal(await value(w, "(assq-ref (model-usage-summary) 'days)"), "30");
-  assert.equal(await value(w, "(bound? 'model-usage)"), "#f");
-  const gp = usage.find(l => l.caller === 'gptel' && l.backend === 'anthropic');
-  assert.ok(gp); assert.equal(gp.model, 'tier-default'); assert.equal(gp.tier, 'default'); assert.equal(gp.inputTokens, 7); assert.equal(gp.outputTokens, 3); assert.ok(gp.latencyMs >= 0);
-  assert.ok(usage.some(l => l.caller === 'board' && l.error === 'cancelled'), 'the caller a sample names');
-  assert.ok(usage.some(l => l.caller === 'web'), 'a sample naming none is the web client\'s');
-  assert.ok(usage.every(l => !JSON.stringify(l).includes('Say hi') && !JSON.stringify(l).includes('hello')));
   f.close(); w.close();
 });
 
@@ -567,7 +553,7 @@ test('R12.4: without a usable credential sample is off, models is empty and Micr
   } finally { await stopEdwind(c2); fs.rmSync(d2.root, { recursive: true, force: true }); }
 });
 
-test('R16.19: the key appears in no log line, journal, image entry, usage line or protocol message of the run', async () => {
+test('R16.19: the key appears in no log line, journal, image entry or protocol message of the run', async () => {
   const c = await client();
   await value(c, '(credential "anthropic-api-key")');
   c.close();
@@ -576,7 +562,7 @@ test('R16.19: the key appears in no log line, journal, image entry, usage line o
   const files: string[] = [];
   const walk = (d: string) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.isFile()) files.push(p); } };
   walk(dir.dirs.state); walk(dir.dirs.notes); walk(dir.dirs.config);
-  assert.ok(files.some(f => f.endsWith('image.jsonl')) && files.some(f => f.endsWith('usage.jsonl')) && files.some(f => f.includes('/buffers/')), files.join(','));
+  assert.ok(files.some(f => f.endsWith('image.jsonl')) && files.some(f => f.includes('/buffers/')), files.join(','));
   for (const f of files) { const t = fs.readFileSync(f, 'latin1'); assert.ok(!t.includes(KEY) && !t.includes(KEY2), `${f} holds key bytes`); }
   assert.ok(child.logs.length > 100 && !child.logs.includes(KEY) && !child.logs.includes(KEY2), 'the log holds key bytes');
   assert.ok(received.length > 50);
@@ -631,14 +617,10 @@ test('R4.11: a backend init.scm declares with a LoadCredential name is listed, c
     assert.equal(await value(c, '(assq-ref (gptel-backend-info) (quote name))'), '"local"');
     /* gptel-request on the current backend: the key goes to the declared origin only, as a bearer token. */
     const n = A.requests.length;
-    assert.match(await value(c, '(gptel-request "from init" :caller "init-test")'), /\(text . "Local"\).*\(model . "m-init"\)/);
+    assert.match(await value(c, '(gptel-request "from init")'), /\(text . "Local"\).*\(model . "m-init"\)/);
     const sent = A.requests.slice(n);
     assert.equal(sent.length, 1); assert.equal(sent[0].path, '/v1/chat/completions');
     assert.equal(sent[0].headers.authorization, 'Bearer ' + INIT_KEY); assert.equal(sent[0].body.model, 'm-init');
-    /* The usage line names it. */
-    // The request result follows usage accounting.
-    const usage = fs.readFileSync(path.join(d.dirs.state, 'usage.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-    assert.ok(usage.some(l => l.backend === 'local' && l.caller === 'init-test' && l.model === 'm-init'), JSON.stringify(usage));
     assert.doesNotMatch(e.logs, /init_error/);
   });
 });

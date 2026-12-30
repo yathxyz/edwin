@@ -34,10 +34,10 @@ export interface ChatMessage { role: string; content: string; images?: ImageInpu
 export interface ToolSpec { name: string; description?: string; inputSchema?: unknown }
 export interface ModelRequest {
   model: string | null; tier: string; system?: string; messages: ChatMessage[]; tools: ToolSpec[];
-  maxTokens?: number; effort?: string | null; temperature?: number; caller: string;
+  maxTokens?: number; effort?: string | null; temperature?: number;
 }
 export interface InfillRequest {
-  model: string | null; tier: string; caller: string;
+  model: string | null; tier: string;
   prefix: string; suffix: string; context: ChatMessage[];
   maxTokens?: number; temperature?: number;
 }
@@ -160,7 +160,6 @@ export interface ModelRoundOptions {
   checkSend(): void;
   signal: ModelSignal;
   deadline: number;
-  usage?: Usage;
 }
 
 export function checkModelUrl<U extends ModelURL>(url: string, who: string, parse: (url: string) => U | null, error: ModelsPlatform['error']): U {
@@ -482,10 +481,6 @@ export class ProviderModels {
           if ('error' in step.value) return this.error('http-error', step.value.error);
           const result = step.value.result;
           if (!received || !local && result.calls.length) this.error('http-error', 'Unexpected provider result');
-          if (options.usage && result.usage) {
-            options.usage.input += result.usage.input;
-            options.usage.output += result.usage.output;
-          }
           return result;
         }
         const event = step.value;

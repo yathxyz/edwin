@@ -437,7 +437,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     }
     const choice = fields.get('tier'), selectedModel = fields.get('model');
     const { model, tier } = models.resolve(b, choice instanceof S.Sym ? choice.name : choice, selectedModel instanceof S.Sym ? selectedModel.name : selectedModel);
-    const req: ModelRequest = { model, tier, messages: [], tools: specsForRound, caller: 'ai' };
+    const req: ModelRequest = { model, tier, messages: [], tools: specsForRound };
     const tokens = fields.get('max-tokens'), temperature = fields.get('temperature');
     if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) req.maxTokens = tokens;
     if (typeof temperature === 'number' && Number.isFinite(temperature)) req.temperature = temperature;
@@ -477,7 +477,7 @@ export function installAi(server: AiOwner, models: AiModels): AiBoundary {
     if (byteLength(p) + byteLength(s) > MAX_PROMPT_BYTES) throw error('ai-complete: exceeded prompt byte budget');
     const choice = fields.get('tier'), selected = fields.get('model');
     const { model, tier } = models.resolve(b, choice instanceof S.Sym ? choice.name : choice, selected instanceof S.Sym ? selected.name : selected);
-    const req: InfillRequest = { model, tier, prefix: p, suffix: s, context: [], caller: 'ai-complete' };
+    const req: InfillRequest = { model, tier, prefix: p, suffix: s, context: [] };
     const tokens = fields.get('max-tokens'), temperature = fields.get('temperature');
     if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) req.maxTokens = tokens;
     if (typeof temperature === 'number' && Number.isFinite(temperature)) req.temperature = temperature;

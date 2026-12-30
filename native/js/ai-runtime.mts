@@ -8,7 +8,7 @@ import type { AiBuffer, AiClient, AiFrame, AiModels, AiOwner, AiThread, AiThread
 import { piLoginChoices, Gate, INFILL_DEADLINE_MS, isChatBackend, isLoopbackHost, MAX_CONCURRENT, ProviderModels, RoundDelta } from '../../server/ai-models.mts';
 import type { ModelHttpResponse, ModelURL } from '../../server/ai-models.mts';
 import type { Backend, RoundResult } from '../../server/ai-models.mts';
-import { defineModelAccounting, driveModelRoundG, legacyModelCaller, ModelAccounting } from '../../server/ai-model-accounting.mts';
+import { driveModelRoundG, modelSlotG } from '../../server/ai-model-slot.mts';
 import { installSchemeHttp } from '../../server/scheme-http.mts';
 import type { SchemeHttpHop } from '../../server/scheme-http.mts';
 import { Aborted, jsonToScheme } from '../../server/scheme-values.mts';
@@ -21,7 +21,6 @@ import { installStandaloneBoard } from './board-runtime.mts';
 import { installStandaloneHistory } from './history-runtime.mts';
 import { installStandaloneImage } from './image-runtime.mts';
 import { installStandaloneNotes } from './notes-runtime.mts';
-import { standaloneUsageStorage } from './model-usage-storage.mts';
 import { installStandaloneProcesses } from './process-runtime.mts';
 
 type NativeUrl = { url: string; protocol: string; hostname: string; port: string; origin: string; pathname: string; search: string };
@@ -279,7 +278,7 @@ function install() {
   const frames = new WeakMap<AiClient, AiFrame>();
   const fileBuffer = (b: EdBuffer) => !!b.file && absolute(b.file) && !Ed.hooks.remoteFiles?.isPath(b.file) && !b.shared;
   function ofEd(b: EdBuffer): AiBuffer | null {
-    if (!fileBuffer(b) && byId.get(`name:${b.name}`) !== b) return null;
+    if (!fileBuffer(b)) return null;
     let ref = fileBuffers.get(b);
     if (!ref) {
       ref = { id: String(b.id), ed: b, get file() { return b.file; }, get ver() { return b.ver; }, get readOnly() { return b.readOnly; } };
@@ -426,7 +425,7 @@ function install() {
         const prev = Ed.hooks.bufferKilled;
         Ed.hooks.bufferKilled = b => {
           prev?.(b);
-          byId.delete(`name:${b.name}`); byId.delete(String(b.id));
+          byId.delete(String(b.id));
           fn(b);
         };
       },
@@ -437,13 +436,6 @@ function install() {
     onDisconnect: fn => { disconnects.push(fn); }, conditionOf,
   };
   const gate = new Gate(MAX_CONCURRENT);
-  const stateRoot = H.resolve(config.stateDir || H.STATE_DIR);
-  const usageKeyPaths = new Set([piFile, ...brainKeys.map(key => H.resolve(key))]);
-  const accounting = new ModelAccounting(S, standaloneUsageStorage(stateRoot, file => {
-    // A configured token must not become the usage ledger even if it does not exist yet.
-    if (usageKeyPaths.has(file)) throw fail('Protected AI source');
-    owner.files.checkNamed(file);
-  }), log);
   const normalized = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;
   const sharedModels: AiModels = {
     provider: models,
@@ -452,13 +444,13 @@ function install() {
     resolve: (b, tier, model) => models.resolve(b, tier, model),
     *singleRoundG(b, req, checkSend, receive) {
       const signal = new AbortRound();
-      return yield* accounting.trackG(gate, b, req, error => signal.abort(error), (deadline, usage) =>
-        driveModelRoundG(S, models.singleRound(b, req, { signal, deadline, checkSend, usage }), signal, receive), true);
+      return yield* modelSlotG(S, gate, error => signal.abort(error), deadline =>
+        driveModelRoundG(S, models.singleRound(b, req, { signal, deadline, checkSend }), signal, receive));
     },
     *infillG(b, req, checkSend, receive) {
       const signal = new AbortRound();
-      return yield* accounting.trackG(gate, b, req, error => signal.abort(error), deadline =>
-        driveModelRoundG(S, models.infill(b, req, { signal, deadline, checkSend }), signal, receive), true, INFILL_DEADLINE_MS);
+      return yield* modelSlotG(S, gate, error => signal.abort(error), deadline =>
+        driveModelRoundG(S, models.infill(b, req, { signal, deadline, checkSend }), signal, receive), INFILL_DEADLINE_MS);
     },
   };
   const boundary = installAi(owner, sharedModels);
@@ -498,7 +490,6 @@ function install() {
   L.D('%backend-usable?', 'name-or-backend', 'Whether a configured model backend can be used.', ([b]: SchemeValue[]) => models.usable(sharedModels.backendNamed(b)));
   L.set('gptel-backend', models.preferred);
   L.defvar('gptel-tiers', jsonToScheme(S, models.backends.get(models.preferred || '')?.tiers || {}), 'Alist of tier name to model for the default backend (R12.6).');
-  defineModelAccounting(S, accounting, (name, args, doc, fn) => L.D(name, args, doc, fn));
   installGptel(owner, sharedModels, boundary);
   for (const name of ['models.scm', 'microagent-commands.scm', 'microagent.scm']) L.evalText(N.shippedConfig(name)!);
   Ed.hooks.localAi = {
@@ -534,7 +525,6 @@ function installGptel(owner: AiOwner, models: AiModels, boundary: ReturnType<typ
     if (request.system) messages.push({ role: 'system', content: request.system });
     const name = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;
     const { model, tier } = models.resolve(b, name(request.tier), name(request.model));
-    const caller = legacyModelCaller(S, request.caller, 'gptel');
     const target = marker?.buffer ?? Ed.E.current;
     const job = Ed.jobs.start({ name: `gptel ${b.name}`, kind: 'ai', owner: target }, async (ctx: EdJobContext) => {
       const thread = threads.spawn(function* () {
@@ -543,7 +533,7 @@ function installGptel(owner: AiOwner, models: AiModels, boundary: ReturnType<typ
           const prepared = yield* boundary.prepareLegacy(principal, b, messages, {
             project: request.project, check, progress: message => ctx.progress({ message }),
           });
-          const stream = models.singleRoundG(b, { model, tier, caller, tools: [], messages: prepared.messages,
+          const stream = models.singleRoundG(b, { model, tier, tools: [], messages: prepared.messages,
             maxTokens: request['max-tokens'], temperature: request.temperature, effort: request.effort }, prepared.recheck,
             function* () { yield* boundary.finishLegacy(prepared, 'sent', check); });
           let text = '', result: RoundResult;
