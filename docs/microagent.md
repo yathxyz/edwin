@@ -54,10 +54,20 @@ below if you want to keep roles across visits.
 | Connect provider | Action menu | `microagent-login` |
 | Choose a preset for plain requests | Action menu | `microagent-preset-select` |
 | Mark a prompt in Markdown | `SPC g p` | `microagent-prompt` |
+| Rewrite the selection | `SPC g r` in Visual | `ai-chat-rewrite` |
+| Review the rewrite | | `ai-review-rewrite` |
 | Cancel | `SPC g k` or Markdown `C-c C-k` | `microagent-abort` |
 
 You can also run each command with `M-x`. Backend, model and plain preset
 choices belong to the editor owner and apply across buffers. Pick `plain` to clear the preset.
+
+## Rewrite a passage
+
+Select the text, press `SPC g r` (`M-x ai-chat-rewrite`) and type how to change it.
+When the echo area says the rewrite is ready, run `M-x ai-review-rewrite` in the same
+buffer. It shows the old and the new text. Type `yes` to replace the selection in one
+undo step, anything else to keep it. An edit in the buffer meanwhile discards the rewrite.
+In an attached frame this works in files, not yet in the frame's own scratch buffer.
 
 ## Credentials and privacy
 

@@ -223,6 +223,37 @@ fn standalone_ai_microagent_keeps_unmarked_prose_local() {
 }
 
 #[test]
+fn standalone_ai_rewrite_replaces_the_selection_only_after_review() {
+    let provider = Provider::start("standalone-ai-rewrite", false);
+    let file = provider.home.join("rewrite.txt");
+    let text = "keep this\nold wording\n";
+    std::fs::write(&file, text).unwrap();
+    let mut t = provider.editor(&["-nw", "rewrite.txt"]);
+    t.ready();
+    for (round, answer) in ["no", "yes"].into_iter().enumerate() {
+        t.keys("ggjv$h").keys_until(" gr", b"Rewrite how:");
+        t.keys_until("Shorter\r", b"AI rewrite ready");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), round + 1);
+        let messages = chat_request(&requests[round])["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0]["content"].as_str().unwrap().ends_with("Shorter"));
+        assert_eq!(messages[1], json!({ "role": "user", "content": "old wording" }));
+        t.esc().keys_until("\x1bxai-review-rewrite\r", b"chat-tail-marker");
+        t.keys(&format!("{answer}\r"));
+        if answer == "no" {
+            t.keys_until("\x18\x13", b"No changes need to be saved");
+            assert_eq!(read(&file), text);
+        } else {
+            t.keys_until("\x18\x13", b"Wrote rewrite.txt");
+            assert_eq!(read(&file), "keep this\nchat-head-marker chat-tail-marker\n");
+        }
+    }
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
 fn standalone_ai_inline_completion_only_edits_when_accepted() {
     let provider = Provider::start("standalone-ai-inline", false);
     let file = provider.home.join("inline.txt");

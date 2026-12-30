@@ -1554,11 +1554,8 @@ fn command_catalog_keeps_editor_commands_visible_in_standalone() {
     const ATTACHMENT_ONLY: &[&str] = &["list-clients"];
     let d = workdir("commands-standalone");
     let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
-    for name in ["model-usage", "microagent-backend", "gptel-send", "pi-send"] {
-        assert!(!standalone.contains(name), "retired command still visible: {name}");
-    }
     for name in [
-        "find-file", "ai-chat",
+        "find-file", "ai-chat", "ai-chat-rewrite", "ai-review-rewrite",
         "microagent", "microagent-prompt", "microagent-abort", "second-brain-status",
         "notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild",
         "markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes",

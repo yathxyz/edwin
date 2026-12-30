@@ -60,6 +60,14 @@
       (begin (microagent--send) #f)
       (microagent--scratch format parts (eq? session? #t))))
 
+(define-command (ai-chat-rewrite snap instruction)
+  "Have the model rewrite the region. Accept or decline the result with M-x ai-review-rewrite."
+  (interactive (let ((snap (microagent--selection)))
+                 (list snap (read-string "Rewrite how: "))))
+  (:where 'server)
+  (microagent--rewrite snap instruction)
+  #f)
+
 (define-command (microagent-abort)
   "Cancel the current buffer's request."
   (interactive) (:where 'server)
@@ -142,6 +150,7 @@
   (evil-define-key '(normal visual) 'global
     "SPC g j" 'ai-chat "SPC g l" 'microagent-menu
     "SPC g L" 'microagent-model "SPC g a" 'microagent
+    "SPC g r" 'ai-chat-rewrite
     "SPC g k" 'microagent-abort "SPC g p" 'microagent-prompt)
   (define-key evil-insert-state-map "C-c i" 'ai-chat)
   (define-key evil-normal-state-map "C-c c" 'microagent)

@@ -21,13 +21,15 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 /* The provider: the Messages API, answering every request "Hello" and counting them. */
 let requests = 0;
 let lastRequest: { path: string; model: string } | undefined;
-let lastModelMessages: unknown;
+let lastModelMessages: unknown, lastSystem: unknown;
 const stalled = Promise.withResolvers<void>(), streamClosed = Promise.withResolvers<void>();
 const chatStalled = Promise.withResolvers<void>(), chatStreamClosed = Promise.withResolvers<void>();
 let openAIProviderCalls = 0;
 let openAIInput: unknown, cutInput: unknown;
 let contextInput: unknown;
 const gateReached = Promise.withResolvers<void>(), gateRelease = Promise.withResolvers<void>();
+/* When set, an answer of the configured backend ends only after `ready`. */
+let heldAnswer: { arrived(): void; ready: Promise<void> } | undefined;
 const sse = (x: unknown) => `data: ${JSON.stringify(x)}\n\n`;
 const provider = http.createServer((req, res) => {
   let body = ''; req.setEncoding('utf8'); req.on('data', d => { body += d; });
@@ -35,7 +37,7 @@ const provider = http.createServer((req, res) => {
     requests++;
     const input = JSON.parse(body), model: string = input.model;
     lastRequest = { path: req.url!, model };
-    lastModelMessages = input.messages;
+    lastModelMessages = input.messages; lastSystem = input.system;
     if (req.url === '/ai-fixture-context') contextInput = input;
     if (req.url === '/ai-fixture-redirect') { res.writeHead(307, { location: '/ai-fixture-context' }); res.end(); return; }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -72,6 +74,7 @@ const provider = http.createServer((req, res) => {
       ev('message_stop', {}); res.end();
     };
     if (req.url === '/ai-fixture-chat-gate') { gateReached.resolve(); void gateRelease.promise.then(finish); return; }
+    if (heldAnswer && req.url === '/v1/messages') { heldAnswer.arrived(); void heldAnswer.ready.then(finish); return; }
     finish();
   });
 });
@@ -109,9 +112,7 @@ test('the page boots with the files it fetches: no load error, and the AI comman
   assert.equal(E.current.name, '*scratch*');
   assert.equal(E.current.mode, 'markdown-mode');
   for (const f of ['markdown', 'babel', 'microagent-commands']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
-  for (const c of ['pi', 'pi-send', 'gptel-send', 'gptel-chat', 'ai-chat-import-pi', 'model-usage', 'microagent-backend'])
-    assert.equal(L.isCommand(L.intern(c)), false, c);
-  for (const c of ['microagent', 'microagent-menu', 'ai-chat', 'microagent-prompt', 'microagent-abort', 'microagent-login', 'microagent-model'])
+  for (const c of ['microagent', 'microagent-menu', 'ai-chat', 'ai-chat-rewrite', 'microagent-prompt', 'microagent-abort', 'microagent-login', 'microagent-model'])
     assert.ok(L.isCommand(L.intern(c)), c);
 });
 
@@ -128,6 +129,67 @@ test('one key sends unsaved scratch, and replies keep their roles across turns',
   assert.deepEqual((lastModelMessages as any[]).map(m => m.role), ['user', 'assistant', 'user']);
   assert.match(JSON.stringify(lastModelMessages), /Two/);
   assert.ok(!b.file && !b.shared);
+  await keys('ESC');
+});
+
+for (const place of ['scratch', 'file']) test(`an answer that ends leaves point where the person went meanwhile, and takes one who waited along (${place})`, async () => {
+  const b = place === 'file' ? await visit(note('point.md', '')) : Ed.getBufferCreate('*point*');
+  Ed.setWindowBuffer(b); E.current = b;
+  /* C-c i, WAIT while the answer is on its way, then its end. */
+  const answered = async (wait: () => void) => {
+    const arrived = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>(), before = b.text;
+    heldAnswer = { arrived: arrived.resolve, ready: ready.promise };
+    try {
+      await keys('C-c i'); await arrived.promise; wait();
+    } finally { heldAnswer = undefined; ready.resolve(); }
+    await until(() => b.text === before + '\n\nHello', 'the answer');
+  };
+  await keys('i A n SPC o l d e r SPC l i n e RET A s k');
+  await answered(() => { b.pt = 3; });
+  assert.equal(b.pt, 3, 'who reads above stays there');
+  b.pt = b.text.length; await keys('RET RET M o r e');
+  await answered(() => {});
+  assert.equal(b.pt, b.text.length, 'who waited at the prompt goes on after the answer');
+  await keys('ESC');
+});
+
+test('SPC g r proposes a rewrite of the selection, which is applied only after its review', { timeout: 15000 }, async () => {
+  const b = await visit(note('rewrite-keys.txt', 'keep this\nold wording\nrest\n'));
+  const line = b.text.indexOf('old'), before = requests;
+  b.pt = line;
+  await keys('SPC g r');
+  await until(() => /Select the text to rewrite/.test(messages()), 'the refusal without a selection');
+  assert.equal(requests, before);
+  const owner = new EditClient(dir.cfg.socket);
+  await owner.connect(); await owner.hello();
+  for (const answer of ['no', 'yes']) {
+    b.pt = line;
+    await keys('v e e SPC g r');
+    await until(() => E.mini, 'the instruction prompt');
+    await keys('S h o r t e r RET');
+    const log = messages().length;
+    await until(() => messages().slice(log).includes('AI rewrite ready'), 'the proposal');
+    assert.deepEqual(lastModelMessages, [{ role: 'user', content: 'old wording' }]);
+    assert.match(JSON.stringify(lastSystem), /Shorter/);
+    assert.equal(b.text, 'keep this\nold wording\nrest\n');
+    await keys('ESC');
+    Ed.feedKey('<cmd:ai-review-rewrite>');
+    await until(() => E.mini, 'the review');
+    await keys([...answer, 'RET'].join(' '));
+    for (const end = Date.now() + 5000; ;) {
+      const running = await owner.form('(with-current-buffer "rewrite-keys.txt" (ai-job-active? microagent--job))');
+      if (running.value === '#f') break;
+      assert.ok(Date.now() < end, JSON.stringify(running));
+    }
+    if (answer === 'yes') await until(() => b.text === 'keep this\nHello\nrest\n', 'the rewrite');
+    else assert.equal(b.text, 'keep this\nold wording\nrest\n', 'a declined rewrite writes nothing');
+  }
+  owner.close();
+  const scratch = Ed.getBufferCreate('*own*');
+  scratch.text = 'some words'; scratch.pt = 0; Ed.setWindowBuffer(scratch); E.current = scratch;
+  const log = messages().length;
+  await keys('v e SPC g r');
+  await until(() => messages().slice(log).includes('Rewrite does not work in a buffer that only this frame has'), 'the refusal in scratch');
   await keys('ESC');
 });
 

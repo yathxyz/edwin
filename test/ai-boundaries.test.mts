@@ -302,6 +302,15 @@ test('Microagent sends scratch once to the displayed remote recipient and only t
   assert.deepEqual(records('scratch-remote')[0].messages, [{ role: 'user', content: 'Chosen' }]);
   assert.equal(records('scratch-remote').length, 1);
   assert.deepEqual(other.queue.filter(m => m.t === 'msg'), []);
+  await form(frame, `(with-current-buffer (get-buffer-create "*Unsaved*")
+    (insert "Chosen Rest")
+    (microagent--rewrite (ai-region (current-buffer) 1 7) "Shorter")
+    #t)`);
+  await frame.next(m => m.t === 'msg' && m.text.startsWith('AI rewrite ready:'));
+  const [system, user] = records('scratch-remote')[1].messages;
+  assert.match(system.content, /Shorter$/);
+  assert.deepEqual(user, { role: 'user', content: 'Chosen' });
+  await form(frame, '(with-current-buffer "*Unsaved*" (microagent-abort) #t)');
   await form(frame, `(set! ai-chat-backend "anthropic")`);
 });
 

@@ -2217,9 +2217,13 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
     Ed.message(rid ? 'Microagent stopped' : 'No active request here');
     return false;
   }
-  if (name === 'ai-chat') {
+  if (name === 'ai-chat' || name === 'ai-chat-rewrite') {
     const [start, end] = L.call('%ai-send-range', []) as number[];
-    if (!b.shared) return scratchSend(b, start, end);
+    if (name === 'ai-chat-rewrite' && start === end) return signal('user-error', 'Select the text to rewrite');
+    if (!b.shared) {
+      if (name === 'ai-chat') return scratchSend(b, start, end);
+      return signal('user-error', 'Rewrite does not work in a buffer that only this frame has yet; it works in an attached file');
+    }
     if (b.restriction) return signal('user-error', 'Widen this shared buffer before sending');
     ctx.point = end + 1;
     if (start !== end) ctx.mark = start + 1;
