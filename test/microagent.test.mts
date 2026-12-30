@@ -210,7 +210,7 @@ test('a reply that fails keeps the text that came and says why', async () => {
   (await arrived).text('Half').cut();
   await over();
   assert.equal(b.text, 'Ask\n\nHalf');
-  assert.match(ai.Ed.getBuffer('*Messages*').text.trimEnd().split('\n').at(-1), /AI|stream|provider/i);
+  assert.match(ai.Ed.getBuffer('*Messages*').text.trimEnd().split('\n').at(-1), /The answer broke off/);
 });
 
 test('a buffer that turns read-only during a reply can be used again after it', async () => {
