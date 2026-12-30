@@ -225,6 +225,28 @@ test('interactive local file reads keep ordinary keys live and cannot replace a 
   }
 });
 
+test('a visited Markdown file gets its mode once its asynchronous read has ended', async () => {
+  const fs = host.files as typeof host.files & { readForVisit?: ReadForVisit };
+  const file = resolve('async-mode.md');
+  const opened = Promise.withResolvers<Snapshot>(), reading = Promise.withResolvers<string>();
+  fs.readForVisit = name => { reading.resolve(name); return opened.promise; };
+  try {
+    const older = E.win, visit = Ed.openLocalFile(file, true);
+    assert.equal(await reading.promise, file);
+    assert.equal(Ed.findLocalFile(file) ?? null, null, 'no buffer without its text');
+    assert.equal(E.win, older);
+    const text = '# A saved note\n\nIts text\n';
+    opened.resolve({ rope: new Rope(text), format, revision: 'async-mode:1' });
+    const b = await visit;
+    assert.equal(E.win, b);
+    assert.equal(b.text, text);
+    assert.equal(b.mode, 'markdown-mode');
+    assert.equal(L.evalText("(derived-mode-p 'markdown-mode)").name, 'markdown-mode');
+  } finally {
+    delete fs.readForVisit;
+  }
+});
+
 test('an asynchronous explicit coding applies only to the disk revision that was read', async () => {
   const fs = host.files as typeof host.files & {
     readForVisit?: ReadForVisit;
