@@ -605,3 +605,20 @@ test('of a history with a bound the oldest steps go, also those of the macro tha
   const macro = t.macro(true)!;
   assert.equal(macro.to, t.root); assert.equal(macro.to.run, macro.run, 'only its last part is left');
 });
+
+test('undo-together makes one step of changes that come one after another, until something else changes the buffer', async () => {
+  await ed.type(':e together.txt\n');
+  const b = ed.E.current, add = (text: string, step: string) => ed.eval(`(undo-together '${step} (lambda () (save-excursion (goto-char (point-max)) (insert "${text}"))))`);
+  await insert('iAsk');
+  add(' one', 'a'); add(' two', 'a'); add(' three', 'a');
+  assert.equal(b.text, 'Ask one two three');
+  await ed.keys('u'); assert.equal(b.text, 'Ask');
+  await ed.keys('C-r'); assert.equal(b.text, 'Ask one two three');
+  add(' four', 'b'); add(' five', 'b');
+  b.pt = 0; await insert('iI ');
+  add(' six', 'b');
+  assert.equal(b.text, 'I Ask one two three four five six');
+  await ed.keys('u'); assert.equal(b.text, 'I Ask one two three four five');
+  await ed.keys('u'); assert.equal(b.text, 'Ask one two three four five');
+  await ed.keys('u'); assert.equal(b.text, 'Ask one two three');
+});

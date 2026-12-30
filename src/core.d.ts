@@ -1531,6 +1531,7 @@ interface EdState {
   /* Frame Scheme timers: retain the timeout handle until its callback runs or is cancelled. */
   timers: Map<unknown, number>;
   suppressUndo: boolean;
+  undoStep?: SchemeValue; // of undoTogether, in a shared buffer
   noUndo: boolean;
   /* commands started and not yet finished (more than one in a recursive edit) */
   running: number;
@@ -2021,6 +2022,7 @@ interface EdApi {
   fileNotice(b: EdBuffer): string | null;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
   applyBackgroundEdits(b: EdBuffer, ops: EdEditOp[]): void;
+  undoTogether<T>(b: EdBuffer, step: SchemeValue, fn: () => T): T;
   spanOf(b: EdBuffer, old: number): { pre: number; suf: number } | null;
   changedSince(b: EdBuffer, ver: number): boolean;
   installLex(b: EdBuffer, ver: number, cls: Uint8Array | number[], d: unknown, dialect: string): void;

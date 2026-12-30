@@ -6818,6 +6818,7 @@ type LocalEdge = {
   link?: WorkspaceLink;
   excerpt?: { view: EdBuffer['id']; occurrence?: number; command: SchemeValue; materialization?: EcMaterialization; boundaries?: Map<number, EcSpliceBoundary> };
   cursors?: { before: EdCursorSnapshot; after: EdCursorSnapshot };
+  step?: SchemeValue; // of undoTogether
 };
 type LocalHistory = {
   tree: UndoTree<LocalEdge> | null; ver: number; typeRun: number;
@@ -6851,7 +6852,7 @@ function historyAt(b: Buffer, base: EdSnap) {
   });
   return h;
 }
-function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: LocalEdge['excerpt'], end?: EdSnap) {
+function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: LocalEdge['excerpt'], end?: EdSnap, step?: SchemeValue) {
   checkedTransaction?.refuse('Cannot change undo history inside a checked change hook');
   if (b.excerpt || b.excerptList) return;
   finishSideEdit(b, before);
@@ -6872,7 +6873,8 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
   const h = prior?.tree && prior.ver === before.ver ? prior : historyAt(b as Buffer, before);
   const tree = h.tree!, node = tree.current;
   let ops: EdLogEntry[];
-  if (coalesce && !captured && !node.data.link && !node.data.excerpt && !node.data.cursors && h.typeRun < SELF_INSERT_LIMIT && node.data.ops && node.data.ops[0]?.o !== 'disk' &&
+  const joins = step === undefined ? coalesce && h.typeRun < SELF_INSERT_LIMIT : node.data.step === step;
+  if (joins && !captured && !node.data.link && !node.data.excerpt && !node.data.cursors && node.data.ops && node.data.ops[0]?.o !== 'disk' &&
       !node.children.length && node.id !== h.saved) {
     h.typeRun++;
     ops = node.data.ops;
@@ -6887,7 +6889,7 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
     }
     ops = captured ?? [];
     const after = before.cursors && (end ? end.cursors : globalThis.EdCursors?.snapshot(b, before.cursors.window));
-    tree.append({ mark: at.mark, modified: at.modified, ops, excerpt, origin: before.pt,
+    tree.append({ mark: at.mark, modified: at.modified, ops, excerpt, origin: before.pt, step,
       cursors: before.cursors && after ? { before: before.cursors, after } : undefined }, timerActive ? undefined : E.macroRun);
   }
   let units = before.cursorUnits ?? 0;
@@ -6922,6 +6924,26 @@ function applyBackgroundEdits(b: EdBuffer, ops: EdEditOp[]) {
     }
   } finally {
     if (before) b.pin = pin;
+  }
+}
+/* Run FN. What it changes in B goes into the undo step of the last run with the same STEP, unless something else has changed B
+   since: an answer that comes in pieces is one step. */
+function undoTogether<T>(b: EdBuffer, step: SchemeValue, fn: () => T): T {
+  if (b.shared) {
+    const outer = E.undoStep;
+    E.undoStep = step;
+    try { return fn(); } finally { E.undoStep = outer; hooks.endInsertGroup?.(b); }
+  }
+  if (E.suppressUndo) return fn();
+  flushPendingUndo(b);
+  finishSideEdit(b);
+  const before = snap(b), pin = b.pin;
+  b.pin = Math.min(pin, before.ver);
+  try { return fn(); }
+  finally {
+    if (changedSince(b, before.ver)) { recordUndo(b, before, false, undefined, undefined, step); endTypeRun(b); }
+    else advanceNeutralHistory(b, before);
+    b.pin = pin;
   }
 }
 function advanceNeutralHistory(b: EdBuffer, before: EdSnap, ver = b.ver) {
@@ -9662,7 +9684,7 @@ globalThis.Ed = {
   validTextFace, getTextProperty, setTextProperty, shiftTextSpans,
   planHitsReadOnlyText,
   setBufferFolds, getBufferFolds, revealFold,
-  applyBackgroundEdit, applyBackgroundEdits,
+  applyBackgroundEdit, applyBackgroundEdits, undoTogether,
   resetLocalText, installDiskFile, takeDiskText, revertDiskFile, fileNotice,
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, buryBuffer, otherBuffer, checkRO, checkWritableText, UNDO_INSIDE,
   bufferLive, bufferAtFile, registerBuffer, unregisterBuffer, resetBuffers,

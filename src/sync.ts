@@ -127,6 +127,8 @@ interface SyncBufState extends EdBufferSync {
   gSession?: boolean;
   gWasSelf?: boolean;
   gWindow?: number;
+  /* the last step of Ed.undoTogether here, and its group */
+  step?: { of: SchemeValue; g: number };
 }
 /* a buffer edwind shares */
 interface SyncBuffer extends EdBuffer {
@@ -649,6 +651,10 @@ function onOpened(msg: SyncOpenedMsg) {
 let groupCount = 0;   // of every shared buffer: one closed and opened again must not use its numbers twice
 function groupFor(b: SyncBuffer) {
   const s = b.sync, self = intern('self-insert-command');
+  if (E.undoStep !== undefined) {
+    if (s.step?.of !== E.undoStep || s.tree.current.data.group?.key !== s.step.g) s.step = { of: E.undoStep, g: ++groupCount };
+    return s.step.g;
+  }
   if (s.gCmd === E.cmdSeq && s.g !== undefined) return s.g;
   const isSelf = Ed.inCommand && E.thisCommand === self;
   const inSession = !Ed.timerActive && !!(H.inSession && H.inSession(b));

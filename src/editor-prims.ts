@@ -583,8 +583,13 @@ defEdit('%insert-line-break', '&optional COUNT STAY', 'Insert COUNT line breaks 
 defEdit('insert', '&rest ARGS', 'Insert strings or characters at point.', a => { const b = cur(); Ed.insertText(b, a.map(asText).join('')); return false; });
 defEdit('insert-char', 'CHAR &optional COUNT', 'Insert COUNT copies of CHAR.', ([c, n]) => { Ed.insertText(cur(), L.chr(c)!.repeat(optNum(n, 1))); return false; });
 defEdit('delete-region', 'START END', 'Delete the text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); Ed.deleteText(b, a, z); return false; });
-defEdit('replace-region', 'START END TEXT', 'Replace the accessible region between START and END with TEXT. Point after the region follows the text.', ([s, e, text]) => {
-  const b = cur(), [a, z] = region(b, s, e, positionNumber); Ed.replaceText(b, a, z, str(text)); return false;
+defEdit('replace-region', 'START END TEXT [STAY]', 'Replace the accessible region between START and END with TEXT. Point after the region follows the text. With STAY true, point at START stays before the text, in every window that shows the buffer.', ([s, e, text, stay]) => {
+  const b = cur(), [a, z] = region(b, s, e, positionNumber);
+  const here = truthy(stay ?? false) && b.pt === a, windows = truthy(stay ?? false) ? Ed.allWindows().filter(w => w.buffer === b && w.pt === a) : [];
+  Ed.replaceText(b, a, z, str(text));
+  if (here) b.pt = a;
+  for (const w of windows) w.pt = a;
+  return false;
 });
 defEdit('delete-and-extract-region', 'START END', 'Delete the text and return it.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return Ed.deleteText(b, a, z); });
 function splitsEditingUnit(t: EdText, p: number) {
@@ -621,6 +626,11 @@ D('put-text-property', 'START END PROPERTY VALUE &optional BUFFER', 'Set PROPERT
 D('get-text-property', 'POSITION PROPERTY &optional BUFFER', 'Return the value of PROPERTY on the character at POSITION in BUFFER, or #f if absent.', ([p, key, bb]) => {
   const b = Ed.toBuffer(bb), at = pos(b, p), name = propertyName(key);
   return at === (b.restriction?.e ?? b.rope.length) ? false : Ed.getTextProperty(b, at, name);
+});
+D('text-property-ranges', 'PROPERTY START END', 'The parts of [START, END) that have PROPERTY, in order, each as (START END VALUE).', ([key, s, e]) => {
+  const b = cur(), [a, z] = region(b, s, e);
+  return listOf((b.textProperties?.get(propertyName(key)) ?? []).filter(r => r.s < z && r.e > a)
+    .map(r => listOf([Math.max(r.s, a) + 1, Math.min(r.e, z) + 1, r.value])));
 });
 D('remove-text-property', 'START END PROPERTY &optional BUFFER', 'Remove PROPERTY only within [START, END) in BUFFER. Return #t if a value was removed.', ([s, e, key, bb]) => {
   const b = Ed.toBuffer(bb), [a, z] = region(b, s, e);
@@ -1381,6 +1391,8 @@ D('%with-current-buffer', 'buffer thunk', 'Call THUNK with BUFFER current.', ([b
   E.current = Ed.toBuffer(bufArg);
   try { return L.apply(f, []); } finally { E.current = saved; }
 });
+D('undo-together', 'STEP THUNK', 'Call THUNK. What it changes in the current buffer joins the undo step of the last call with the same STEP, any object, unless the buffer has changed otherwise since. THUNK cannot wait.', ([step, thunk]) =>
+  Ed.undoTogether(cur(), step, () => L.callProc(L.toFn(thunk), [])));
 /* The called Scheme thunk must share its caller's timeslices and dynamic extent. */
 const saveExcursion = L.S.gref('%save-excursion') as SchemeProcedure;
 saveExcursion.slicesCalls = true;
