@@ -245,9 +245,8 @@ Tools are ai-tool handles explicitly made available by your Scheme configuration
   (when (string-null? (string-trim instruction)) (user-error "Type how to rewrite the text"))
   (let* ((backend (microagent--backend))
          (recipient (%ai-recipient backend ai-chat-model))
-         (messages (list (ai-prompt-message 'system
-                           (string-append "Rewrite the user's text as told here. Return only the new text.\n\n" instruction)
-                           backend)
+         (system (string-append "Rewrite the user's text as told here. Return only the new text.\n\n" instruction))
+         (messages (list (ai-prompt-message 'system system backend)
                          (ai-prompt-message 'user snap backend)))
          (options (list (cons 'project (%ai-note-project backend snap))
                         (cons 'model ai-chat-model))))
