@@ -6,7 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { EDWIN, EditClient } from './edit-client.mts';
 import type { Msg } from './edit-client.mts';
-import { askRaw, KEY, startAi, until } from './ai-fixture.mts';
+import { askRaw, KEY, REMOTE, startAi, until } from './ai-fixture.mts';
 import type { AiEvent, AiFixture } from './ai-fixture.mts';
 
 let ai: AiFixture, memoryTrace: string;
@@ -16,6 +16,8 @@ const said = (text: string) => `'(((role . user) (text . ${q(text)})))`;
 const LOCAL = "'((backend . \"Local\"))";
 const result = (x: { body: Msg }, id: string): Msg => x.body.messages.flatMap((m: Msg) => Array.isArray(m.content) ? m.content : [m])
   .find((p: Msg) => p.tool_use_id === id || p.tool_call_id === id);
+/* What failed is said where the person who asked looks. */
+const echoes = (message: string) => until(() => ai.E.echo === message, `"${message}" in the echo area`);
 const messages = (): string => ai.Ed.getBuffer('*Messages*').text;
 /* Answer the question about a tool that waits in the frame. Gives what was shown. */
 async function review(answer: string, before?: (shown: string) => unknown) {
@@ -382,17 +384,19 @@ test('second-brain is asked only for a call that was read and approved', async (
 test('an answer that ends early or badly is a stop with a reason a person can read', async () => {
   const cases: [string, (x: Parameters<NonNullable<typeof ai.provider.reply>>[0]) => unknown, string, RegExp?][] = [
     ['length', x => x.text('Cut').end('length'), 'length'],
-    ['cut', x => x.text('Half').cut(), 'error', /\w/],
-    ['status', x => x.answer(500), 'error', /500/],
+    ['cut', x => x.text('Half').cut(), 'error', /local-model — The answer broke off/],
+    ['status', x => x.answer(500), 'error', /HTTP 500.*The provider is failing/],
+    ['key', x => x.answer(401), 'error', /HTTP 401.*key was refused/],
+    ['page', x => { x.answer(200, { 'content-type': 'text/html' }); }, 'error', /did not answer as a model/],
     ['redirect', x => x.answer(307, { location: '/elsewhere' }), 'error', /redirect/i],
-    ['bad call', x => x.call('b', 'count_words', '[}').end('tools'), 'error', /\w/],
+    ['bad call', x => x.call('b', 'count_words', '[}').end('tools'), 'error', /asked for a tool in a way that cannot be read/],
   ];
   try {
     for (const [name, reply, reason, message] of cases) {
       ai.provider.reply = reply;
       const n = ai.provider.requests.length, r = ai.send(said(name), LOCAL, "'(count_words)"), stop = await r.until('stop');
       assert.equal(stop.reason, reason, name);
-      if (message) assert.match(stop.message, message, name);
+      if (message) { assert.match(stop.message, message, name); await echoes(stop.message); }
       assert.equal(r.events.filter(e => e.kind === 'stop').length, 1, name);
       if (name === 'cut') assert.equal(r.events.filter(e => e.kind === 'text').map(e => e.text).join(''), 'Half', 'what came stays');
       if (name === 'redirect') assert.equal(ai.provider.requests.length, n + 1, 'the redirect is not followed');
@@ -416,7 +420,15 @@ test('what cannot be sent stops with the reason and reaches no provider', async 
     const r = ai.send(text, settings, tools), stop = await r.until('stop');
     assert.equal(stop.reason, 'error');
     assert.match(stop.message, message);
+    await echoes(stop.message);
     assert.equal(r.events.length, 1);
+  }
+  await ai.owner(`(begin (ai-make-backend "Gone" 'openai-chat :url "http://127.0.0.1:1" :models '("m"))
+    (ai-make-backend "Keyless" 'openai-chat :url "${REMOTE}" :models '("m")) #t)`);
+  for (const [name, message] of [['Gone', /^Gone: no connection to 127\.0\.0\.1:1\. /], ['Keyless', /^Keyless has no key, and https:\/\/model\.invalid is not on this machine$/]] as const) {
+    const stop = await ai.send(said('x'), `'((backend . "${name}"))`).until('stop');
+    assert.match(stop.message, message);
+    await echoes(stop.message);
   }
   assert.throws(() => ai.send("'(((role . user) (text . \"x\") (extra . ,car)))".replace("'", '`')), /plain data/);
   assert.equal(ai.provider.requests.length, n);
@@ -434,7 +446,35 @@ test('a procedure that fails ends its request, at the provider too', async () =>
   x.text('One');
   await x.closed;
   await until(() => String(ai.L.S.write(ai.frame('heard'))) === '(start text stop)', 'the stop');
-  assert.match(messages(), /no more/);
+  await echoes('no more');
+});
+
+test('a failure is shown once, in the frame that asked, also when a prompt is open there', async () => {
+  const times = () => messages().split('HTTP 500').length - 1, before = times();
+  const [mine, other] = ['*here*', '*elsewhere*'].map(name =>
+    ai.Ed.makeFrame(null, { buffer: ai.Ed.getBufferCreate(name), backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } }));
+  try {
+    ai.Ed.selectFrame(other);
+    const arrived = ai.provider.next(), r = ai.send(said('x'), LOCAL), x = await arrived;
+    ai.Ed.selectFrame(mine);
+    ai.Ed.message('mine');
+    x.answer(500);
+    await r.until('stop');
+    await ai.Ed.whenIdle();
+    assert.match(other.echo, /HTTP 500/);
+    assert.equal(ai.E.frame, mine);
+    assert.equal(ai.E.echo, 'mine');
+    assert.equal(times(), before + 1);
+  } finally { ai.Ed.deleteFrame(other); ai.Ed.deleteFrame(mine); }
+  const arrived = ai.provider.next(), r = ai.send(said('x'), LOCAL), x = await arrived;
+  ai.Ed.feedKey('M-x');
+  await until(() => ai.E.mini, 'the prompt');
+  x.answer(500);
+  await r.until('stop');
+  assert.match(ai.E.miniFlash, /HTTP 500/, 'beside the prompt, which covers the echo area');
+  assert.equal(times(), before + 2);
+  ai.Ed.feedKey('C-g');
+  await ai.Ed.whenIdle();
 });
 
 test('hooks around the transport see counts and no text; only one before a send can stop it', async () => {

@@ -52,6 +52,8 @@ assistant message that used tools has `calls`, a list of alists with `id`, `name
 
 `stop` comes last and once, also when the request could not be sent. PROCEDURE is
 not called before `ai-send` returns, cannot wait, and ends the request if it fails.
+The message of an `error` is also shown in the echo area of the window that asked, so
+PROCEDURE need not say it.
 
 ## Hooks around the transport
 

@@ -296,7 +296,7 @@ test('R14.4, R12.13: credentialed model calls refuse redirects and report host-o
   const n = A.requests.length;
   assert.match((await ask('hello', 'same-hop')).failure, /redirect/);
   assert.deepEqual(A.requests.slice(n).map(r => r.path), ['/model-redir-same']);
-  for (const [endpoint, report] of [['provider-failure', /HTTP 422/], ['provider-stream-failure', /before a valid stop|model transport failed/]] as const) {
+  for (const [endpoint, report] of [['provider-failure', /HTTP 422/], ['provider-stream-failure', /The answer broke off/]] as const) {
     await value(c, register('failed', 'anthropic', `${A.origin}/${endpoint}`, ANTHROPIC_KEY));
     const { failure: why } = await ask('hello', 'failed');
     assert.match(why, report);

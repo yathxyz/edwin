@@ -169,16 +169,24 @@ const symbols = ['kind', 'reason', 'outcome', 'name'];
 const eventAlist = ({ ticket, t, ...fields }: AiEvent) => listOf(Object.entries(fields).map(([key, value]) =>
   L.cons(intern(key), symbols.includes(key) ? intern(String(value)) : (value ?? false) as SchemeValue)));
 
-/* Give R's procedure what has come, in order. One that fails ends its request, which it is then told as well. */
+/* Give R's procedure what has come, in order. One that fails ends its request, which it is then told as well.
+   Why a request failed is said here, so that no procedure has to. */
 function deliver(r: AiRequest) {
   for (let event = r.queue.shift(); event; event = r.queue.shift()) {
     try { L.apply(r.procedure, [eventAlist(event)]); }
     catch (e) {
-      Ed.message(Ed.errorText(e));
-      if (event.kind === 'stop') return;
-      r.queue = [];
-      if (requests.has(r.ticket)) cancel(r, 'error', Ed.errorText(e));
-      else r.queue.push({ ticket: r.ticket, kind: 'stop', reason: 'error', message: Ed.errorText(e) });
+      const message = Ed.errorText(e);
+      if (event.kind === 'stop') Ed.message(message);
+      else {
+        r.queue = [];
+        if (requests.has(r.ticket)) cancel(r, 'error', message);
+        else r.queue.push({ ticket: r.ticket, kind: 'stop', reason: 'error', message });
+      }
+    }
+    if (event.kind === 'stop' && event.reason === 'error') {
+      Ed.message(String(event.message));
+      if (E.mini) E.miniFlash = ` [${event.message}]`; // a prompt covers the echo area
+      Ed.scheduleRender();
     }
   }
 }
@@ -212,7 +220,7 @@ D('ai-send', 'MESSAGES SETTINGS TOOLS PROCEDURE', `Send MESSAGES to a model and 
 MESSAGES is a list of alists: role (user or assistant), text and, for an assistant that used tools, calls: a list of alists with id, name, arguments (JSON text), outcome (ok, denied or error) and result.
 SETTINGS is an alist of any of backend, model, system, temperature, max-tokens, effort, stream (#f: the text of each round in one piece), confirm-tools (auto, the default: ask before a write or execute tool; #t: before every tool; #f: never) and resources (names of the buffers that the buffer tools may use).
 TOOLS lists the names of tools made with ai-make-tool on the editor owner.
-An event is an alist with a kind: start (backend model recipient), text (text), tool-call (id name arguments), tool-result (id name outcome text), usage (input output) of one round, and last, once, stop (reason message), where reason is done, length, cancelled or error. PROCEDURE cannot wait; if it fails, the request ends. It is not called before ai-send returns.`,
+An event is an alist with a kind: start (backend model recipient), text (text), tool-call (id name arguments), tool-result (id name outcome text), usage (input output) of one round, and last, once, stop (reason message), where reason is done, length, cancelled or error. The message of an error is also shown in the echo area of this frame. PROCEDURE cannot wait; if it fails, the request ends. It is not called before ai-send returns.`,
 ([messages, settings, tools, procedure]: SchemeValue[]) => {
   const args = [fromScheme(messages), { ...fromScheme(settings) as object }, fromScheme(tools)];
   const r: AiRequest = { ticket: ++tickets, procedure: L.toFn(procedure), frame: E.frame, queue: [] };

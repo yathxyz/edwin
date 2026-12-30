@@ -55,13 +55,12 @@ Each of transforms takes the messages of ai-send and gives those to send. Tools 
 (define (microagent--sending start)
   (message "Sending to ~a · ~a · ~a" (assq-ref start 'backend) (assq-ref start 'model) (assq-ref start 'recipient)))
 
-;; Say why a reply stopped, unless it is simply done.
+;; Say why a reply stopped, unless it is simply done. What failed, ai-send has said.
 (define (microagent--stopped stop)
   (case (assq-ref stop 'reason)
-    ((done) #f)
     ((length) (message "The reply reached its token limit"))
     ((cancelled) (message "Microagent stopped"))
-    (else (message "~a" (assq-ref stop 'message)))))
+    (else #f)))
 
 (define (microagent--number attrs preset key)
   (let* ((raw (assq-ref attrs key))

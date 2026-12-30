@@ -387,11 +387,11 @@ export class ProviderModels {
     if (id) return piAccount(id, this.piEntries()[id], this.platform.piCatalog) || this.ambient.includes(id);
     return b.credential ? this.credentialAvailable(b.credential) : this.isLoopback(b.endpoint);
   }
-  requireUsable<B extends Backend>(b: B, who: string): B {
-    if (this.usable(b)) return b;
+  private requireUsable(b: Backend): void {
+    if (this.usable(b)) return;
     if (this.profiles.has(b)) return this.error('user-error', `${b.name} has no account any more. Sign in with M-x ai-login`);
-    if (b.credential) return this.error('user-error', `${who}: backend ${b.name} has no usable credential: ${b.credential.__print()} is not loaded (LoadCredential)`);
-    return this.error('user-error', `${who}: backend ${b.name} at ${this.originOf(b.endpoint)} has no credential and is not local`);
+    if (b.credential) return this.error('user-error', `${b.name} has no key: there is no readable file ${b.credential.name} in the credentials directory`);
+    this.error('user-error', `${b.name} has no key, and ${this.originOf(b.endpoint)} is not on this machine`);
   }
   backendNamed(value: unknown, who = 'ai-chat', print: (value: unknown) => string = String): ChatBackend {
     const b = this.catalog.is(value) ? value : typeof value === 'string' ? this.backends.get(value) : undefined;
@@ -439,7 +439,7 @@ export class ProviderModels {
       const headers = this.headersFor(b, u, who);
       let response: ModelHttpResponse;
       try { response = await this.platform.open({ url: u.href, method: 'POST', headers, body, deadline, maxBytes, fixedLoopback: isLoopbackHost(u.hostname), signal }); }
-      catch { signal.throwIfAborted(); return this.error('http-error', `${who}: transport failed`); }
+      catch { signal.throwIfAborted(); return this.error('http-error', `${chat ? b.name : who}: no connection to ${u.host}. Check the network, or whether the server runs`); }
       if (!signal.aborted && response.status >= 200 && response.status < 300) return response;
       let text = '';
       if (chat && (response.status === 400 || response.status === 422)) {
@@ -454,7 +454,7 @@ export class ProviderModels {
           if (next && next !== u.origin)
             this.error('credential-origin', 'Credential-bearing model request redirected to another origin and was not followed', [b.credential]);
         }
-        this.error('http-error', `${who}: redirects are not allowed`);
+        this.error('http-error', `${chat ? b.name : who}: ${u.host} redirects to another address, which is not followed. Check the :url of the backend`);
       }
       const setting = chat && refusedSetting(response.status, text, chat);
       if (setting) throw new Refused(setting);
@@ -503,7 +503,7 @@ export class ProviderModels {
   private replayKey(b: ChatBackend, req: ModelRequest, blocks: ToolHistoryBlock[]) { return JSON.stringify([b.name, req.model, blocks]); }
   private async *round(b: ChatBackend, req: ModelRequest, options: ModelRoundOptions): RoundStream {
     const who = 'ai-request', u = this.checkUrl(b.endpoint, who);
-    this.requireUsable(b, who);
+    this.requireUsable(b);
     const profile = this.profiles.get(b);
     const messages = req.messages.map(({ role, content, images, toolHistory: h }) => ({
       role, content, images, toolHistory: h && { ...h, replay: this.replays.get(this.replayKey(b, req, h.blocks)) },
@@ -544,11 +544,11 @@ export class ProviderModels {
           received = true;
           yield ROUND_RECEIVE;
           if (response.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'text/event-stream')
-            this.error('http-error', 'Expected an event stream');
+            this.error('http-error', `${b.name}: ${u.host} did not answer as a model. Check the :url of the backend`);
         } else if ('read' in event) {
           if (!response) this.error('http-error', 'Invalid Pi stream');
           try { chunk = await response.next(); }
-          catch { options.signal.throwIfAborted(); this.error('http-error', 'AI response stream failed'); }
+          catch { options.signal.throwIfAborted(); this.error('http-error', modelProblem(b.name + ' / ' + req.model, 0)); }
         } else {
           if ((bytes += this.platform.byteLength(event.text)) > MAX_PROMPT_BYTES) this.error('http-error', 'AI response too large');
           yield new RoundDelta(event.text);

@@ -185,7 +185,7 @@ fn standalone_ai_error_says_why_and_leaves_the_text() {
     let provider = Provider::start("standalone-ai-error", false);
     let file = provider.home.join("error.txt");
     let mut t = provider.editor(&["-nw", "error.txt"]);
-    t.ready().keys("iFail here").keys_until("\x1bxai-chat\r", b"AI upstream HTTP 503");
+    t.ready().keys("iFail here").keys_until("\x1bxai-chat\r", b"(HTTP 503)");
     t.keys_until("\x18\x13", b"Wrote error.txt");
     assert_eq!(read(&file), "Fail here\n");
     t.keys("\x18\x03");
@@ -406,6 +406,34 @@ fn standalone_ai_agent_reviews_scoped_edits_before_execution() {
             assert_eq!(read(&file), "after-fixture\n");
         }
     }
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
+/// The same init.scm as in test/ai-init.test.mts: a backend, a tool and a hook, with nothing about where they live.
+#[test]
+fn standalone_ai_init_file_makes_a_backend_a_tool_and_a_hook() {
+    let provider = Provider::start("standalone-ai-init", false);
+    provider.init(&r#"
+(set! ai-chat-backend (ai-make-backend "Mine" 'openai-chat :url "@origin@" :key (credential "fake-model-key") :models '("fixture-chat")))
+(define fixture-log '())
+(define (fixture-log! text) (set! fixture-log (append fixture-log (list text))))
+(ai-make-tool 'edit_buffer :description "Fixture" :args '((name . string) (old . string) (new . string)) :tier 'read
+  :run (lambda (name old new) (fixture-log! "tool") "done"))
+(define (fixture-hook . _) (fixture-log! "hook") #f)
+(add-hook! 'ai-chat-pre-tool-call-functions 'fixture-hook)
+(define-command (fixture-ask)
+  (ai-send '(((role . user) (text . "Run the fixture tool"))) '() '(edit_buffer)
+    (lambda (event)
+      (case (assq-ref event 'kind)
+        ((start) (fixture-log! (assq-ref event 'backend)))
+        ((stop) (message "Log: ~a" (string-join fixture-log " "))))))
+  #f)
+"#.replace("@origin@", &provider.origin.trim()));
+    let mut t = provider.editor(&["-nw"]);
+    t.ready();
+    t.keys_until("\x1bxfixture-ask\r", b"Log: Mine hook tool");
+    provider.wait_for_requests(&mut t, 2);
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }

@@ -33,11 +33,11 @@ function contextOf(req: ModelRequest, model: Model<Api>, account: boolean): Cont
   return { messages, systemPrompt: systemPrompt || undefined, tools: tools.length ? tools as Context['tools'] : undefined };
 }
 
-function result(msg: AssistantMessage, requireStop: boolean): Extract<PiStep, { result: unknown } | { error: string }> {
+function result(msg: AssistantMessage, requireStop: boolean, who: string): Extract<PiStep, { result: unknown } | { error: string }> {
   const toolBlocks: ToolHistoryBlock[] = [], ids = new Set<string>();
-  const calls = [];
+  const calls = [], badCall = who + ' — The model asked for a tool in a way that cannot be read. Send again';
   if (msg.stopReason === 'error' || msg.stopReason === 'aborted' || (requireStop && !msg.rawStopReason))
-    return { error: 'AI transport ended before a valid stop' };
+    return { error: modelProblem(who, 0) };
   for (const b of msg.content) {
     if (b.type === 'text') toolBlocks.push({ type: 'text', text: b.text });
     if (b.type !== 'toolCall') continue;
@@ -46,12 +46,12 @@ function result(msg: AssistantMessage, requireStop: boolean): Extract<PiStep, { 
     const id = validToolIdentifier(b.id) ? b.id : 'call_' + createHash('sha256').update(b.id).digest('hex').slice(0, 32);
     if (b.argumentsError || !validToolIdentifier(b.name) || ids.has(id)
         || !isJsonObject(args) || Buffer.byteLength(JSON.stringify(b.arguments)) > MAX_TOOL_VALUE_BYTES || ids.size >= MAX_ROUND_CALLS)
-      return { error: 'AI round returned invalid tool blocks' };
+      return { error: badCall };
     ids.add(id);
     calls.push({ callId: id, name: b.name, input: args });
     toolBlocks.push({ type: 'toolCall', id, name: b.name, arguments: args });
   }
-  if ((msg.stopReason === 'toolUse') !== !!calls.length) return { error: 'AI round returned invalid tool blocks' };
+  if ((msg.stopReason === 'toolUse') !== !!calls.length) return { error: badCall };
   const { input, output } = msg.usage;
   return { result: { reason: calls.length ? 'tools' : msg.stopReason === 'length' ? 'length' : 'done', calls,
     ...(calls.length ? { toolBlocks, replay: msg.content } : {}), usage: { input, output } } };
@@ -108,7 +108,7 @@ async function* accountRound(input: PiInput, signal?: ModelSignal): PiStream {
       status ||= Number(text.match(/\b[45]\d\d\b/)?.[0] ?? 0);
       return { error: modelProblem(id + ' / ' + model.id, status, text), refused: refusedSetting(status, text, req) };
     }
-    return result(message, false);
+    return result(message, false, id + ' / ' + model.id);
   } catch (e) {
     const cause = e instanceof ModelsError ? e.cause : e;
     return { error: who + (cause instanceof PiStoreError ? cause.message
@@ -166,9 +166,9 @@ export async function* piRound(input: PiInput, signal?: ModelSignal): PiStream {
   // Serialize SDK input requests and output deltas even when the SDK reads ahead.
   const task = run().then(async events => {
     for await (const event of events) if (event.type === 'text_delta') void push({ text: event.delta });
-    return result(await events.result(), true);
+    return result(await events.result(), true, req.model ?? '');
   });
-  void task.then(push, () => push({ error: 'Pi AI request failed' }));
+  void task.then(push, () => push({ error: modelProblem(req.model ?? '', 0) }));
   try {
     for (;;) {
       if (!queue.length) await ready.promise;
