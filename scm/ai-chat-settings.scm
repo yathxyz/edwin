@@ -173,7 +173,6 @@ A value (:append X) or (:prepend X) adds to the text or list that is set already
           (append (remove (lambda (preset) (eq? (car preset) name)) ai-chat-presets)
                   (list (cons name (ai-chat--options options '(description parents pre post) "ai-chat-make-preset")))))
     name))
-(declare-definitional 'ai-chat-make-preset)
 
 ;; The preset NAME after those it builds on, each as in ai-chat-presets.
 (define (ai-chat--preset-line name)

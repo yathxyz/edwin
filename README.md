@@ -79,13 +79,11 @@ reused when available; cold syntax that would exceed the viewport's context budg
 ## AI in native Edwin
 
 Use `M-x ai-login` to connect any chat provider in the bundled Pi SDK.
-`M-x microagent-model` lists connected providers and models together.
-Start in `*scratch*` or any editable text buffer. Type a prompt and press
-`C-c i`. [AI chat](docs/microagent.md) (`M-x ai-chat`) inserts the reply inline.
-Type below it to continue, or select a passage to send just that text.
-`C-c a` opens the menu. Use `M-x ai-chat-set-topic` to branch at a Markdown
-heading. `M-x microagent` opens an empty Markdown buffer for a conversation, with
-the model, preset and tokens in its mode line.
+In any buffer you can write in, type a prompt and press `C-c i`:
+[`ai-chat`](docs/ai-chat.md) writes the answer behind it. Type below it to go on, or
+select a passage to send just that. `C-c a` chooses the model and more. Settings,
+presets, hooks and commands of your own are Scheme.
+[`M-x microagent`](docs/microagent.md) opens a Markdown page for a conversation.
 
 Pi AI uses the editor owner's existing Pi credentials. Standalone Edwin runs
 the SDK in a private Node child. Attached frames use edwind. See
@@ -724,8 +722,9 @@ edit.sock client.
 - **`edwin-web` ships `manifest.json`**: the runtime's scripts and Scheme sources in load order, with `api` 1,
   so a page that hosts frames reads the list from the runtime it serves instead of keeping its own copy.
   `api` changes only when a page has to load the runtime differently.
-- **Microagent** is `scm/microagent-commands.scm`: commands, conversation and insertion, on `ai-send` (`src/ai.ts`), which the
-  editor owner answers (`server/ai.mts`).
+- **`ai-chat`** is Scheme in the frame: `scm/ai-chat-settings.scm`, `scm/ai-chat-conversation.scm` (what a buffer says) and
+  `scm/ai-chat.scm` (requests, writing, commands), on `ai-send` (`src/ai.ts`), which the editor owner answers (`server/ai.mts`).
+  `scm/microagent.scm` is the Markdown page.
   The two editor owners share `server/pi-provider.mts` for Pi AI authentication
   and model streams. Pi owns the protocol and transport for its built-in accounts. No credentials enter Scheme.
 - **Image generations and safe mode** (`server/image.mts`): Edwin's image is the shipped Scheme (read-only, in the

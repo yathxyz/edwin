@@ -4,7 +4,8 @@
 PROCEDURE with each event of the answer while the model writes. It runs in the
 frame, standalone or attached, needs no buffer, file or project, and returns a
 ticket at once. `(ai-cancel TICKET)` ends the request; so do closing its frame and
-losing the connection to edwind. `ai-chat` and `ai-chat-rewrite` are built on it.
+losing the connection to edwind. [`ai-chat-request`](ai-chat.md) is built on it: it adds
+the settings, hooks and presets of `ai-chat` and writes into a buffer.
 
 This writes an answer at the end of `*scratch*` as it comes:
 
@@ -35,7 +36,7 @@ assistant message that used tools has `calls`, a list of alists with `id`, `name
 | `temperature`, `max-tokens`, `effort` | Passed to the model. |
 | `stream` | `#f` gives the text of each round in one piece. |
 | `confirm-tools` | `auto`, the default, asks before a write or execute tool; `#t` before every tool; `#f` never. |
-| `resources` | Names of the buffers the buffer tools may use. |
+| `resources` | Names of the buffers the buffer tools may use, also those only this frame has. |
 
 **Tools** are names made with [`ai-make-tool`](ai-tools.md).
 

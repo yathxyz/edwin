@@ -16,8 +16,7 @@
     (when (and evil-state (not (eq? evil-state 'insert))) (evil-insert-state))))
 
 (when (bound? 'evil-insert-state-map)
-  (evil-define-key '(normal visual) 'global "SPC g a" 'microagent)
-  (define-key evil-normal-state-map "C-c c" 'microagent))
+  (evil-define-key '(normal visual) 'global "SPC g a" 'microagent))
 
 (provide 'microagent)
 ;;; microagent.scm ends here

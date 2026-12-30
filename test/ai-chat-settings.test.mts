@@ -58,6 +58,7 @@ test('a setting is for one request, one buffer or all, and the nearest one count
   await show('Ask');
   await send();
   assert.deepEqual([sent().model, sent().temperature], ['local-model', 0.5], 'another buffer has the global ones');
+  assert.equal(sent().max_tokens, undefined, 'what is not set is left to the model');
   ai.frame("(ai-chat-set-setting! 'temperature #f 'global)");
   await show('Ask');
   ai.frame('(setq-local ai-chat-model "other-one")');

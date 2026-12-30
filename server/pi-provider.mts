@@ -147,11 +147,11 @@ export async function* piRound(input: PiInput, signal?: ModelSignal): PiStream {
   };
   async function run() {
     const options: SimpleStreamOptions = { fetch, signal: abort.signal, maxRetries: 0, transport: 'sse',
-      temperature: req.temperature, maxTokens: req.maxTokens ?? 4096, cacheRetention: 'none' };
+      temperature: req.temperature, maxTokens: req.maxTokens, cacheRetention: 'none' };
     const anthropic = adapter === 'anthropic';
     const model = { id: req.model || '', name: req.model || '', provider: anthropic ? 'anthropic' : 'openai',
       baseUrl: new URL(endpoint).origin + (anthropic ? '' : '/v1'), reasoning: !!req.effort, input: ['text', 'image'] as ('text'|'image')[],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000000, maxTokens: options.maxTokens!,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000000, maxTokens: 4096, // Anthropic wants a limit in every request
       api: anthropic ? 'anthropic-messages' : 'openai-completions' } as const;
     const context = normalizeContext(contextOf(req, model, false));
     options.apiKey = 'edwin-owner';

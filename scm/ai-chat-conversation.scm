@@ -23,7 +23,6 @@ ATTRIBUTES is an alist of symbols and strings, TEXT a string. Without :read the 
                   (list (list name body (option ':read (lambda (attributes text) '()))
                               (option ':write (lambda (attributes text) (ai-chat-comment name attributes body text))))))))
   name)
-(declare-definitional 'ai-chat-define-marker)
 
 (define ai-chat--entities '(("&" . "&amp;") ("\"" . "&quot;") ("<" . "&lt;") (">" . "&gt;") ("\n" . "&#10;")))
 (define (ai-chat--escape text)

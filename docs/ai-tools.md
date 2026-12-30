@@ -19,7 +19,7 @@ frames. A tool runs where the accounts are: in edwind for an attached frame.
 - `:tier` is `read`, `write` or `execute` (the default).
 
 A request offers tools by name: `(ai-send messages '() '(count_words) procedure)`, or
-the `tools` of a [Microagent preset](microagent.md). They work with every chat
+`ai-chat-tools` for [`ai-chat`](ai-chat.md), which a preset can set. They work with every chat
 provider. The model can only call what the request offered. It may ask for tools
 `ai-tool-round-limit` times in one request (20).
 
@@ -38,7 +38,7 @@ No request offers them by itself.
 
 | Name | Tier | |
 | --- | --- | --- |
-| `list_buffers`, `read_buffer` | read | The buffers named in `resources`, and no others. |
+| `list_buffers`, `read_buffer` | read | The buffers named in `resources`, and no others. `ai-chat` names the buffer you send from, those in `ai-chat-context` and `ai-chat-tool-buffers`. |
 | `edit_buffer`, `insert_text` | write | Change such a buffer. Nothing is saved. |
 | `second-brain-search` | execute | Search up to five titles. |
 | `second-brain-add` | write | Save a note. |
