@@ -188,6 +188,22 @@ test('what a person writes elsewhere during a reply stays, and the reply goes on
   assert.ok(b.text.includes(' two') && b.text.includes('Later'), b.text);
 });
 
+test('a killed buffer ends its own request and no other', async () => {
+  for (const command of ['(ai-chat)', '(ai-chat-rewrite (microagent--selection) "Shorter")']) {
+    const gone = await show('gone', 'First');
+    ai.frame('(set-mark 1)');
+    const first = ai.provider.next(); ai.frame(command); const x = await first;
+    const kept = await show('kept ' + command, 'Second');
+    const second = ai.provider.next(); ai.frame('(ai-chat)'); const y = await second;
+    y.text('Still'); await until(() => kept.text.includes('Still'), 'the other reply');
+    ai.L.call('kill-buffer', [gone]);
+    await x.closed;
+    y.text(' here').end();
+    await over();
+    assert.match(kept.text, /Second\n\nStill here$/, command);
+  }
+});
+
 test('a reply that fails keeps the text that came and says why', async () => {
   const b = await show('failed.md', 'Ask'), arrived = ai.provider.next();
   ai.frame('(ai-chat)');
@@ -195,6 +211,18 @@ test('a reply that fails keeps the text that came and says why', async () => {
   await over();
   assert.equal(b.text, 'Ask\n\nHalf');
   assert.match(ai.Ed.getBuffer('*Messages*').text.trimEnd().split('\n').at(-1), /AI|stream|provider/i);
+});
+
+test('a buffer that turns read-only during a reply can be used again after it', async () => {
+  const b = await show('locked', 'Ask'), next = ai.provider.next();
+  ai.frame('(ai-chat)');
+  const x = await next;
+  x.text('Part'); await until(() => b.text.includes('Part'), 'the first part');
+  b.readOnly = true;
+  x.text(' more').end();
+  await over();
+  b.readOnly = false; b.text += '\nAgain'; b.pt = b.text.length;
+  assert.match(await send(), /A reply\.$/);
 });
 
 test('a read-only buffer, an empty one and an idle one', async () => {

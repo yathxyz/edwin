@@ -19,7 +19,7 @@ This writes an answer at the end of `*scratch*` as it comes:
         ((text)
          (with-current-buffer "*scratch*"
            (save-excursion (goto-char (point-max)) (insert (assq-ref event 'text)))))
-        ((stop) (message "~a ~a" (assq-ref event 'reason) (assq-ref event 'message)))))))
+        ((stop) (message "~a" (or (assq-ref event 'message) (assq-ref event 'reason))))))))
 ```
 
 **Messages** are alists. `role` is `user` or `assistant`, `text` a string. An
