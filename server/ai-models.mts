@@ -32,7 +32,8 @@ export function modelProblem(who: string, status: number, text = ''): string {
     : status >= 400 ? 'The provider refused the request. ' + other
     : 'The answer broke off. Check the connection and send again');
 }
-type Setting = 'temperature' | 'effort';
+const SETTINGS = ['temperature', 'effort'] as const;
+type Setting = typeof SETTINGS[number];
 /** The setting that a model refused, if the provider's answer names one that was sent. */
 export function refusedSetting(status: number, text: string, req: ModelRequest): Setting | undefined {
   if (status !== 400 && status !== 422) return undefined;
@@ -78,7 +79,7 @@ export interface RoundResult {
   usage: Usage | null;
   /** The model's message as Pi received it, with signed ids and reasoning. It stays in ProviderModels. */
   replay?: unknown;
-  /** Settings that the model refused, so that this answer came without them. Named once for each model. */
+  /** Settings that the model refused, so that this answer came without them. Named once for each value. */
   ignored?: string[];
 }
 export class RoundDelta {
@@ -138,7 +139,7 @@ export function piLoginChoices(catalog: PiCatalog) {
 function piAccount(id: string, entry: unknown, catalog: PiCatalog): boolean {
   if (!entry || typeof entry !== 'object' || !Object.hasOwn(catalog, id)) return false;
   const { type, key } = entry as Record<string, unknown>;
-  return type === 'oauth' ? catalog[id].oauth : type === 'api_key' && catalog[id].key && !String(key).includes('sk-ant-oat');
+  return type === 'oauth' ? catalog[id].oauth : type === 'api_key' && catalog[id].key && !/^\s*!|sk-ant-oat/.test(String(key));
 }
 
 // These endpoints depend on account-specific settings, absent from Pi's catalog.
@@ -264,7 +265,7 @@ export class ProviderModels {
   private readonly profiles = new WeakMap<EdAIBackend, string>();
   /** Providers that Pi can use without a stored account: variables and cloud files around this process. */
   ambient: readonly string[] = [];
-  private readonly refused = new Map<string, Set<Setting>>();
+  private readonly refused = new Set<string>();
   private readonly replays = new Map<string, unknown>();
   readonly credentials = new Map<string, string>();
   readonly backends: ReadonlyMap<string, Backend>;
@@ -489,15 +490,15 @@ export class ProviderModels {
 
   /** One answer. A setting that the model refuses is left out, now and in later rounds, instead of failing them. */
   async *singleRound(b: ChatBackend, req: ModelRequest, options: ModelRoundOptions): RoundStream {
-    const key = b.endpoint + '\n' + req.model, refused = this.refused.get(key) ?? new Set<Setting>(), ignored: Setting[] = [];
+    const key = (setting: Setting) => JSON.stringify([b.endpoint, req.model, setting, req[setting]]), ignored: Setting[] = [];
     for (;;) {
       try {
-        const result = yield* this.round(b, { ...req, ...Object.fromEntries([...refused].map(setting => [setting, undefined])) }, options);
+        const refused = SETTINGS.filter(setting => this.refused.has(key(setting)));
+        const result = yield* this.round(b, { ...req, ...Object.fromEntries(refused.map(setting => [setting, undefined])) }, options);
         return ignored.length ? { ...result, ignored } : result;
       } catch (e) {
         if (!(e instanceof Refused)) throw e;
-        refused.add(e.setting);
-        this.refused.set(key, refused);
+        this.refused.add(key(e.setting));
         ignored.push(e.setting);
       }
     }

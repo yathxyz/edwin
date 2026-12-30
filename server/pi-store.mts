@@ -43,14 +43,21 @@ function writeEntries(file: string, entries: Entries) {
 /** Runs FN with the lock. It gets a check that throws once another process has taken the lock over. */
 async function locked<T>(file: string, signal: AbortSignal | undefined, fn: (check: () => void) => Promise<T>): Promise<T> {
   const dir = path.dirname(file), lock = file + '.lock', deadline = Date.now() + LOCK_STALE_MS;
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const make = (name: string, options?: fs.MakeDirectoryOptions) => {
+    try { fs.mkdirSync(name, options); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw e;
+      throw new PiStoreError('The directory of Pi auth.json cannot be written');
+    }
+  };
+  make(dir, { recursive: true, mode: 0o700 });
   const stat = fs.lstatSync(dir);
   if (!stat.isDirectory() || stat.uid !== process.getuid?.() || stat.mode & 0o022) throw new PiStoreError('The directory of Pi auth.json must be yours alone to write');
   const mtime = () => fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs;
   for (let wait = 10; ; wait = Math.min(wait * 2, 1000)) {
     signal?.throwIfAborted();
-    try { fs.mkdirSync(lock); break; }
-    catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
+    try { make(lock); break; }
+    catch (e) { if (e instanceof PiStoreError) throw e; }
     const held = mtime();
     if (held !== undefined && held < Date.now() - LOCK_STALE_MS) fs.rmSync(lock, { recursive: true, force: true });
     else if (Date.now() > deadline) throw new PiStoreError('Pi auth.json stays locked by another program');

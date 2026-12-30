@@ -125,6 +125,9 @@ test('writing waits for the pi command, keeps what it wrote, and takes over a lo
   await store.delete('xai');
   assert.equal(Object.keys(f.accounts()).length, 5);
   assert.ok(!fs.existsSync(lock));
+  fs.chmodSync(path.dirname(f.file), 0o500);
+  await assert.rejects(store.delete('groq'), /cannot be written/);
+  fs.chmodSync(path.dirname(f.file), 0o700);
   // A broken file is never replaced by one account.
   fs.writeFileSync(f.file, '{"openai": ');
   await assert.rejects(store.modify('xai', async () => ({ type: 'api_key', key: 'x' })), /not valid JSON/);
@@ -132,7 +135,7 @@ test('writing waits for the pi command, keeps what it wrote, and takes over a lo
 });
 
 test('keys and cloud files of the environment work without a stored account; a Claude subscription never does', async t => {
-  const f = fixture(t, { openai: { type: 'api_key', key: '$FIXTURE_KEY' }, anthropic: { type: 'oauth', access: 'sk-ant-oat-key-secret', refresh: 'x', expires: Date.now() + 1e7 } });
+  const f = fixture(t, { openai: { type: 'api_key', key: '$FIXTURE_KEY' }, deepseek: { type: 'api_key', key: '!echo x' }, anthropic: { type: 'oauth', access: 'sk-ant-oat-key-secret', refresh: 'x', expires: Date.now() + 1e7 } });
   const adc = path.join(f.dir.root, 'adc.json');
   fs.writeFileSync(adc, '{}');
   const env = { ...f.env, XAI_API_KEY: 'env-key-secret', FIXTURE_KEY: 'template-key-secret', ANTHROPIC_OAUTH_TOKEN: 'sk-ant-oat-key-secret',
@@ -154,7 +157,7 @@ test('keys and cloud files of the environment work without a stored account; a C
   await frame.connect(); await frame.hello();
   assert.equal((await frame.form('ai-chat-backend')).value, '"pi-openai"', 'a stored account comes before the environment');
   assert.equal((await frame.form(`(map (lambda (name) (assq-ref (ai-backend-info name) 'usable)) '("pi-xai" "pi-google-vertex"))`)).value, '(#t #t)');
-  assert.doesNotMatch((await frame.form('(ai-backends)')).value, /anthropic/);
+  assert.doesNotMatch((await frame.form('(ai-backends)')).value, /anthropic|deepseek/);
 });
 
 test('a tool round goes back to the provider as it came, with effort, through an account that is not local', async t => {
@@ -215,7 +218,7 @@ test('ai-make-backend registers his own endpoint', async t => {
     for await (const part of req) text += part;
     const body = JSON.parse(text);
     asked.push({ url: req.url!, authorization: req.headers.authorization, body });
-    if (body.reasoning_effort) return res.writeHead(400).end('{"error":"reasoning_effort is not supported by this model; own-key-secret"}');
+    if (body.reasoning_effort === 'high') return res.writeHead(400).end('{"error":"reasoning_effort is not supported by this model; own-key-secret"}');
     if (body.model === 'plain') return res.writeHead(400).end('{"error":"this model does not support tools; own-key-secret"}');
     if (body.model === 'gone') return res.writeHead(404).end('own-key-secret');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -243,6 +246,9 @@ test('ai-make-backend registers his own endpoint', async t => {
   assert.equal((await ask('(%current-backend)', '((effort . high))')).value, '"Own"', 'the only usable one is used without a setting');
   assert.deepEqual(asked.map(a => [a.url, a.authorization, a.body.reasoning_effort]), [
     ['/v1/chat/completions', 'Bearer own-key-secret', 'high'], ['/v1/chat/completions', 'Bearer own-key-secret', undefined]]);
+  await ask('"own"', '((effort . high))');
+  await ask('"own"', '((effort . low))');
+  assert.deepEqual(asked.slice(2).map(a => a.body.reasoning_effort), [undefined, 'low'], 'only the refused value is left out');
   assert.match((await ask('"own"', '((model . "gone"))')).value, /^"own \/ gone \(HTTP 404\) — .*M-x ai-chat-menu/);
   assert.match((await ask('"own"', '((model . "plain"))')).value, /^"own \/ plain \(HTTP 400\) — This model does not accept tools\./);
   assert.equal((await ask('"path"', '()')).value, '"Own"');
