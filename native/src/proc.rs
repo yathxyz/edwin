@@ -1057,7 +1057,6 @@ pub fn kill_all() {
 pub(crate) mod tests {
     use super::*;
     use crate::sys;
-    #[cfg(target_os = "linux")]
 
     /// The tests share the signal pipe (one per process): one at a time, so none takes another's wake-up.
     pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
