@@ -166,6 +166,22 @@ esac
 }
 
 #[test]
+fn standalone_ai_uses_a_key_from_the_environment() {
+    let home = workdir("standalone-ai-env");
+    let mut t = Pty::spawn(&home, &["-nw"], &[("DEEPSEEK_API_KEY", "synthetic")]);
+    t.ready();
+    // Pi is asked in the background, so the start does not wait for it.
+    for _ in 0..50 {
+        t.keys("\x1b:(message \"now %s\" ai-chat-backend)\r").pump(200);
+        if contains(&t.out, b"pi-deepseek") { break; }
+    }
+    t.wait_for(0, b"pi-deepseek");
+    assert!(!home.join(".pi").exists());
+    t.esc().keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
 fn standalone_ai_microagent_scratch_needs_no_note_or_project() {
     let provider = Provider::start("standalone-ai-scratch", false);
     let mut t = provider.editor(&["-nw"]);
