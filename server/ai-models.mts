@@ -17,8 +17,29 @@ export const DEFAULT_TIERS = { default: 'claude-opus-5-5', quick: 'claude-haiku-
 export const CREDENTIAL_NAME = /^[a-z0-9-]{1,32}$/;   // the names nix/module.nix accepts
 const INFILL_TOKENS = 256, INFILL_OUTPUT_BYTES = 8 * 1024, INFILL_WIRE_BYTES = 256 * 1024;
 const CHAT_WIRE_BYTES = 8 * 1024 * 1024;
+const MAX_REPLAYS = 64;
 export const RETRY_STATUS = new Set([429, 503, 529]);
-export const modelHttpError = (status: number) => `AI upstream HTTP ${status}`;
+/** What went wrong and what to do about it. The provider's own text is only looked at, never repeated: it can hold secrets. */
+export function modelProblem(who: string, status: number, text = ''): string {
+  const other = 'Choose another model with M-x ai-chat-menu';
+  return who + (status >= 400 ? ` (HTTP ${status})` : '') + ' — ' + (
+    status === 401 ? 'The sign-in or key was refused. Sign in again with M-x ai-login, or check the key of your own backend'
+    : status === 429 ? 'Rate or usage limit reached. Wait, or choose another model with M-x ai-chat-menu'
+    : status >= 400 && /support[^.]*\b(?:tool|function)|\b(?:tool|function)[^.]*support/i.test(text) ? 'This model does not accept tools. Turn them off, or choose another model with M-x ai-chat-menu'
+    : status === 404 || /model.*(?:support|available|exist|found)/i.test(text) ? 'The provider does not offer this model to this account. ' + other
+    : status === 403 ? 'This account may not use the model. ' + other
+    : status >= 500 ? 'The provider is failing. Try again later'
+    : status >= 400 ? 'The provider refused the request. ' + other
+    : 'The answer broke off. Check the connection and send again');
+}
+const SETTINGS = ['temperature', 'effort'] as const;
+type Setting = typeof SETTINGS[number];
+/** The setting that a model refused, if the provider's answer names one that was sent. */
+export function refusedSetting(status: number, text: string, req: ModelRequest): Setting | undefined {
+  if (status !== 400 && status !== 422) return undefined;
+  return req.temperature !== undefined && /temperature/i.test(text) ? 'temperature'
+    : req.effort && /effort|reasoning|thinking/i.test(text) ? 'effort' : undefined;
+}
 export const retryAfterMs = (h: string | undefined): number | null => {
   if (!h) return null;
   const n = Number(h); if (Number.isFinite(n)) return Math.max(0, n * 1000);
@@ -45,6 +66,7 @@ export interface ToolCallRequest { callId: string; name: string; input: unknown 
 export interface ToolHistory {
   blocks: ToolHistoryBlock[];
   results: { id: string; name: string; text: string; isError: boolean }[];
+  replay?: unknown;
 }
 export type ToolHistoryBlock = { type: 'text'; text: string } | { type: 'toolCall'; id: string; name: string; arguments: JsonObject };
 export interface Usage { input: number; output: number }
@@ -53,6 +75,10 @@ export interface RoundResult {
   calls: (Omit<ToolCallRequest, 'input'> & { input: JsonObject })[];
   toolBlocks?: ToolHistoryBlock[];
   usage: Usage | null;
+  /** The model's message as Pi received it, with signed ids and reasoning. It stays in ProviderModels. */
+  replay?: unknown;
+  /** Settings that the model refused, so that this answer came without them. Named once for each value. */
+  ignored?: string[];
 }
 export class RoundDelta {
   declare readonly text: string;
@@ -99,7 +125,7 @@ export interface ModelHttpResponse {
   cancel(): void;
 }
 export type PiCatalog = Record<string, {
-  key: boolean; oauth: boolean;
+  key: boolean; oauth: boolean; env: string[];
   groups: { endpoint: string; models: string[] }[];
 }>;
 export function piLoginChoices(catalog: PiCatalog) {
@@ -107,26 +133,22 @@ export function piLoginChoices(catalog: PiCatalog) {
     ...(p.oauth ? [id + ' / OAuth'] : []), ...(p.key ? [id + ' / API key'] : []),
   ]);
 }
-export function usablePiEntry(id: string, entry: unknown, catalog: PiCatalog) {
+/** Whether an entry of Pi's auth.json is an account for this provider. Whether it still works is known only at the send. */
+function piAccount(id: string, entry: unknown, catalog: PiCatalog): boolean {
   if (!entry || typeof entry !== 'object' || !Object.hasOwn(catalog, id)) return false;
-  const c = entry as Record<string, unknown>, provider = catalog[id];
-  if (c.type === 'oauth') return provider.oauth && typeof c.access === 'string' && !!c.access.trim()
-    && typeof c.expires === 'number' && c.expires > Date.now() + 360000;
-  if (!provider.key || c.type !== 'api_key') return false;
-  if (typeof c.key !== 'string') return !!c.env && (id === 'amazon-bedrock' || id === 'google-vertex');
-  return !!c.key.trim() && !c.key.trim().startsWith('!') && !c.key.includes('sk-ant-oat');
+  const { type, key } = entry as Record<string, unknown>;
+  return type === 'oauth' ? catalog[id].oauth : type === 'api_key' && catalog[id].key && !/^\s*!|sk-ant-oat/.test(String(key));
 }
 
 // These endpoints depend on account-specific settings, absent from Pi's catalog.
-export function piOrigin(id: string, endpoint: string, entry: unknown): string {
-  const env = (entry as { env?: Record<string, string> })?.env;
+export function piOrigin(id: string, endpoint: string, env: (name: string) => string | undefined): string {
   if (id === 'azure') {
-    const resource = env?.AZURE_OPENAI_RESOURCE_NAME;
-    if (resource && /^[a-z0-9-]+$/i.test(resource)) return 'https://' + resource + '.openai.azure.com';
-    return env?.AZURE_OPENAI_BASE_URL?.match(/^https:\/\/[a-z0-9-]+\.(?:openai|cognitiveservices|ai)\.azure\.com(?=\/|$)/i)?.[0] ?? '';
+    const url = env('AZURE_OPENAI_BASE_URL')?.trim(), resource = env('AZURE_OPENAI_RESOURCE_NAME');
+    if (url) return url.match(/^https:\/\/[a-z0-9-]+\.(?:openai|cognitiveservices|ai)\.azure\.com(?=\/|$)/i)?.[0] ?? '';
+    return resource && /^[a-z0-9-]+$/i.test(resource) ? 'https://' + resource + '.openai.azure.com' : '';
   }
   if (id === 'google-vertex') {
-    const loc = env?.GOOGLE_CLOUD_LOCATION || 'global';
+    const loc = env('GOOGLE_CLOUD_LOCATION') || 'global';
     if (!/^[a-z0-9-]+$/i.test(loc)) return '';
     return loc === 'global' ? 'https://aiplatform.googleapis.com' : endpoint.replace('{location}', loc);
   }
@@ -135,13 +157,14 @@ export function piOrigin(id: string, endpoint: string, entry: unknown): string {
 export interface PiInput {
   profile?: string; file?: string; endpoint: string; adapter: EdAIHttpAdapter; req: ModelRequest;
 }
-type PiEnd = { result: RoundResult } | { error: string };
+type PiEnd = { result: RoundResult } | { error: string; refused?: Setting };
 export type PiStep = { body: string } | { ready: true } | { received: true } | { read: true } | { text: string } | PiEnd;
 export type PiStream = AsyncGenerator<Exclude<PiStep, PiEnd>, PiEnd, string | null>;
 export interface ModelsPlatform {
   piFile: string;
   piCatalog: PiCatalog;
   piMetadata(): string | null;
+  env(name: string): string | undefined;
   piRound(input: PiInput, signal: ModelSignal): PiStream;
   parseUrl(url: string): ModelURL | null;
   byteLength(text: string): number;
@@ -230,9 +253,18 @@ class SseParser {
 const safeInsertion = (s: string) => s.replace(/(?![\n\t])[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, '');
 const badHeaderValue = /[^\t\x20-\x7e\x80-\xff]/;
 
+/** The model refused this setting before it answered anything. */
+class Refused {
+  declare readonly setting: Setting;
+  constructor(setting: Setting) { this.setting = setting; }
+}
+
 export class ProviderModels {
   private readonly profiles = new WeakMap<EdAIBackend, string>();
-  preferred: string | false = false;
+  /** Providers that Pi can use without a stored account: variables and cloud files around this process. */
+  ambient: readonly string[] = [];
+  private readonly refused = new Set<string>();
+  private readonly replays = new Map<string, unknown>();
   readonly credentials = new Map<string, string>();
   readonly backends: ReadonlyMap<string, Backend>;
   private readonly registered = new WeakSet<EdAIBackend>();
@@ -265,32 +297,49 @@ export class ProviderModels {
         return this.error('credential-origin', `${cred.__print()} is bound to ${cred.origin}, not ${url.origin}`, [cred]);
       this.registered.add(b);
     },
+    usable: b => this.usable(b as Backend),
   };
   private piEntries(): Record<string, unknown> {
     try { return JSON.parse(this.platform.piMetadata() || '{}') ?? {}; } catch { return {}; }
   }
-  discoverPi(select?: string) {
+  private piEnv(id: string) {
+    const env = (this.piEntries()[id] as { env?: Record<string, string> } | undefined)?.env;
+    return (name: string) => env?.[name] || this.platform.env(name);
+  }
+  /** Registers a backend for each account. Returns the one of provider SELECT. */
+  discoverPi(select?: string): string | false {
     const stored = this.piEntries(), catalog = this.platform.piCatalog;
     let selected: string | false = false;
-    const ids = new Set(['openai-codex', 'openai', ...Object.keys(catalog)]);
-    for (const id of ids) {
+    for (const id of Object.keys(catalog)) {
       const entry = stored[id];
-      if (!usablePiEntry(id, entry, catalog)) continue;
-      const available = (entry as { availableModelIds?: string[] }).availableModelIds;
+      if (!piAccount(id, entry, catalog) && !this.ambient.includes(id)) continue;
+      const available = (entry as { availableModelIds?: string[] } | undefined)?.availableModelIds;
       for (const [index, group] of catalog[id].groups.entries()) {
         const name = 'pi-' + id + (index ? '-' + (index + 1) : '');
-        const endpoint = piOrigin(id, group.endpoint, entry);
+        const endpoint = piOrigin(id, group.endpoint, this.piEnv(id));
         const names = Array.isArray(available) ? group.models.filter(m => available.includes(m)) : group.models;
         if (!endpoint || !names.length) continue;
         const b = this.backends.get(name);
         if (b && this.profiles.get(b) !== id) continue;
-        if (!b || b.endpoint !== endpoint || b.models.join('\n') !== names.join('\n'))
-          this.catalog.register(this.piBackend(name, id, names, this.nil, endpoint));
+        if (!b || b.endpoint !== endpoint || b.models.join('\n') !== names.join('\n')) {
+          const made = this.catalog.create(name, id === 'anthropic' ? 'anthropic' : 'openai-chat', endpoint, names[0], false, this.nil, names, { default: names[0] });
+          this.profiles.set(made, id);
+          this.catalog.register(made);
+        }
         if (!selected && id === select) selected = name;
-        if (!this.preferred && id !== 'anthropic') this.preferred = name;
       }
     }
     return selected;
+  }
+  /** The backend to use when he chose none: ChatGPT, another stored account, one from the environment, one of his own.
+      Never Pi's Anthropic by itself. */
+  preferred(): string | false {
+    const stored = this.piEntries(), rank = (b: ChatBackend) => {
+      const id = this.profiles.get(b);
+      return !id ? 4 : id === 'openai-codex' ? 0 : !stored[id] ? 3 : id === 'openai' ? 1 : 2;
+    };
+    const usable = [...this.chatBackends()].filter(b => this.profiles.get(b) !== 'anthropic' && this.usable(b));
+    return usable.sort((a, b) => rank(a) - rank(b))[0]?.name ?? false;
   }
   configure(config: ModelsConfig) {
     this.discoverPi();
@@ -298,9 +347,6 @@ export class ProviderModels {
     if (config.anthropic?.baseUrl || config.anthropic?.credential)
       this.bindBackend('anthropic', 'anthropic', config.anthropic, tiers ?? DEFAULT_TIERS);
     if (config.openai?.baseUrl) this.bindBackend('openai', 'openai-chat', config.openai, tiers ?? { default: this.platform.piCatalog.openai.groups[0].models[0] });
-    if (!this.preferred) {
-      for (const b of this.chatBackends()) if (!this.profiles.has(b) && this.usable(b)) { this.preferred = b.name; break; }
-    }
     for (const [name, entry] of Object.entries(config.credentials && typeof config.credentials === 'object' ? config.credentials : {})) {
       if (!CREDENTIAL_NAME.test(name) || !entry) this.error('user-error', 'Invalid configured model credential');
       const u = this.checkUrl(entry.origin, 'models.credentials');
@@ -335,25 +381,16 @@ export class ProviderModels {
     return new Credential(name, origin);
   }
   piProfile(b: Backend | null) { return b && this.profiles.get(b); }
-  piBackend(name: string, id: string, models: string[], rules: unknown, endpoint: string) {
-    if (!models.length || models.some(model => !model.trim())) this.error('user-error', 'Provide at least one Pi model name');
-    const group = this.platform.piCatalog[id].groups.find(g => piOrigin(id, g.endpoint, this.piEntries()[id]) === endpoint);
-    if (!group || models.some(m => !group.models.includes(m))) this.error('user-error', 'Unknown Pi model for this endpoint');
-    const b = this.catalog.create(name, id === 'anthropic' ? 'anthropic' : 'openai-chat', endpoint,
-      models[0], false, rules, models, { default: models[0] });
-    this.profiles.set(b, id);
-    return b;
-  }
   credentialAvailable(c: Credential): boolean { return this.readSecret(c) !== null; }
   usable(b: Backend | null | undefined): boolean {
     if (!b) return false;
     const id = this.profiles.get(b);
-    if (id) return usablePiEntry(id, this.piEntries()[id], this.platform.piCatalog);
+    if (id) return piAccount(id, this.piEntries()[id], this.platform.piCatalog) || this.ambient.includes(id);
     return b.credential ? this.credentialAvailable(b.credential) : this.isLoopback(b.endpoint);
   }
   requireUsable<B extends Backend>(b: B, who: string): B {
     if (this.usable(b)) return b;
-    if (this.profiles.has(b)) return this.error('user-error', `${b.name} needs a current Pi credential. Run M-x microagent-login for ChatGPT.`);
+    if (this.profiles.has(b)) return this.error('user-error', `${b.name} has no account any more. Sign in with M-x ai-login`);
     if (b.credential) return this.error('user-error', `${who}: backend ${b.name} has no usable credential: ${b.credential.__print()} is not loaded (LoadCredential)`);
     return this.error('user-error', `${who}: backend ${b.name} at ${this.originOf(b.endpoint)} has no credential and is not local`);
   }
@@ -392,7 +429,7 @@ export class ProviderModels {
     }
     return headers;
   }
-  private async open(b: Backend, u: ModelURL, body: string, who: string, options: ModelRoundOptions, maxBytes: number, retry: boolean): Promise<ModelHttpResponse> {
+  private async open(b: Backend, u: ModelURL, body: string, who: string, options: ModelRoundOptions, maxBytes: number, chat?: ModelRequest): Promise<ModelHttpResponse> {
     const { signal, deadline } = options;
     for (let attempt = 0; ; attempt++) {
       signal.throwIfAborted();
@@ -405,6 +442,10 @@ export class ProviderModels {
       try { response = await this.platform.open({ url: u.href, method: 'POST', headers, body, deadline, maxBytes, fixedLoopback: isLoopbackHost(u.hostname), signal }); }
       catch { signal.throwIfAborted(); return this.error('http-error', `${who}: transport failed`); }
       if (!signal.aborted && response.status >= 200 && response.status < 300) return response;
+      let text = '';
+      if (chat && (response.status === 400 || response.status === 422)) {
+        try { for (let part; text.length < 8192 && (part = await response.next()) !== null;) text += part; } catch { /* What came is enough. */ }
+      }
       response.cancel();
       signal.throwIfAborted();
       if (response.status >= 300 && response.status < 400) {
@@ -416,8 +457,10 @@ export class ProviderModels {
         }
         this.error('http-error', `${who}: redirects are not allowed`);
       }
-      if (!retry || !RETRY_STATUS.has(response.status) || attempt + 1 >= RETRY_ATTEMPTS)
-        this.error('http-error', b.adapter === 'llama-infill' ? `${who}: upstream HTTP ${response.status}` : modelHttpError(response.status), [response.status]);
+      const setting = chat && refusedSetting(response.status, text, chat);
+      if (setting) throw new Refused(setting);
+      if (!chat || !RETRY_STATUS.has(response.status) || attempt + 1 >= RETRY_ATTEMPTS)
+        this.error('http-error', chat ? modelProblem(b.name + ' / ' + chat.model, response.status, text) : `${who}: upstream HTTP ${response.status}`, [response.status]);
       const wait = Math.min(retryAfterMs(response.headers['retry-after']) ?? 1000 * 2 ** attempt, Math.max(0, deadline - Date.now()));
       this.platform.retry?.(b.name, response.status, attempt + 1, wait);
       await this.platform.sleep(wait, signal);
@@ -443,12 +486,31 @@ export class ProviderModels {
     }
   }
 
+  /** One answer. A setting that the model refuses is left out, now and in later rounds, instead of failing them. */
   async *singleRound(b: ChatBackend, req: ModelRequest, options: ModelRoundOptions): RoundStream {
+    const key = (setting: Setting) => JSON.stringify([b.endpoint, req.model, setting, req[setting]]), ignored: Setting[] = [];
+    for (;;) {
+      try {
+        const refused = SETTINGS.filter(setting => this.refused.has(key(setting)));
+        const result = yield* this.round(b, { ...req, ...Object.fromEntries(refused.map(setting => [setting, undefined])) }, options);
+        return ignored.length ? { ...result, ignored } : result;
+      } catch (e) {
+        if (!(e instanceof Refused)) throw e;
+        this.refused.add(key(e.setting));
+        ignored.push(e.setting);
+      }
+    }
+  }
+  private replayKey(b: ChatBackend, req: ModelRequest, blocks: ToolHistoryBlock[]) { return JSON.stringify([b.name, req.model, blocks]); }
+  private async *round(b: ChatBackend, req: ModelRequest, options: ModelRoundOptions): RoundStream {
     const who = 'ai-request', u = this.checkUrl(b.endpoint, who);
     this.requireUsable(b, who);
     const profile = this.profiles.get(b);
+    const messages = req.messages.map(({ role, content, images, toolHistory: h }) => ({
+      role, content, images, toolHistory: h && { ...h, replay: this.replays.get(this.replayKey(b, req, h.blocks)) },
+    }));
     const pi = this.platform.piRound({ profile, file: profile && this.platform.piFile, endpoint: b.endpoint,
-      adapter: b.adapter, req }, options.signal);
+      adapter: b.adapter, req: { ...req, messages } }, options.signal);
     let received = false;
     let response: ModelHttpResponse | undefined, chunk: string | null = null, bytes = 0;
     try {
@@ -457,22 +519,29 @@ export class ProviderModels {
         const step = await pi.next(chunk);
         chunk = null;
         if (step.done) {
-          if ('error' in step.value) return this.error('http-error', step.value.error);
-          const result = step.value.result;
+          if ('error' in step.value) {
+            if (step.value.refused && !received) throw new Refused(step.value.refused);
+            return this.error('http-error', step.value.error);
+          }
+          const { replay, ...result } = step.value.result;
           if (!received) this.error('http-error', 'Unexpected provider result');
+          if (profile && replay && result.toolBlocks) {
+            this.replays.set(this.replayKey(b, req, result.toolBlocks), replay);
+            if (this.replays.size > MAX_REPLAYS) this.replays.delete(this.replays.keys().next().value!);
+          }
           return result;
         }
         const event = step.value;
         if ('ready' in event) {
           options.checkSend();
           if (!profile || this.backends.get(b.name) !== b || !this.usable(b))
-            this.error('user-error', 'Pi account changed before sending');
+            this.error('user-error', `${b.name}: the account changed before sending. Send again`);
         } else if ('received' in event) {
           received = true;
           yield ROUND_RECEIVE;
         } else if ('body' in event) {
           if (response || this.platform.byteLength(event.body) > MAX_PROMPT_BYTES) this.error('user-error', 'Invalid or oversized AI request');
-          response = await this.open(b, u, event.body, who, options, CHAT_WIRE_BYTES, true);
+          response = await this.open(b, u, event.body, who, options, CHAT_WIRE_BYTES, req);
           received = true;
           yield ROUND_RECEIVE;
           if (response.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'text/event-stream')
@@ -501,7 +570,7 @@ export class ProviderModels {
       input_extra: req.context.map(({ content }, i) => ({ filename: `context-${i + 1}`, text: content })),
       model: req.model ?? undefined, stream: true, n_predict: Math.min(req.maxTokens ?? INFILL_TOKENS, INFILL_TOKENS), temperature: req.temperature });
     if (size(body) > MAX_PROMPT_BYTES) promptTooLarge();
-    const resp = await this.open(b, u, body, who, options, INFILL_WIRE_BYTES, false);
+    const resp = await this.open(b, u, body, who, options, INFILL_WIRE_BYTES);
     try {
       yield ROUND_RECEIVE;
       const fail = (reason: string) => this.error('http-error', `${who}: ${reason}`);

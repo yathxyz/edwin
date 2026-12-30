@@ -20,7 +20,7 @@ when reported. A selection overrides the conversation for one request.
 
 Edwin discovers supported accounts in Pi's `auth.json`. If you're already
 signed in, start typing. To add an account, press `C-c a` and choose
-**Connect provider** or use `M-x microagent-login`. Type part of a provider
+**Connect provider** or use `M-x ai-login`. Type part of a provider
 name, choose a login method and follow Pi's prompts. For the Codex browser
 flow select `openai-codex / OAuth`. API key input is masked. Signing in
 does not send your draft.
@@ -51,7 +51,7 @@ below if you want to keep roles across visits.
 | Open or resume a Microagent session | `SPC g a` | `microagent` |
 | Start or clear a Markdown topic | Action menu | `ai-chat-set-topic` |
 | Choose provider and model | `SPC g L` | `microagent-model` |
-| Connect provider | Action menu | `microagent-login` |
+| Connect provider | Action menu | `ai-login` |
 | Choose a preset for plain requests | Action menu | `microagent-preset-select` |
 | Mark a prompt in Markdown | `SPC g p` | `microagent-prompt` |
 | Rewrite the selection | `SPC g r` in Visual | `ai-chat-rewrite` |
@@ -71,10 +71,9 @@ anything else to keep it. An edit of the selected text meanwhile discards the re
 ## Credentials and privacy
 
 Pi AI resolves supported entries in `$PI_CODING_AGENT_DIR/auth.json`, normally
-`~/.pi/agent/auth.json`. It prefers a current Codex session. Model calls
-read the store. Explicit login saves the selected provider after success. Renew
-expiring sessions through Pi or `M-x microagent-login`. Claude subscription credentials
-and Antigravity are excluded. See [model setup](ai-backends.md) for local servers, explicit
+`~/.pi/agent/auth.json`. It prefers a Codex session. Pi renews an expiring
+sign-in and stores it there. `M-x ai-login` adds an account. A Claude subscription
+is not used. See [model setup](ai-backends.md) for local servers, explicit
 credentials, or configuration in `init.scm`.
 
 Standalone Edwin runs the SDK in a private Node worker per round. Attached

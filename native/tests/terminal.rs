@@ -1559,7 +1559,7 @@ fn command_catalog_keeps_editor_commands_visible_in_standalone() {
         "microagent", "microagent-prompt", "microagent-abort", "second-brain-status",
         "notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild",
         "markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes",
-        "recover-unsaved-edits", "buffer-history", "undo-writer", "microagent-login",
+        "recover-unsaved-edits", "buffer-history", "undo-writer", "ai-login",
         "image-checkpoint", "image-generations", "image-rollback", "image-restart",
         "agent-sessions", "agent-session-open", "agent-session-answer", "agent-session-cancel",
         "agent-session-remove", "agent-prompt-compose", "agent-prompt-open", "agent-prompt-send",

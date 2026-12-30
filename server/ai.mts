@@ -135,7 +135,7 @@ export function installAi(server: AiOwner, models: AiModels): void {
   function send(client: AiClient, ticket: unknown, rawMessages: unknown, rawSettings: unknown, rawTools: unknown) {
     const settings = readSettings(rawSettings), messages = readMessages(rawMessages, settings.system);
     const backend: ChatBackend = settings.backend ? models.backendNamed(settings.backend, 'AI request') : L.call('%current-backend', []);
-    if (!backend) throw error('No model connected. Run M-x microagent-login to connect a provider.');
+    if (!backend) throw error('No model to ask. Sign in with M-x ai-login');
     const model = modelOf(backend, settings.model ?? (settings.backend ? false : L.get('ai-chat-model')));
     const specs = tools.specs(Array.isArray(rawTools) ? rawTools.map(String) : []);
     const req: ModelRequest = { model, tier: 'default', messages, tools: specs, effort: settings.effort,
@@ -176,6 +176,7 @@ export function installAi(server: AiOwner, models: AiModels): void {
           beginReceive => models.singleRoundG(backend, req, () => {}, beginReceive), delta => { content += delta; write(delta); });
         flush();
         if (result.usage) tell('usage', result.usage);
+        if (result.ignored) client.send({ t: 'msg', level: 'info', text: `${backend.name} / ${model} does not accept ${result.ignored.join(' and ')}; answered without` });
         if (result.reason !== 'tools') return intern(result.reason);
         if (rounds >= Number(L.get(ROUND_LIMIT))) throw error(`The model asked for tools more than ${ROUND_LIMIT} (${rounds}) times`);
         const history: ToolHistory = { blocks: result.toolBlocks ?? [], results: [] };
@@ -245,13 +246,6 @@ export function installAi(server: AiOwner, models: AiModels): void {
     if (!L.call('job?', [job])) throw error('job-wait: expected an editor job');
     return yield new S.Block(job.promise, 'an editor job');
   };
-  D('ai-pi-backend', 'name profile models file-rules', 'Construct a backend with the same Pi account and fixed endpoint as PROFILE.', ([name, profile, names, rules]) => {
-    const account = models.backendNamed(profile, 'ai-pi-backend');
-    const id = models.provider.piProfile(account);
-    if (!id) throw error('Select a configured Pi profile');
-    if (!S.isList(rules) || !S.isList(names)) throw error('Expected lists of model names and file rules');
-    return models.provider.piBackend(S.str(name, 'ai-pi-backend'), id, S.arr(names).map((m: SchemeValue) => S.str(m, 'ai-pi-backend')), rules, account.endpoint);
-  });
   server.defineCommand('microagent-info', () => {
     const backend: ChatBackend = L.call('%current-backend', []);
     try { return { value: backend && modelOf(backend, L.get('ai-chat-model')) }; }

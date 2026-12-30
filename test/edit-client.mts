@@ -9,6 +9,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { piCatalog } from '../server/pi-catalog.mts';
 import type { ChildProcess, ChildProcessByStdio } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import type { EditOp, UndoTag } from './ot-sim.mts';
@@ -63,7 +64,10 @@ export function makeDir(extra: Record<string, unknown> = {}): TestDir {
 }
 
 export function edwindEnv(dir: TestDir, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  return { ...process.env, HOME: dir.dirs.home, ...extra };
+  // No account of whoever runs the tests: neither his Pi directory nor a provider's key in a variable.
+  const own = { ...process.env };
+  for (const name of ['PI_CODING_AGENT_DIR', ...Object.values(piCatalog).flatMap(p => p.env)]) delete own[name];
+  return { ...own, HOME: dir.dirs.home, ...extra };
 }
 
 /* Start edwind on DIR; resolves to the child once the socket accepts. */

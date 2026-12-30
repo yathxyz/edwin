@@ -205,13 +205,29 @@ esac
     std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut t = Pty::spawn(&home, &["-nw"], &[("PATH", home.to_str().unwrap())]);
     t.ready().keys_until(":b *scratch*\r", b"*scratch*");
-    t.keys("iKeep my draft").keys_until("\x03i", b"microagent-login");
+    t.keys("iKeep my draft").keys_until("\x03i", b"ai-login");
     t.keys_until("\x03a", b"Connect provider");
     t.keys_until("Connect provider\r", b"Connect provider:");
     t.keys_until("openai-codex / OAuth\r", b"Finish sign-in");
     t.wait_until("browser handed a Pi authorization URL", |_| home.join("browser").exists().then_some(()));
     t.keys_until("\x1bxmicroagent-abort\r", b"Sign-in cancelled");
     assert!(!home.join(".pi/agent/auth.json").exists());
+    t.esc().keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn standalone_ai_uses_a_key_from_the_environment() {
+    let home = workdir("standalone-ai-env");
+    let mut t = Pty::spawn(&home, &["-nw"], &[("DEEPSEEK_API_KEY", "synthetic")]);
+    t.ready();
+    // Pi is asked in the background, so the start does not wait for it.
+    for _ in 0..50 {
+        t.keys("\x1b:(message \"now %s\" ai-chat-backend)\r").pump(200);
+        if contains(&t.out, b"pi-deepseek") { break; }
+    }
+    t.wait_for(0, b"pi-deepseek");
+    assert!(!home.join(".pi").exists());
     t.esc().keys(":qa!\r");
     assert_eq!(t.exit(), 0);
 }

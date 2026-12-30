@@ -270,10 +270,10 @@ The reply is written behind it as it comes; microagent-abort stops it."
             (save-excursion (goto-char from) (insert proposed))))
         (set! microagent--rewrite #f)))))
 
-(define-command (microagent-login choice)
+(define-command (ai-login choice)
   "Connect a Pi provider or select a newly signed-in account on edwind."
   (interactive (list (completing-read "Connect provider: " (%pi-logins) #f #t))) (:where 'server)
-  (let ((name (%microagent-login choice)))
+  (let ((name (%ai-login choice)))
     (when name
       (set! ai-chat-backend name)
       (set! ai-chat-model #f)
@@ -289,7 +289,7 @@ The reply is written behind it as it comes; microagent-abort stops it."
                               (list (string-append name " / " model) name model))
                             (assq-ref (ai-backend-info name) 'models)))
                      (filter %backend-usable? (ai-backends))))))
-    (when (null? rows) (user-error "No model connected. Run M-x microagent-login to connect a provider."))
+    (when (null? rows) (user-error "No account for a model. Sign in with M-x ai-login"))
     rows))
 
 (define-command (microagent-model choice)
@@ -315,7 +315,7 @@ The reply is written behind it as it comes; microagent-abort stops it."
   (interactive)
   (let* ((session? (derived-mode-p 'microagent-mode))
          (choices (append '(("Send" . ai-chat) ("Model" . microagent-model)
-                            ("Preset" . microagent-preset-select) ("Connect provider" . microagent-login))
+                            ("Preset" . microagent-preset-select) ("Connect provider" . ai-login))
                           (if session? '() '(("Open Microagent" . microagent)))
                           (if (derived-mode-p 'markdown-mode)
                               '(("Set topic" . ai-chat-set-topic) ("Mark prompt" . microagent-prompt)) '())
@@ -355,6 +355,6 @@ The reply is written behind it as it comes; microagent-abort stops it."
             (list markdown-mode-map microagent-mode-map)))
 
 (for-each set-command-cooperative!
-          '(microagent-menu microagent-login microagent-preset-select ai-chat-rewrite ai-review-rewrite))
+          '(microagent-menu ai-login microagent-preset-select ai-chat-rewrite ai-review-rewrite))
 (provide 'microagent-commands)
 ;;; microagent-commands.scm ends here
