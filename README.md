@@ -81,7 +81,7 @@ reused when available; cold syntax that would exceed the viewport's context budg
 Use `M-x ai-login` to connect any chat provider in the bundled Pi SDK.
 In any buffer you can write in, type a prompt and press `C-c i`:
 [`ai-chat`](docs/ai-chat.md) writes the answer behind it. Type below it to go on, or
-select a passage to send just that. `C-c a` chooses the model and more. Settings,
+select a passage to send just that. `SPC g l` chooses the model and more. Settings,
 presets, hooks and commands of your own are Scheme.
 [`M-x microagent`](docs/microagent.md) opens a Markdown page for a conversation.
 

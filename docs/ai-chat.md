@@ -8,7 +8,7 @@ an answer back whole, unless you typed while it came.
 | Action | Keys | Command |
 | --- | --- | --- |
 | Send | `C-c i`, in Markdown also `C-c RET`, in Normal and Visual state `SPC g j` | `ai-chat` |
-| Choose first how to ask | `C-c a` or `SPC g l`; `C-u` before Send where `C-u` is Emacs' own | `ai-chat-menu` |
+| Choose first how to ask | `SPC g l`; `C-u` before Send where `C-u` is Emacs' own | `ai-chat-menu` |
 | Stop | `SPC g k`, in Markdown also `C-c C-k` | `ai-chat-abort` |
 | Rewrite the selection | `SPC g r` | `ai-chat-rewrite`, then `ai-review-rewrite` |
 | Send a buffer, region or file along | | `ai-chat-add-context` |
@@ -25,8 +25,9 @@ says who gets the text; when that fails, it says why. See
 
 ## The menu
 
-`C-c a` or `SPC g l` shows below the text what the next request takes, a line for each
-key:
+`SPC g l` shows below the text what the next request takes, a line for each key. `C-c a`
+does the same on the web and in a window of edwind; in an Edwin of its own the keys for
+agents begin with it.
 
 | Group | Keys |
 | --- | --- |
@@ -45,10 +46,10 @@ closes.
 
 The lines are the list `ai-chat-menu-entries`, each `(GROUP KEY WORDS SHOW DO
 (VALUE . WORDS) ...)`. `SHOW` is what stands beside the words: a setting, a procedure
-(its name or a `lambda`) that gives a value, or `#f`. `DO` is what the key does: a setting is changed, a
-procedure is called, and a command closes the menu and runs. The pairs say values in
-words. Other texts of the menu are in `ai-chat-menu-texts`. A change shows the next
-time the menu is drawn:
+(its name or a `lambda`) that gives a value, or `#f`. `DO` is what the key does: a
+setting is changed, a procedure is called, and a command closes the menu and runs. The
+pairs say values in words. Other texts of the menu are in `ai-chat-menu-texts`. A
+change shows the next time the menu is drawn:
 
 ```scheme
 (set! ai-chat-menu-entries
