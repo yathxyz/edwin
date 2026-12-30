@@ -51,7 +51,7 @@ async function until(pred: () => unknown, what: string, ms = 8000) { const t0 = 
 const note = (name: string, text: string) => { fs.mkdirSync(path.dirname(path.join(dir.dirs.notes, name)), { recursive: true }); fs.writeFileSync(path.join(dir.dirs.notes, name), text); return name; };
 const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await Ed.whenIdle(); };
 const messages = (): string => Ed.getBuffer('*Messages*').text;
-const replied = () => until(() => !L.truthy(L.evalText('microagent--ticket')), 'the end of the reply');
+const replied = () => until(() => !L.truthy(L.evalText("(memq (ai-chat-state) '(waiting writing tool))")), 'the end of the reply');
 const bound = (key: string, b: EdwinCore): string => { const f = Ed.lookupKey(Ed.kbd(key), b); return typeof f === 'symbol' ? f.description! : f && f.procName || String(f); };
 /* Visit the note NAME with point at its end, as the selected buffer. */
 async function visit(name: string) { const b = await sync.open(name); Ed.setWindowBuffer(b); E.current = b; b.pt = b.text.length; await Ed.whenIdle(); return b; }
@@ -79,8 +79,8 @@ test('the page boots with the files it fetches: no load error, and the AI comman
   assert.doesNotMatch(messages(), /Error in |Cannot open load file/);
   assert.equal(E.current.name, '*scratch*');
   assert.equal(E.current.mode, 'markdown-mode');
-  for (const f of ['markdown', 'babel', 'microagent-commands']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
-  for (const c of ['microagent', 'ai-chat-menu', 'ai-chat', 'ai-chat-rewrite', 'microagent-prompt', 'ai-chat-abort', 'ai-login', 'microagent-model'])
+  for (const f of ['markdown', 'babel', 'ai-chat', 'microagent']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
+  for (const c of ['microagent', 'ai-chat-menu', 'ai-chat', 'ai-chat-rewrite', 'ai-review-rewrite', 'ai-chat-add-context', 'ai-chat-set-topic', 'ai-chat-abort', 'ai-login'])
     assert.ok(L.isCommand(L.intern(c)), c);
 });
 
@@ -93,6 +93,8 @@ test('one key sends unsaved scratch, and replies keep their roles across turns',
   await keys('i H i C-c i');
   await until(() => b.text === 'Hi\n\nHello', 'plain answer');
   await replied();
+  assert.equal(b.pt, 2, 'point stays');
+  b.pt = b.text.length;
   await keys('RET RET T w o C-c RET');
   await until(() => b.text.endsWith('Two\n\nHello'), 'second answer');
   await replied();
@@ -102,7 +104,7 @@ test('one key sends unsaved scratch, and replies keep their roles across turns',
   await keys('ESC');
 });
 
-for (const place of ['scratch', 'file']) test(`an answer that ends leaves point where the person went meanwhile, and takes one who waited along (${place})`, async () => {
+for (const place of ['scratch', 'file']) test(`an answer leaves point where it is, also where the answer begins (${place})`, async () => {
   const b = place === 'file' ? await visit(note('point.md', '')) : Ed.getBufferCreate('*point*');
   Ed.setWindowBuffer(b); E.current = b;
   /* C-c i, WAIT while the answer is on its way, then its end. */
@@ -119,11 +121,14 @@ for (const place of ['scratch', 'file']) test(`an answer that ends leaves point 
   await answered(() => { b.pt = 3; });
   assert.equal(b.pt, 3, 'who reads above stays there');
   b.pt = b.text.length; await keys('RET RET M o r e');
+  const asked = b.pt;
   await answered(() => {});
-  assert.equal(b.pt, b.text.length, 'who waited at the prompt goes on after the answer');
+  assert.equal(b.pt, asked, 'who waited stays behind the prompt');
   await keys('ESC');
 });
 
+const rewriting = (text: string, how: string) => [{ role: 'user', content: text },
+  { role: 'assistant', content: [{ type: 'text', text: 'How do you want this text changed?' }] }, { role: 'user', content: how }];
 test('SPC g r proposes a rewrite of the selection, which is applied only after its review', { timeout: 15000 }, async () => {
   const b = await visit(note('rewrite-keys.txt', 'keep this\nold wording\nrest\n'));
   const line = b.text.indexOf('old'), before = requests;
@@ -139,9 +144,9 @@ test('SPC g r proposes a rewrite of the selection, which is applied only after i
     await until(() => E.mini, 'the instruction prompt');
     await keys('M u c h SPC s h o r t e r RET');
     const log = messages().length;
-    await until(() => messages().slice(log).includes('AI rewrite ready'), 'the proposal');
-    assert.deepEqual(lastModelMessages, [{ role: 'user', content: 'old wording' }]);
-    assert.match(JSON.stringify(lastSystem), /Much shorter/);
+    await until(() => messages().slice(log).includes('The new text is ready'), 'the proposal');
+    assert.deepEqual(lastModelMessages, rewriting('old wording', 'Much shorter'));
+    assert.match(JSON.stringify(lastSystem), /Change the user's text as they ask/);
     assert.equal(b.text, 'keep this\nold wording\nrest\n');
     await keys('ESC');
     Ed.feedKey('<cmd:ai-review-rewrite>');
@@ -158,8 +163,8 @@ test('SPC g r proposes a rewrite of the selection, which is applied only after i
   await until(() => b.text.startsWith('By another'), 'the edit of another client');
   const log = messages().length;
   await keys('L o n g e r RET');
-  await until(() => messages().slice(log).includes('AI rewrite ready'), 'the proposal');
-  assert.deepEqual(lastModelMessages, [{ role: 'user', content: 'this' }], 'the text selected before the prompt is sent');
+  await until(() => messages().slice(log).includes('The new text is ready'), 'the proposal');
+  assert.deepEqual(lastModelMessages, rewriting('this', 'Longer'), 'the text selected before the prompt is sent');
   await keys('ESC');
   Ed.feedKey('<cmd:ai-review-rewrite>');
   await until(() => E.mini, 'the review of a text that only moved');
@@ -168,7 +173,7 @@ test('SPC g r proposes a rewrite of the selection, which is applied only after i
   await until(() => !b.text.includes('this'), 'the edit under the review');
   const changed = b.text;
   await keys('y e s RET');
-  await until(() => /AI rewrite discarded: its text changed/.test(messages().slice(log)), 'the refusal of a stale rewrite');
+  await until(() => /The text has changed since/.test(messages().slice(log)), 'the refusal of a stale rewrite');
   assert.equal(b.text, changed);
   await keys('ESC');
   owner.close();
@@ -177,7 +182,7 @@ test('SPC g r proposes a rewrite of the selection, which is applied only after i
   await keys('v e SPC g r');
   await until(() => E.mini, 'the prompt in a buffer only this frame has');
   await keys('X RET');
-  await until(() => L.truthy(L.evalText('microagent--rewrite')) && !L.truthy(L.evalText('microagent--ticket')), 'the proposal for scratch');
+  await until(() => L.truthy(L.evalText('ai-chat--rewrite')), 'the proposal for scratch');
   await keys('ESC');
   Ed.feedKey('<cmd:ai-review-rewrite>');
   await until(() => E.mini, 'the review');
@@ -186,7 +191,7 @@ test('SPC g r proposes a rewrite of the selection, which is applied only after i
   await keys('ESC');
 });
 
-test('Microagent opens an empty Markdown buffer, writes no heading and keeps its status out of the text', async () => {
+test('Microagent opens an empty Markdown buffer, and the menu sends what stands there as marked turns', async () => {
   const read = Ed.readMini;
   await keys('SPC g a');
   const b = E.current;
@@ -194,40 +199,25 @@ test('Microagent opens an empty Markdown buffer, writes no heading and keeps its
   assert.equal(b.mode, 'microagent-mode');
   assert.ok(L.evalText("(derived-mode-p 'markdown-mode)"));
   assert.ok(!b.file && !b.shared);
-  const status = () => Ed.hooks.modeLine(b)?.join(' ') ?? '';
-  await until(() => status().includes('tier-default'), 'session model');
-  assert.match(status(), /plain/);
   assert.equal(b.text, '');
   await keys('# # SPC C o n t e x t RET M a r a RET RET T e s t ESC');
-  Ed.readMini = async (prompt: string) => { assert.equal(prompt, 'Microagent: '); return 'Send'; };
+  Ed.readMini = async (prompt: string) => { assert.equal(prompt, 'AI chat: '); return 'Send'; };
+  const first = '<!-- ai:user -->\n## Context\nMara\n\nTest\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nHello\n<!-- ai:end -->';
   try {
     await keys('SPC g l');
-    await until(() => b.text.endsWith('Test\n\nHello'), 'menu reply');
+    await until(() => b.text === first, 'the answer after Send in the menu');
     await replied();
-    assert.match(messages(), /Sending to anthropic · tier-default/);
-    const sent = JSON.stringify(lastModelMessages);
-    assert.deepEqual((lastModelMessages as any[]).map(m => m.role), ['user']);
-    assert.match(sent, /## Context\\nMara\\n\\nTest/, 'a heading he wrote is text');
-    assert.doesNotMatch(sent, /tier-default|plain/);
-    assert.match(status(), /9 in · 2 out/);
-    assert.doesNotMatch(b.text, /9 in|tier-default/);
+    assert.match(messages(), /Asking anthropic · tier-default at /);
+    assert.deepEqual(lastModelMessages, [{ role: 'user', content: '## Context\nMara\n\nTest' }], 'a heading he wrote is text');
   } finally { Ed.readMini = read; }
   await keys('SPC g a');
   assert.equal(E.current, b);
-  assert.match(b.text, /Mara[\s\S]*Hello$/);
+  b.pt = b.text.length;
   await keys('RET RET M o r e C-c RET');
-  await until(() => b.text.endsWith('More\n\nHello'), 'continue');
+  await until(() => b.text === first + '\n\n<!-- ai:user -->\nMore\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nHello\n<!-- ai:end -->', 'the second answer');
   await replied();
-  assert.match(JSON.stringify(lastModelMessages), /Mara[\s\S]*Test[\s\S]*assistant[\s\S]*Hello[\s\S]*More/);
+  assert.deepEqual((lastModelMessages as any[]).map(m => m.role), ['user', 'assistant', 'user']);
   await keys('ESC');
-  Ed.feedKey('<cmd:microagent-preset-select>');
-  await until(() => E.mini?.prompt?.startsWith('Preset:'), 'preset picker');
-  await keys('l i n e - e d i t RET');
-  await until(() => status().includes('line-edit'), 'updated session preset');
-  Ed.feedKey('<cmd:microagent-preset-select>');
-  await until(() => E.mini?.prompt?.startsWith('Preset:'), 'reset preset');
-  await keys('p l a i n RET');
-  await until(() => status().includes('plain'), 'reset session preset');
 });
 
 test('Visual Send in an ordinary text buffer keeps the surrounding prose local and the mode intact', async () => {

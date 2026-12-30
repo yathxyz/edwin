@@ -133,8 +133,7 @@ export function installAi(server: AiOwner, models: AiModels): void {
 
   function send(client: AiClient, ticket: unknown, rawMessages: unknown, rawSettings: unknown, rawTools: unknown) {
     const settings = readSettings(rawSettings), messages = readMessages(rawMessages, settings.system);
-    const backend: ChatBackend = settings.backend ? models.backendNamed(settings.backend, 'AI request') : L.call('%current-backend', []);
-    if (!backend) throw error('No model to ask. Sign in with M-x ai-login');
+    const backend = chosen(settings.backend);
     const model = modelOf(backend, settings.model ?? (settings.backend ? false : L.get('ai-chat-model')));
     const specs = tools.specs(Array.isArray(rawTools) ? rawTools.map(String) : []);
     const req: ModelRequest = { model, tier: 'default', messages, tools: specs, effort: settings.effort,
@@ -245,10 +244,32 @@ export function installAi(server: AiOwner, models: AiModels): void {
     if (!L.call('job?', [job])) throw error('job-wait: expected an editor job');
     return yield new S.Block(job.promise, 'an editor job');
   };
-  server.defineCommand('microagent-info', () => {
-    const backend: ChatBackend = L.call('%current-backend', []);
-    try { return { value: backend && modelOf(backend, L.get('ai-chat-model')) }; }
-    catch (e) { return { error: server.conditionOf(e) }; }
+  const chosen = (name: unknown): ChatBackend => {
+    const backend: ChatBackend = name ? models.backendNamed(name as string, 'AI request') : L.call('%current-backend', []);
+    if (!backend) throw error('No model to ask. Sign in with M-x ai-login');
+    return backend;
+  };
+  server.defineCommand('ai-files', (_client, [backend, names]) => {
+    try {
+      const b = chosen(backend) as Backend;
+      return { value: (names as string[]).map(name => {
+        const file = context.checkFile(b, server.files.resolve(name));
+        let text: string | null = null;
+        try { text = server.files.read(file, MAX_PROMPT_BYTES); } catch { /* unreadable, or not text */ }
+        if (text === null) throw error(`${name} is not a text file that can be sent`);
+        return text;
+      }) };
+    } catch (e) { return { error: server.conditionOf(e) }; }
+  });
+  server.defineCommand('ai-models', () => {
+    try {
+      L.call('%pi-refresh', []);
+      const own = L.call('%current-backend', []) as ChatBackend | false, first = own && own.name;
+      const rows = (S.arr(L.call('ai-backends', [])) as string[]).map(name => S.arr(L.call('ai-backend-info', [name])) as { car: { name: string }; cdr: SchemeValue }[])
+        .map(info => Object.fromEntries(info.map(p => [p.car.name, p.cdr])))
+        .filter(info => info.usable !== false).map(info => ({ name: String(info.name), models: S.arr(info.models) as string[] }));
+      return { value: rows.sort((a, b) => Number(b.name === first) - Number(a.name === first)) };
+    } catch (e) { return { error: server.conditionOf(e) }; }
   });
   D('%ai-recipient', 'backend model', 'The model and recipient of a request, without credentials or URL query.', ([backend, model]) => {
     const b = models.backendNamed(backend, 'AI');

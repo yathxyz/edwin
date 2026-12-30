@@ -1,4 +1,4 @@
-// ai-chat in an attached frame: what it reads from a buffer, and what it writes back.
+// ai-chat in an attached frame: what it reads from any buffer, and what it writes back.
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -25,9 +25,11 @@ async function show(name: string, text: string): Promise<Edwin> {
   await ai.Ed.whenIdle();
   return b;
 }
-const over = () => until(() => !ai.frame('microagent--ticket'), 'the end of the request');
+const busy = () => ai.L.truthy(ai.frame("(memq (ai-chat-state) '(waiting writing tool))"));
+const over = () => until(() => !busy(), 'the end of the request');
 /* ai-chat in the current buffer, after the Scheme FIRST, until it is over. */
 async function send(first = '') { ai.frame(`(begin ${first} (ai-chat))`); await over(); return ai.E.current.text as string; }
+const messages = () => ai.Ed.getBuffer('*Messages*').text as string;
 const lookups = () => ai.owner('lookups').then(Number);
 
 before(async () => {
@@ -37,7 +39,9 @@ before(async () => {
     (define lookups 0)
     (ai-make-tool 'lookup :description "Story fact" :args '((name . string)) :tier 'read
                   :run (lambda (name) (set! lookups (+ 1 lookups)) "blue dish")) #t)`);
-  ai.frame(`(set! microagent-presets (cons '("story" (tools . (lookup))) microagent-presets))`);
+  ai.frame(`(set! ai-chat-system #f)`);
+  ai.frame(`(ai-chat-make-preset 'story :tools '(lookup) :include-tool-results #t)`);
+  ai.frame(`(ai-chat-make-preset 'line-edit :system "Edit the selected prose while preserving voice and point of view.")`);
 });
 after(() => ai?.stop());
 
@@ -84,22 +88,19 @@ test('point bounds the history, settings hold for one prompt, and a preset can t
   const doc = ['<!-- ai:user preset="line-edit" temperature="0.7" -->', 'Edited', '<!-- ai:end -->',
     '<!-- ai:user preset="hooked" -->', 'Here', '<!-- ai:end -->', '<!-- ai:user -->', 'Future', '<!-- ai:end -->'].join('\n');
   const b = await show('point.md', doc);
-  ai.frame(`(set! microagent-presets (cons (list "hooked" (list 'transforms (lambda (messages)
-    (cons '((role . user) (text . "From the preset")) messages)))) microagent-presets))`);
+  ai.frame(`(ai-chat-make-preset 'hooked :prompt-transform-functions
+    (list (lambda (messages settings) (cons (ai-chat-message 'user "From the preset") messages))))`);
   await send(`(goto-char ${doc.indexOf('Here') + 1})`);
   assert.deepEqual(sent().messages.map((m: Msg) => m.content), ['From the preset', 'Edited', 'Here']);
   assert.equal(sent().temperature, undefined);
   assert.match(b.text, /Here[\s\S]*A reply\.[\s\S]*Future/);
 });
 
-test('a selection in an ordinary buffer, and prompt insertion without a file', async () => {
+test('a selection is all that is sent of a buffer', async () => {
   await show('selection.md', 'Only this. Hidden.\n\n<!-- ai:user -->\nWrite\n<!-- ai:end -->');
   await send('(goto-char 1) (set-mark 11)');
   assert.deepEqual(sent().messages.map((m: Msg) => m.content), ['Only this.']);
-  await show('*Micro scratch*', 'Mara');
-  const scratch = await send(`(set-major-mode! 'markdown-mode (current-buffer)) (goto-char 5) (set-mark 1) (microagent-prompt) (insert "Revise")`);
-  assert.deepEqual(sent().messages.map((m: Msg) => m.content), ['Mara', 'Revise']);
-  assert.match(scratch, /ai:context .*Mara.*ai:user .*Revise.*ai:end/s);
+  assert.match(ai.E.current.text, /^Only this\.\n\nA reply\. Hidden\.\n/);
 });
 
 test('Markdown topics use just the active heading path, its settings and text up to point', async () => {
@@ -145,31 +146,41 @@ test('quoting generated markers and closing fences keeps the next prompt intact'
   assert.deepEqual(sent().messages.map((m: Msg) => m.role), ['user', 'assistant', 'user']);
 });
 
-test('invalid input and an unpaired call never reach a provider', async () => {
+test('a comment that cannot be used is text, with a warning, and never stops a Send', async () => {
   const inputs = [
     '<!-- ai:user -->\nunfinished',
-    '<!-- ai:user tools="off" tools="off" -->\nInvalid\n<!-- ai:end -->',
+    '<!-- ai:user use-tools="no" use-tools="no" -->\nInvalid\n<!-- ai:end -->',
     '<!-- ai:user temperature="4" -->\nInvalid\n<!-- ai:end -->',
-    '<!-- ai:user backend="elsewhere" -->\nInvalid\n<!-- ai:end -->',
     '<!-- ai:user preset="missing" -->\nInvalid\n<!-- ai:end -->',
     '<!-- ai:call id="a" name="lookup" -->\n```json\n{}\n```\n<!-- ai:user -->\nTest\n<!-- ai:end -->',
     '<!-- ai:result id="a" -->\n```json\n{}\n```\n<!-- ai:user -->\nTest\n<!-- ai:end -->',
+    '<!-- ai:usr -->\nTest',
   ];
   const n = ai.provider.requests.length;
   for (const [i, text] of inputs.entries()) {
     await show('invalid' + i + '.md', text);
-    assert.throws(() => ai.frame('(ai-chat)'), /microagent/i, text);
+    await send();
+    assert.equal(ai.provider.requests.length, n + i + 1, text);
+    assert.match(sent().messages.at(-1).content, /unfinished|Invalid|Test/, text);
+    assert.match(messages(), /Asking Local .*\. (?:Line \d+: this comment|The .* of) .*/, text);
   }
+});
+
+test('a comment that names a backend which does not exist sends nothing elsewhere', async () => {
+  const n = ai.provider.requests.length, text = '<!-- ai:user backend="elsewhere" -->\nAsk\n<!-- ai:end -->';
+  await show('elsewhere.md', text);
+  assert.equal(await send(), text);
   assert.equal(ai.provider.requests.length, n);
+  assert.match(messages(), /elsewhere.*\n$/);
 });
 
 test('ai-chat-abort keeps what was written, in a block that is closed, and frees the buffer', async () => {
   const start = '<!-- ai:user -->\nGo\n<!-- ai:end -->', b = await show('cancel.md', start), arrived = ai.provider.next();
   ai.frame('(ai-chat)');
   const x = await arrived;
-  assert.throws(() => ai.frame('(ai-chat)'), /already running/);
+  assert.throws(() => ai.frame('(ai-chat)'), /still answering here/);
   x.text('Half');
-  await until(() => b.text.endsWith('Half'), 'the beginning');
+  await until(() => b.text.includes('Half'), 'the beginning');
   ai.frame('(ai-chat-abort)');
   await x.closed; await over();
   assert.equal(b.text, start + '\n\n<!-- ai:assistant -->\nHalf\n<!-- ai:end -->');
@@ -189,7 +200,7 @@ test('what a person writes elsewhere during a reply stays, and the reply goes on
 });
 
 test('a killed buffer ends its own request and no other', async () => {
-  for (const command of ['(ai-chat)', '(ai-chat-rewrite (microagent--selection) "Shorter")']) {
+  for (const command of ['(ai-chat)', '(ai-chat-rewrite (ai-chat--rewrite-region) "Shorter")']) {
     const gone = await show('gone', 'First');
     ai.frame('(set-mark 1)');
     const first = ai.provider.next(); ai.frame(command); const x = await first;
@@ -229,11 +240,11 @@ test('a read-only buffer, an empty one and an idle one', async () => {
   const n = ai.provider.requests.length;
   await show('fixed.md', 'Words');
   ai.frame('(read-only-mode)');
-  assert.throws(() => ai.frame('(ai-chat)'), /writable buffer/);
+  assert.throws(() => ai.frame('(ai-chat)'), /this buffer is read-only/);
   await show('*empty*', '');
   assert.throws(() => ai.frame('(ai-chat)'), /Type a prompt/);
   ai.frame('(ai-chat-abort)');
-  assert.match(ai.Ed.getBuffer('*Messages*').text, /No active request here\s*$/);
+  assert.match(ai.Ed.getBuffer('*Messages*').text, /No model is answering here\s*$/);
   assert.equal(ai.provider.requests.length, n);
 });
 
@@ -241,11 +252,11 @@ test('point between prompts does not send a future draft', async () => {
   const text = '<!-- ai:user -->\nFirst\n<!-- ai:end -->\nGap\n<!-- ai:user -->\nFuture\n<!-- ai:end -->';
   await show('between.md', text);
   await send(`(goto-char ${text.indexOf('Gap') + 1})`);
-  assert.deepEqual(sent().messages.map((m: Msg) => m.content), ['First']);
+  assert.deepEqual(sent().messages.map((m: Msg) => m.content), ['First', 'Gap']);
 });
 
-test('tools="off" sends a prompt without the tools of its preset', async () => {
-  await show('off.md', '<!-- ai:user preset="story" tools="off" -->\nNo tools\n<!-- ai:end -->');
+test('use-tools="no" sends a prompt without the tools of its preset', async () => {
+  await show('off.md', '<!-- ai:user preset="story" use-tools="no" -->\nNo tools\n<!-- ai:end -->');
   await send();
   assert.equal(sent().tools, undefined);
 });
@@ -291,12 +302,12 @@ test('a plain selection overrides the history and excludes both sides of the reg
   assert.deepEqual(sent().messages, [{ role: 'user', content: 'Chosen' }]);
 });
 
-test('a Scheme reply filter edits plain insertion and runs before quoting in marked mode', async () => {
-  ai.frame('(set! microagent-reply-filter (lambda (text) (string-append "<!-- ai:user -->" text)))');
+test('a response filter edits plain insertion and runs before quoting in a marked conversation', async () => {
+  ai.frame('(set! ai-chat-response-filter-functions (list (lambda (text) (string-append "<!-- ai:user -->" text))))');
   try {
     await show('*Filter*', 'Word');
     assert.equal(await send(), 'Word\n\n<!-- ai:user -->A reply.');
     await show('filter.md', '<!-- ai:user -->\nWord\n<!-- ai:end -->');
     assert.ok((await send()).includes('\\<!-- ai:user -->A reply.'));
-  } finally { ai.frame('(set! microagent-reply-filter #f)'); }
+  } finally { ai.frame("(set! ai-chat-response-filter-functions '())"); }
 });

@@ -1,9 +1,9 @@
-/* AI for the editor: the backend registry, requests and their answers, the text of a conversation in a buffer, and
-   the previews a person approves. The editor owner runs the requests (server/ai.mts); the commands are in scm/microagent-commands.scm. */
+/* AI for the editor: the backend registry, requests and their answers, and the previews a person approves.
+   The editor owner runs the requests (server/ai.mts); what is sent and written is in scm/ai-chat.scm. */
 (function () {
 'use strict';
 type AIBackend = EdAIBackend;
-const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, EC = globalThis.EvilCore;
+const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E;
 const { intern, signal, listOf, NIL, Sym, D } = L;
 const cur = () => E.current;
 const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wrong-type-argument', 'expected a string, got', x); return x as string; };
@@ -240,6 +240,20 @@ Ed.onFrameEvent(({ type, frame }) => {
 });
 Ed.ai = { onEvent, tellOwner, disconnected() { for (const r of [...requests.values()]) cancel(r, 'error', 'The connection to edwind closed'); } };
 
+D('%ai-read-files', 'BACKEND FILES PROCEDURE', 'Read FILES for BACKEND, #f for the default one, on the editor owner and by its rules for files. Call PROCEDURE with an alist from names to texts and #f, or with #f and why one cannot be read.', ([backend, files, procedure]: SchemeValue[]) => {
+  const names = L.arr(files).map(str), frame = E.frame;
+  const tell = (texts: unknown, problem: string | false) => {
+    const run = () => L.apply(L.toFn(procedure), [texts ? listOf(names.map((name, i) => L.cons(name, (texts as string[])[i]))) : false, problem]);
+    Ed.deferCommand(() => { Ed.runTimer(() => { if (frame && E.frames.includes(frame)) Ed.withFrame(frame, run); else run(); }); });
+  };
+  askOwner('ai-files', [backend, names]).then(texts => tell(texts, false), e => tell(null, Ed.errorText(e)));
+  return false;
+});
+Ed.blockingEditorPrimitive('ai-models', '', 'What can be asked now: a list of alists, each with the name of a backend and its models. The first of them is the default.', async () =>
+  listOf((await askOwner('ai-models') as { name: string; models: string[] }[]).map(({ name, models }) =>
+    listOf([L.cons(intern('name'), name), L.cons(intern('models'), listOf(models))]))));
+D('%ai-cancel-login', '', 'Cancel a sign-in that waits. #f when none does.', () => Ed.hooks.cancelPiLogin?.() ?? false);
+
 /* ---------- questions about tools ---------- */
 const waiting = (frame: EdFrame | null) => [...requests.values()].find(r => r.question && r.frame === frame);
 function announce(frame: EdFrame | null) {
@@ -265,212 +279,6 @@ L.CMD('ai-review-tool', '', '', 'Read what the model wants to do with a tool and
   tellOwner({ t: 'ai-answer', ticket: r.ticket, id: question.id, answer: answer === 'yes' || answer === 'all' ? answer : 'no' }, r.frame);
   announce(r.frame);
   return false;
-});
-
-/* ---------- Markdown chat notes ---------- */
-function nextFence(line: string, open: string | null) {
-  const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-  if (!match) return open;
-  const [, run, info] = match;
-  if (open) return run.startsWith(open) && !info.trim() ? null : open;
-  return run[0] !== '`' || !info.includes('`') ? run : null;
-}
-function openFence(text: string) {
-  let fence: string | null = null;
-  for (const line of text.split('\n')) fence = nextFence(line, fence);
-  return fence || '';
-}
-D('%ai-note-close-fence', 'text', 'The closing fence for the unmatched Markdown fence in TEXT, or an empty string.', ([text]: SchemeValue[]) =>
-  openFence(str(text)));
-const priorLine = Ed.hooks.modeLine;
-Ed.hooks.modeLine = b => {
-  if (b.mode !== 'microagent-mode') return priorLine?.(b);
-  const info = Ed.localValue(b, 'microagent--info') || 'Choose a model';
-  const usage = Ed.localValue(b, 'microagent--usage');
-  return [b.name, String(info) + (usage ? ' · ' + usage : '')];
-};
-D('%microagent-cancel-login', '', 'Cancel a pending sign-in.', () => Ed.hooks.cancelPiLogin?.() ?? false);
-D('%microagent-refresh', '', 'Show the editor owner’s model and the preset of this session.', () => {
-  const b = cur().mode === 'microagent-mode' ? cur() : Ed.getBuffer('*Microagent*');
-  if (b?.mode === 'microagent-mode') void askOwner('microagent-info').then(info => {
-    if (Ed.bufferLive(b) && b.mode === 'microagent-mode') {
-      Ed.setLocal(b, 'microagent--info', info ? `${info} · ${L.get('microagent-preset') || 'plain'}` : 'C-c a · Connect provider');
-      Ed.scheduleRender();
-    }
-  }).catch(e => Ed.message(Ed.errorText(e)));
-  return false;
-});
-
-// A topic is opt-in. Markdown supplies the heading levels (including its
-// fence/front-matter rules). Keep each ancestor's own text, skipping siblings.
-function chatTopic(b: EdBuffer, text: string, from: number, end: number) {
-  const path: { level: number; start: number; end: number; settings?: SchemeValue }[] = [];
-  let pos = from, belowHeading = -1, seenTopic = false, last: typeof path[number] | undefined;
-  const replies = b.textProperties?.get('ai-role');
-  for (const raw of text.split('\n')) {
-    if (pos >= end) break;
-    const start = pos;
-    pos += raw.length + 1;
-    if (replies?.some(s => s.s <= start - 1 && start - 1 < s.e && s.value === intern('assistant'))) continue;
-    const level = raw.startsWith('#') && Markdown.headingLevel(b, start - 1);
-    if (level) {
-      if (last) last.end = start;
-      while (path.length && path.at(-1)!.level >= level) path.pop();
-      last = { level, start, end };
-      path.push(last);
-      belowHeading = pos;
-    } else if (last && raw.startsWith('<!-- ai:topic') && start === belowHeading) {
-      const match = /^<!-- ai:topic((?: [a-z-]+="[^"<>]*")*) -->\s*$/.exec(raw);
-      if (!match) return signal('user-error', 'Invalid Markdown topic settings');
-      seenTopic = true;
-      last.start = pos;
-      last.settings = chatAttributes('user', match[1]);
-    }
-  }
-  if (!seenTopic) return null;
-  const i = path.findLastIndex(h => h.settings !== undefined);
-  // A sibling outside a closed topic starts afresh.
-  return path.slice(i < 0 ? -1 : i);
-}
-
-function chatAttributes(kind: string, attributes: string) {
-  const allowed = kind === 'user' ? ['preset', 'temperature', 'max-tokens', 'tools']
-    : kind === 'call' ? ['id', 'name'] : kind === 'result' ? ['id', 'outcome'] : [];
-  const attrs = new Map<string, string>();
-  for (const [, key, value] of attributes.matchAll(/ ([a-z-]+)="([^"]*)"/g)) {
-    if (!allowed.includes(key) || !value || attrs.has(key)) return signal('user-error', 'microagent: invalid ' + kind + ' attribute: ' + key);
-    attrs.set(key, value);
-  }
-  return listOf([...attrs].map(([k, v]) => L.cons(intern(k), v)));
-}
-/* A narrow convention, not a second Markdown renderer. Only whole lines at column
-   zero are structural. Positions are Scheme buffer positions, including when narrowed. */
-function microagentRegions(text: string, base: number, point: number) {
-  const regions: SchemeValue[][] = [];
-  let active: { kind: string; start: number; attrs: SchemeValue } | undefined;
-  let fence: string | null = null, comment = false, front = false, pos = base, through = 0;
-  const fail = (why: string): never => signal('user-error', 'microagent: ' + why);
-  for (const raw of text.split('\n')) {
-    const line = raw.trimEnd(), start = pos;
-    pos += raw.length + 1;
-    if (through && start > point && !active) break;
-    // A reply can quote the control syntax without activating it on the next send.
-    if (cur().textProperties?.get('ai-role')?.some(p => p.s <= start - 1 && start - 1 < p.e && p.value === intern('assistant'))) continue;
-    if (start === base && line === '---') { front = true; continue; }
-    if (front) { if (line === '---' || line === '...') front = false; continue; }
-    if (comment) { comment = !line.includes('-->'); continue; }
-    const previous = fence;
-    fence = nextFence(line, fence);
-    if (active && (active.kind === 'call' || active.kind === 'result')) {
-      if (!previous && line !== '```json') return fail('expected a JSON fence at position ' + start);
-      if (!fence) {
-        regions.push([intern(active.kind), active.start, pos - 1, pos - 1, active.attrs]);
-        active = undefined;
-      }
-      continue;
-    }
-    if (previous || fence) continue;
-    if (!line.startsWith('<!-- ai:')) {
-      comment = /^ {0,3}<!--/.test(line) && !line.includes('-->');
-      continue;
-    }
-    if (line.startsWith('<!-- ai:topic ')) continue;
-    const tag = /^<!-- ai:(user|context|assistant|call|result|end)((?: [a-z-]+="[^"<>]*")*) -->$/.exec(line);
-    if (!tag) return fail('invalid marker at position ' + start);
-    const [, kind, attributes] = tag;
-    if (kind === 'end') {
-      if (!active || attributes) return fail('unexpected end at position ' + start);
-      const end = start + raw.length;
-      regions.push([intern(active.kind), active.start, Math.max(active.start, start - 1), end, active.attrs]);
-      if (active.kind === 'user') {
-        through = regions.length;
-        if (point <= end) return regions;
-      }
-      active = undefined;
-      continue;
-    }
-    if (active) fail('missing <!-- ai:end --> before position ' + start);
-    active = { kind, start: pos, attrs: chatAttributes(kind, attributes) };
-  }
-  if (!active && !regions.length) return null;
-  if (active || !through) fail('place point in a complete <!-- ai:user --> … <!-- ai:end --> prompt');
-  return regions.slice(0, through);
-}
-// Normal mode rests ON a character. Other callers already pass a gap.
-function microagentRange(b: EdBuffer) {
-  const visual = E.evil && EC.stateOf(b) === 'visual';
-  if (visual) return EC.visualBounds(b);
-  if (b.markActive && b.mark !== null && b.mark !== b.pt) return [Math.min(b.pt, b.mark), Math.max(b.pt, b.mark)];
-  const end = E.evil && EC.stateOf(b) === 'normal' && b.rope.charCodeAt(b.pt) !== 10
-    ? Math.min(b.restriction?.e ?? b.rope.length, EC.graphemeEdge(b, b.pt, true)) : b.pt;
-  return [end, end];
-}
-D('%ai-send-range', '', 'Return the selected region or insertion gap as zero-based offsets.', () => microagentRange(cur()));
-
-D('%ai-note-regions', 'from to point mark', 'Return #(format blocks) with one-based buffer spans. An active selection takes precedence over all history.', ([lo, hi, pt, mark]: SchemeValue[]) => {
-  const b = cur(), from = L.S.int(lo), to = L.S.int(hi), point = L.S.int(pt);
-  const selected = typeof mark === 'number' && mark !== point;
-  const start = selected ? Math.min(mark, point) : from, end = selected ? Math.max(mark, point) : point;
-  if (start < from || end > to) return signal('user-error', 'Selection outside the accessible buffer');
-  if (selected) {
-    if (!b.rope.slice(start - 1, end - 1).trim()) return signal('user-error', 'Empty selection');
-    return [intern('plain'), listOf([[intern('user'), start, end, end, NIL]])];
-  }
-  const text = Markdown.isMarkdown(b) ? b.rope.slice(from - 1, to - 1) : '';
-  const topic = text.includes('<!-- ai:topic') && chatTopic(b, text, from, point);
-  const ranges = topic || [{ start: from, end }];
-  const marked: SchemeValue[][] = [];
-  if (text.includes('<!-- ai:')) {
-    for (const range of ranges) {
-      const part = topic ? b.rope.slice(range.start - 1, range.end - 1) : text;
-      const blocks = microagentRegions(part, range.start, point);
-      if (blocks) marked.push(...blocks);
-    }
-    if (marked.length) {
-      // More specific per-turn attributes win over heading defaults.
-      const last = marked.at(-1)!;
-      if (topic && topic[0].settings) last[4] = listOf([...L.arr(last[4]), ...L.arr(topic[0].settings)]);
-      return [intern('markdown'), listOf(marked)];
-    }
-  }
-  const spans: SchemeValue[][] = [];
-  const add = (role: string, a: number, z: number) => {
-    if (z > a && b.rope.slice(a - 1, z - 1).trim()) spans.push([intern(role), a, z, z, NIL]);
-  };
-  for (const {start, end} of ranges) {
-    let at = start;
-    for (const span of b.textProperties?.get('ai-role') ?? []) {
-      if (span.s >= end - 1) break;
-      if (span.e < start || span.value !== intern('assistant')) continue;
-      add('user', at, span.s + 1);
-      add('assistant', Math.max(start, span.s + 1), Math.min(end, span.e + 1));
-      at = span.e + 1;
-    }
-    add('user', at, end);
-  }
-  if (topic && spans.length) spans.at(-1)![4] = topic[0].settings ?? NIL;
-  if (spans.at(-1)?.[0] !== intern('user')) return signal('user-error', 'Type a prompt after the reply or select text to send');
-  return [intern('plain'), listOf(spans)];
-});
-D('%ai-note-answer', 'text', 'Quote reserved markers in generated text and close incomplete code fences.', ([value]: SchemeValue[]) => {
-  let fence: string | null = null;
-  const text = str(value).replace(/^.*$/gm, line => {
-    const previous = fence;
-    fence = nextFence(line, fence);
-    if (previous || fence) return line;
-    return line.replace(/^( {0,3})<!--/, '$1\\<!--');
-  });
-  return fence ? text + '\n' + fence : text;
-});
-
-D('%ai-tool-fence', 'TEXT', 'TEXT as a JSON string in a fence, as a chat note keeps the result of a tool.', ([text]: SchemeValue[]) =>
-  '```json\n' + JSON.stringify(str(text)) + '\n```');
-D('%ai-read-tool-fence', 'FENCE STRING?', 'The JSON text in FENCE or, when STRING? and it is a string, that string.', ([value, string]: SchemeValue[]) => {
-  const match = /^```json\n([^]*)\n```$/.exec(str(value).trim());
-  try {
-    const json: unknown = JSON.parse(match![1]);
-    return string && typeof json === 'string' ? json : match![1];
-  } catch { return signal('user-error', 'microagent: expected a fenced JSON value'); }
 });
 
 /* ---------- review ---------- */

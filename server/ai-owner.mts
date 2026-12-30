@@ -36,7 +36,10 @@ export interface AiOwner {
     protected(path: string): boolean;
     checkNamed(path: string): void;
     absolute(path: string): boolean;
+    /** An absolute path, with a leading ~/ made the home directory. */
     resolve(path: string): string;
+    /** The text of a regular file of at most LIMIT bytes. */
+    read(path: string, limit: number): string | null;
     /** Slash-separated path under root, or null for the root itself or an outside path. */
     relative(path: string, root: string): string | null;
   };

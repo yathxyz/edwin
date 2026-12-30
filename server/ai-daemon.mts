@@ -4,7 +4,7 @@ import path from 'node:path';
 import { installAi as installOwner } from './ai.mts';
 import type { AiOwner } from './ai-owner.mts';
 import { planAiMemory } from './brain.mts';
-import { canonicalFilePath, under } from './paths.mts';
+import { canonicalFilePath, expandHome, under } from './paths.mts';
 import type { Models } from './models.mts';
 import type { Server } from './main.mts';
 import type { Client } from './session.mts';
@@ -30,7 +30,11 @@ export function installAi(server: Server, models: Models) {
     },
     files: {
       config: server.cfg.configFile,
-      absolute: path.isAbsolute, resolve: path.resolve,
+      absolute: path.isAbsolute, resolve: file => path.resolve(expandHome(file)),
+      read(file, limit) {
+        const st = fs.statSync(file);
+        return st.isFile() && st.size <= limit ? new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file)) : null;
+      },
       relative: (file, root) => under(file, root) ? path.relative(root, file) || null : null,
       protected: file => auth.inRefused(file) || auth.inState(file),
       checkNamed: file => { auth.agent?.checkNamed(file); },

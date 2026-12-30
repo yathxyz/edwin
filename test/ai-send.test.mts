@@ -177,10 +177,10 @@ test('two requests run at once in two buffers, and each buffer gets its own repl
   x.text('for one'); y.text('for two');
   await until(() => one.text === 'First\n\nfor one' && two.text === 'Second\n\nfor two', 'both beginnings');
   y.text(' and on').end();
-  await until(() => two.text === 'Second\n\nfor two and on' && !ai.frame('(buffer-local-value \'microagent--ticket "*two*")'), 'the second reply');
+  await until(() => two.text === 'Second\n\nfor two and on' && !ai.L.truthy(ai.frame('(with-current-buffer "*two*" (memq (ai-chat-state) (quote (waiting writing))))')), 'the second reply');
   assert.equal(one.text, 'First\n\nfor one');
   x.text(' too').end();
-  await until(() => one.text === 'First\n\nfor one too' && !ai.frame('(buffer-local-value \'microagent--ticket "*one*")'), 'the first reply');
+  await until(() => one.text === 'First\n\nfor one too' && !ai.L.truthy(ai.frame('(with-current-buffer "*one*" (memq (ai-chat-state) (quote (waiting writing))))')), 'the first reply');
 });
 
 for (const [name, settings] of [['anthropic', ''], ['openai-chat', '(backend . "Local")']] as const)

@@ -196,7 +196,7 @@ a URL or [label](target) as a Markdown link."
 (define-key markdown-mode-map "C-c C-f" 'wiki-follow)
 (define-key markdown-mode-map "C-c C-o" 'wiki-follow)
 (define-key markdown-mode-map "C-c C-j" 'journal-today)
-;; Not C-c C-m: that is C-c RET, the key that sends a Microagent turn.
+;; Not C-c C-m: that is C-c RET, the key of ai-chat.
 (define-key markdown-mode-map "C-c C-u" 'markdown-unlinked-mentions)
 (for-each (lambda (c) (put c 'evil-repeat 'abort))
           '(markdown-tab markdown-ret wiki-follow markdown-follow-ref wiki-copy-ref wiki-capf

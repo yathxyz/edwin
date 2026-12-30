@@ -4,7 +4,7 @@
 // of the server image (server/ai.mts).
 //
 // This adapter imports edit.json `models` into the editor owner's shared backend registry (src/ai.ts).
-// scm/microagent-commands.scm provides the interactive commands.
+// scm/ai-chat.scm provides the interactive commands.
 //
 // Credentials (R14.5–R14.7): `(credential NAME)` is an opaque handle for the file NAME in
 // $CREDENTIALS_DIRECTORY (systemd LoadCredential), bound to the origin of the backend it is configured for.
@@ -78,8 +78,6 @@ type SampleError = { t: 'sample.error'; sid: string; code: string; message: stri
 export const name = 'models';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCM_FILE = path.join(HERE, '..', 'scm', 'models.scm');
-/* Interactive commands, which frames load as well. */
-const COMMANDS_FILE = path.join(HERE, '..', 'scm', 'microagent-commands.scm');
 /* ---------- credentials (R14.5–R14.7) ---------- */
 export const piFile = path.resolve(process.env.PI_CODING_AGENT_DIR || path.join(homedir(), '.pi/agent'), 'auth.json');
 export const credentialsDirectory = (): string | null => process.env.CREDENTIALS_DIRECTORY || null;
@@ -416,7 +414,7 @@ export class Models {
     this.definePrimitives();
     installAi(server, this);
     L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));
-    L.evalText(fs.readFileSync(COMMANDS_FILE, 'utf8'));
+    L.evalText("(require 'microagent)"); // the commands, which frames load as well
     L.set('ai-chat-backend', this.currentBackend()?.name ?? this.provider.preferred());
     this.log.info('models', { backends: [...this.backends.keys()], credentials: [...this.credentials.keys()], sample: this.status().sample, credentialsDirectory: !!credentialsDirectory() });
   }

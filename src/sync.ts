@@ -2165,7 +2165,7 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
   if (name === 'ai-login' && H.piLogin) {
     await H.piLogin(choice => {
       void call({ cmd: name, args: [choice], buf: null, ctx: {}, frame }).then(r => {
-        if (!r.error) L.call('%microagent-refresh', []);
+        if (!r.error) for (const setting of ['ai-chat-backend', 'ai-chat-model']) Ed.setDefault(setting, false); // the account of edwind
         Ed.message(r.error?.report || r.msg || 'Connected to Pi');
         Ed.scheduleRender();
       });
@@ -2181,7 +2181,7 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
   if (exporting && !tangle?.()) return signal('user-error', 'The tangle source or frame is not available; export again');
   const p = call({ cmd: name, args: [], buf: b, ctx, frame, tangle }).then(r => {
     if (frame ? !E.frames.includes(frame) : E.frame !== null) return;
-    if (!r.error && name === 'microagent-model') L.call('%microagent-refresh', []);
+    if (!r.error && name === 'ai-login') for (const setting of ['ai-chat-backend', 'ai-chat-model']) Ed.setDefault(setting, false);
     const text = r.error ? r.error.condition === 'quit' ? 'Quit' : `${name}: ${r.error.report || r.error.condition}` : r.msg;
     if (text) Ed.withFrame(frame, () => Ed.message(text));
     Ed.scheduleRender();
@@ -2818,9 +2818,9 @@ function bootFrame() {
   Ed.boot({ served: true, deferScratchMode: true });
   frameBooted = true;
   /* The AI commands run on edwind; a page alone has none. */
-  if (host.config('microagent-commands.scm') !== null) {
-    try { L.evalText("(require 'microagent-commands)"); }
-    catch (e) { const why = `Error in microagent-commands.scm: ${Ed.errorText(e)}`; Ed.bootErrors.push(why); Ed.message(why); }
+  if (host.config('ai-chat.scm') !== null) {
+    try { L.evalText("(require 'microagent)"); }
+    catch (e) { const why = `Error in the AI commands: ${Ed.errorText(e)}`; Ed.bootErrors.push(why); Ed.message(why); }
   }
 }
 async function bootServed({ sources, transport, device, cid, pending, deferScratchMode = false }: NonNullable<Parameters<EdApi['bootServed']>[0]> = {}) {

@@ -397,7 +397,7 @@ function install() {
       get current() { return current; }, spawn,
     },
     files: {
-      identity, relative, absolute, config: configFile, resolve: H.resolve,
+      identity, relative, absolute, config: configFile, resolve: H.resolve, read: readText,
       protected: protectedFile,
       checkNamed(file) {
         // Credential files can be hard-linked out of their directory. Match by identity too.
@@ -453,9 +453,8 @@ function install() {
     yield new S.Block(connectPi(selected => {
       const name = models.discoverPi(selected.split(' / ')[0]);
       if (!name) return Ed.message('This account offers no chat models. Choose another provider with M-x ai-login.');
-      L.set('ai-chat-backend', name);
-      L.set('ai-chat-model', false);
-      L.call('%microagent-refresh', []);
+      Ed.setDefault('ai-chat-backend', name);
+      Ed.setDefault('ai-chat-model', false);
       Ed.message('Connected to ' + name + ' · ' + models.backends.get(name)!.model + ' · C-c i to send');
     }, S.str(choice, 'ai-login')), 'Pi sign-in');
     return false;
@@ -467,7 +466,7 @@ function install() {
     models.discoverPi();
     if (!L.get('ai-chat-backend')) L.set('ai-chat-backend', models.preferred());
   });
-  for (const name of ['models.scm', 'microagent-commands.scm']) L.evalText(N.shippedConfig(name)!);
+  L.evalText("(require 'models) (require 'microagent)");
   Ed.hooks.localAi = {
     async call(cmd, args, buffer) {
       try {

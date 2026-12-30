@@ -108,7 +108,14 @@ test('Pi Codex builds a non-stored request from an account whose token is still 
   } finally { await round.return({ error: 'cancelled' }); }
 });
 
-test('clean startup, Pi browser sign-in, account reload, and model selection', async t => {
+/* What ai-chat-menu offers. */
+async function models(client: EditClient): Promise<{ name: string; models: string[] }[]> {
+  const answer = await client.request({ t: 'call', cmd: 'ai-models', args: [], ctx: {}, buf: null });
+  assert.equal(answer.error, undefined, JSON.stringify(answer.error));
+  return answer.value;
+}
+
+test('clean startup, Pi browser sign-in, account reload, and the models to choose from', async t => {
   const dir = makeDir(), store = path.join(dir.root, 'pi'), file = path.join(store, 'auth.json');
   const daemon = await startEdwind(dir, { env: { PI_CODING_AGENT_DIR: store } });
   const frame = new EditClient(dir.cfg.socket, { kind: 'frame' });
@@ -118,7 +125,7 @@ test('clean startup, Pi browser sign-in, account reload, and model selection', a
   await frame.form('(set! debug-on-error #f)');
   const first = await askRaw(frame, 'Private text');
   assert.match(JSON.stringify(first.error), /ai-login/);
-  assert.match(JSON.stringify((await frame.form('(microagent--choices)')).error), /ai-login/);
+  assert.deepEqual(await models(frame), []);
 
   // The actual Pi SDK callback handler runs on a private ephemeral port. Replace
   // only the browser and token exchange. No provider request leaves this test.
@@ -164,11 +171,9 @@ test('clean startup, Pi browser sign-in, account reload, and model selection', a
   assert.deepEqual(JSON.parse(saved).openai, other);
   assert.equal(JSON.parse(saved)['openai-codex'].access, access);
   assert.equal((await frame.form('(begin (ai-login "openai-codex / OAuth") ai-chat-backend)')).value, '"pi-openai-codex"');
-  const choices = await frame.form('(map car (microagent--choices))');
-  assert.match(choices.value, /pi-openai-codex \/ gpt/);
-  assert.doesNotMatch(choices.value, /anthropic|Claude|fixture/i);
-  const model = piCatalog['openai-codex'].groups[0].models[1];
-  assert.equal((await frame.form('(begin (microagent-model "pi-openai-codex / ' + model + '") ai-chat-model)')).value, JSON.stringify(model));
+  const choices = await models(frame);
+  assert.deepEqual(choices.map(b => b.name), ['pi-openai-codex', 'pi-openai'], 'the default comes first');
+  assert.deepEqual(choices[0].models, piCatalog['openai-codex'].groups[0].models);
   assert.doesNotMatch(daemon.logs, /fixture-refresh|Private text/);
 
   const abort = new AbortController();
@@ -181,10 +186,10 @@ test('clean startup, Pi browser sign-in, account reload, and model selection', a
   }, AbortSignal.timeout(6000));
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).sort(), ['deepseek', 'openai-codex']);
   fs.writeFileSync(file, '{}');
-  assert.match(JSON.stringify((await frame.form('(microagent--choices)')).error), /ai-login/);
+  assert.deepEqual(await models(frame), []);
 });
 
-test('the picker covers every Pi chat provider and model, and refreshes without a restart', async t => {
+test('every Pi chat provider and model can be chosen, without a restart', async t => {
   const { builtinProviders } = await import(new URL('../server/node_modules/@earendil-works/pi-ai/dist/providers/all.js', import.meta.url).href);
   const dir = makeDir(), store = path.join(dir.root, 'pi'), file = path.join(store, 'auth.json');
   fs.mkdirSync(store, { mode: 0o700 });
@@ -205,9 +210,9 @@ test('the picker covers every Pi chat provider and model, and refreshes without 
     count += models.length;
   }
   fs.writeFileSync(file, JSON.stringify(accounts), { mode: 0o600 });
-  const picker = await client.form('(length (microagent--choices))');
-  assert.equal(picker.value, String(count), JSON.stringify(picker.error));
+  assert.equal((await models(client)).flatMap(b => b.models).length, count);
   assert.equal((await client.form('(begin (ai-login "deepseek / API key") ai-chat-backend)')).value, '"pi-deepseek"');
+  assert.equal((await models(client))[0].name, 'pi-deepseek');
 });
 
 test('Pi key login and a DeepSeek chat round use the provider URL, authorization and decoder', async t => {

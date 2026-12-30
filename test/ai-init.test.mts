@@ -18,7 +18,7 @@ const INIT = `
 (set! ai-tool-round-limit 3)
 (set! ai-inline-controller
   (ai-inline (ai-make-backend "fill" 'llama-infill :url "http://127.0.0.1:9/infill") '() '()))
-(set! microagent-presets (cons '("counting" (tools count_words)) microagent-presets))
+(ai-chat-make-preset 'counting :description "Count" :tools '(count_words))
 (global-set-key "C-c 9" 'ai-chat)
 (define init-end #t)
 `;
@@ -37,7 +37,7 @@ test('one init.scm sets up the owner, the frame that is open and one that opens 
     assert.equal(run('own-backend'), 'own');
     assert.equal(L.S.write(run(`(lookup-key global-map (kbd "C-c 9"))`)), 'ai-chat');
     assert.doesNotMatch(run('(with-current-buffer "*Messages*" (buffer-string))'), /init\.scm|Image #/);
-    run('(switch-to-buffer "*scratch*") (erase-buffer) (insert "Count") (set! microagent-preset "counting")');
+    run('(switch-to-buffer "*scratch*") (erase-buffer) (insert "Count") (ai-chat-apply-preset (quote counting) (quote buffer))');
     const arrived = ai.provider.next();
     run('(ai-chat)');
     const x = await arrived, next = ai.provider.next();
@@ -53,7 +53,7 @@ test('one init.scm sets up the owner, the frame that is open and one that opens 
     assert.match(results[0], /2 by init/);
     assert.match(results[1], /Not this one by init/);
     y.text('Two words.').end();
-    await until(() => /Two words\./.test(run('(buffer-string)')) && !L.truthy(run('microagent--ticket')), 'the answer');
+    await until(() => /Two words\./.test(run('(buffer-string)')) && !L.truthy(run("(memq (ai-chat-state) '(waiting writing tool))")), 'the answer');
   }
   await send(ai.Ed, ai.L);
 
