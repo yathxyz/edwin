@@ -14,75 +14,56 @@ accounts and their catalog models. Some providers require additional cloud
 settings, deployment access or a paid model. Listing a model does not
 verify access. Edwin never retries against a different provider automatically.
 
-Explicit login updates the selected provider's entry in `~/.pi/agent/auth.json`.
-`PI_CODING_AGENT_DIR` overrides the directory. Use a private, regular file
-owned by the editor user (mode `0600`). Concurrent changes detected during
-sign-in stop the save. Model calls only read the store. Run login again to
-renew an expired session.
+Accounts are where Pi keeps them, `~/.pi/agent/auth.json`
+(`PI_CODING_AGENT_DIR` overrides the directory), and an account made with
+the `pi` command works in Edwin. The file must be yours and private (mode
+`0600`). Pi renews an expiring token before a request and stores the new one
+there, under the same lock as the `pi` command, so several Edwins and `pi`
+can use one account. Cancelling a request does not lose a renewed token.
+
+A provider also works without a stored account when Pi finds its key or cloud
+profile around the editor: a variable such as `XAI_API_KEY`, an AWS profile,
+Google application credentials. A stored account comes before the environment.
+For attached frames it is the environment of edwind that counts.
 
 Attached frames use the credentials of edwind. A local client and its daemon
 must use the same Pi directory. For a remote connection, sign in on the
 daemon host and choose **Model** in the attached frame. Credentials are
 never typed into a remote Scheme session.
 
-At startup Edwin prefers a current `pi-openai-codex` session, then a Pi
-OpenAI key or current OpenAI session (`pi-openai`), then another connected
-provider or configured backend. A direct Pi Anthropic key is available by
-manual selection. No shell key commands, automatic login, token rotation,
-Claude subscription access or Antigravity access. Pi credentials are
-unavailable to web sampling.
+When you have not chosen a backend, Edwin takes `pi-openai-codex`, then `pi-openai`,
+another stored account, one from the environment, and last a backend of your
+own. It never takes Pi's Anthropic by itself; choose it if you have an API
+key. A Claude subscription is not used, wherever its token is. A key that is a
+shell command (`!command`) in `auth.json` is not run. Pi accounts are not
+available to web sampling.
 
-## Allow a Pi profile to read a draft
+A temperature or effort that the model refuses is left out of the request, and
+Edwin says so once. An error names the provider, the model and what to do next.
+It never repeats the provider's own text, which can hold secrets.
 
-Scratch needs no file rules. An ordinary saved file can be used with a
-discovered Pi profile by reviewing the exact prompt with `M-x ai-review-disclosure`.
-The approval applies once. For additional file context or to restrict a
-project, register a named backend using a discovered profile. For example, in the owner's `M-x scheme-repl`, replace
-the project with its absolute canonical directory and use a model supported
-by your Pi provider.
+## Your own endpoint
 
-```scheme
-(begin
-  (ai-register-backend!
-    (ai-pi-backend "Writing" "pi-openai-codex" '("gpt-6.1-sol")
-      '(((project . "/home/me/stories")
-         (allow "drafts/**")
-         (deny "drafts/private/**")))))
-  (set! ai-chat-backend "Writing")
-  (set! ai-chat-model #f))
-```
-
-The first listed model is the default. The profile keeps its original
-provider and endpoint. Send from an allowed file, then use
-`M-x ai-review-disclosure` in the same frame to inspect and approve the text.
-
-## Register an explicit backend from Scheme
-
-Evaluate this in `M-x scheme-repl` (`RET` submits a form). In an attached Edwin
-frame this is the daemon's REPL; in standalone Edwin it is the local editor's.
-Registration and inspection do not contact the endpoint.
+In `init.scm`, or in `M-x scheme-repl` to try it:
 
 ```scheme
-(begin
-  (ai-register-backend!
-    (ai-backend "Local chat" 'openai-chat
-      "http://127.0.0.1:8080/v1/chat/completions" "chat-model" #f '()))
-  (let ((backend (ai-backend-ref "Local chat")))
-    (list (ai-backends)
-          (assq-ref (ai-backend-info backend) 'endpoint)
-          (assq-ref (ai-backend-info backend) 'model))))
+(ai-make-backend "Local chat" 'openai-chat
+  :url "http://127.0.0.1:8080/v1" :models '("chat-model"))
+(ai-make-backend "Work" 'openai-chat
+  :url "https://models.example.com" :key (credential "work") :models '("large" "small"))
+(set! ai-chat-backend "Local chat")
 ```
 
-Change the URL and model for your local server. Evaluate the form again to replace
-the registration without restarting. Once a server is listening, evaluate
-`(set! ai-chat-backend "Local chat")` in the same REPL. Type in `*scratch*` and
-press `C-c i` to send. In Markdown use `C-c RET` to send and `C-c C-k` to stop.
-`M-x list-jobs` shows the request. To keep the setup, put the registration and
-`set!` in your own `init.scm`.
+The adapter is `openai-chat`, `anthropic` (Messages) or `llama-infill` (llama.cpp
+completion, loopback only). A URL that ends at the host or at `/v1` gets the
+adapter's usual path; any other is used as it is. The first model is the
+default. Evaluating the form again replaces the backend. Nothing is contacted
+until you send. In an attached frame the REPL and `init.scm` are the daemon's.
 
-`ai-backend` constructs data; `ai-register-backend!` binds it to an adapter on
-that editor owner and registers it by name. `ai-backend-info` also accepts a
-backend name. File rules apply at send time. No AI hooks run on registration.
+`(ai-backends)` lists the chat backends by name. `(ai-backend-info "Work")` gives
+the endpoint, the models, the default `model` and whether it is `usable` now.
+`ai-backend` makes the same data without registering it, with file rules, and
+`ai-register-backend!` registers it.
 
 Native Edwin and edwind use the same OpenAI-compatible chat, Anthropic Messages,
 and llama.cpp infill backends. Standalone `edwin` and `edwin -g` use the local
@@ -93,12 +74,11 @@ file used by `edwin --daemon`), otherwise `$XDG_CONFIG_HOME/edwin/edit.json`
 (`~/.config/edwin/edit.json` by default). The `init.scm` of the editor owner
 can register additional backends and set `ai-chat-backend` and `ai-chat-model`.
 
-Put a credential *name*, not its value, in the backend's `credential` field.
-The owner reads that name from the directory specified by
+Name a key, never write it. The owner reads that name from the directory in
 `CREDENTIALS_DIRECTORY` (systemd's `LoadCredential` also sets it). In Scheme
-use `(credential "name")` or `#f` for a loopback backend without a key.
-`models.credentials.NAME.origin` can bind a name to an origin for Scheme
-registrations. The value never appears in Scheme, logs, or reviews. Do not
+use `:key (credential "name")`, and leave it out for a local server without a key.
+`models.credentials.NAME.origin` in `edit.json` binds the name to the one origin
+that may receive it. The value never appears in Scheme, logs, or reviews. Do not
 put it in Scheme forms, headers, or URLs. Model endpoints must be absolute
 HTTP(S) URLs without embedded credentials or fragments; plain HTTP is
 loopback-only. Credential-bearing model calls do not follow redirects.

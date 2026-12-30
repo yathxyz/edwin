@@ -72,10 +72,9 @@ In an attached frame this works in files, not yet in the frame's own scratch buf
 ## Credentials and privacy
 
 Pi AI resolves supported entries in `$PI_CODING_AGENT_DIR/auth.json`, normally
-`~/.pi/agent/auth.json`. It prefers a current Codex session. Model calls
-read the store. Explicit login saves the selected provider after success. Renew
-expiring sessions through Pi or `M-x ai-login`. Claude subscription credentials
-and Antigravity are excluded. See [model setup](ai-backends.md) for local servers, explicit
+`~/.pi/agent/auth.json`. It prefers a Codex session. Pi renews an expiring
+sign-in and stores it there. `M-x ai-login` adds an account. A Claude subscription
+is not used. See [model setup](ai-backends.md) for local servers, explicit
 credentials, or configuration in `init.scm`.
 
 Standalone Edwin runs the SDK in a private Node worker per round. Attached

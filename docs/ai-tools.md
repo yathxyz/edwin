@@ -40,7 +40,7 @@ file, process, or network tool; the only transport is the selected model.
 `ai-run-turn` collects one round, appends it,
 dispatches valid calls, appends their results, and asks again within its budget.
 It never retries an effect. Only complete call/result groups can reach the next
-request, and tool traffic in this path is loopback-only. A persisted result whose
+request. Tools work with every backend whose model accepts them. A persisted result whose
 live provenance is unavailable after replay keeps its call ID but not its payload
 on the wire. `ai-fork!` links to the parent head without copying history, tools,
 resources, active procedures, or persistence; launch the child on its own queue.
