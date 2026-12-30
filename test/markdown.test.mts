@@ -53,6 +53,14 @@ test('boot: markdown.scm, notes-syntax.scm and address.scm are loaded through re
   assert.equal(ev('(command-where \'markdown-todo-cycle)').name, 'frame');
 });
 
+test('a visited file runs markdown-mode-hook, so a setting made there holds for it', async () => {
+  ev(`(add-hook! 'markdown-mode-hook (lambda () (setq-local page-name "from the hook")))`);
+  try {
+    await ed.type(':e notes/hooked.md\n');
+    assert.deepEqual([ed.E.current.mode, ev('page-name')], ['markdown-mode', 'from the hook']);
+  } finally { ev("(set! markdown-mode-hook '())"); }
+});
+
 test('markdown-comment-regexp shortens the comments it matches until point is on them', async () => {
   const b = await page('<!-- ai:one name="x" -->\ntext\n<!-- ai:end -->\n<!-- ai:other -->\n```\n<!-- ai:one -->\n```\n');
   const shown = () => { // the text a reader sees, a line a row

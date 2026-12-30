@@ -3646,7 +3646,7 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
           const label = browser ? fileLabel(b.file) : given;
           if (!Ed.getBuffer(label) && !b.name.startsWith('*')) b.name = label;
           const mode = Ed.modeFor(given);
-          if (mode !== 'fundamental-mode' && mode !== b.mode) { b.mode = mode; turnOnVisitedMode(b); }
+          if (mode !== 'fundamental-mode' && !Ed.modeChain(b.mode).includes(mode)) { b.mode = mode; turnOnVisitedMode(b); }
         }
         runAfterSave(b); return false;
       };
@@ -4504,11 +4504,9 @@ function switchMajorMode(b: EdBuffer, mode: string) {
   return false;
 }
 Ed.switchMajorMode = switchMajorMode;
-/* File visits load the mode's definitions. For programming modes, also run the mode as Emacs's
-   set-auto-mode does, so its indent width and hooks apply before find-file-hook. */
+/* A visited file gets its mode as Emacs's set-auto-mode gives it: run, with its hooks, before find-file-hook. */
 function turnOnVisitedMode(b: EdBuffer) {
-  ensureMarkdown(b.mode);
-  if (Ed.modeChain(b.mode).includes('prog-mode')) switchMajorMode(b, b.mode);
+  if (b.mode !== 'fundamental-mode') switchMajorMode(b, b.mode);
 }
 Ed.turnOnVisitedMode = turnOnVisitedMode;
 D('%define-derived-mode', 'child parent name body', 'define-derived-mode: CHILD is a major mode built on PARENT (#f for none), shown as NAME; BODY is a thunk run when it is turned on.', ([c, p, nm, body]) => {
