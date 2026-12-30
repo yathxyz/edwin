@@ -334,7 +334,7 @@ test('region destination displays a diff, then rejects a changed revision even a
     assert.equal((await evaluate("(assq-ref (job-wait review-job) 'reason)")).value, 'length');
     assert.equal(b.text, 'old wording\nrest\n');
 
-    for (const stale of [true, false]) {
+    for (const action of ['decline', 'stale', 'apply']) {
       const launched = await evaluate(fixture('/ai-fixture-rewrite', 'Replace the selected wording.'));
       assert.equal(launched.value, '#t', JSON.stringify(launched.error));
       await client.next(m => m.t === 'msg' && m.text.startsWith('AI rewrite ready:'));
@@ -344,17 +344,21 @@ test('region destination displays a diff, then rejects a changed revision even a
       assert.equal(prompt.kind, 'ai-rewrite');
       assert.match(prompt.preview, /- old wording\n[\s\S]*\+ Hello/);
       assert.equal(b.text, 'old wording\nrest\n');
-      if (stale) {
+      if (action === 'stale') {
         await evaluate('(begin (goto-char (point-max)) (insert "!") (delete-region (- (point-max) 1) (point-max)))');
       }
-      client.send({ t: 'answer', rid, value: { review: true, approved: true } });
+      client.send({ t: 'answer', rid, value: { review: true, approved: action !== 'decline' } });
       const result = await evaluate("(assq-ref (job-wait review-job) 'applied)");
-      if (stale) {
+      if (action === 'decline') {
+        assert.equal(result.value, '#f', JSON.stringify(result.error));
+        assert.equal((await evaluate('(buffer-string)')).value, '"old wording\\nrest\\n"');
+      } else if (action === 'stale') {
         assert.match(result.error?.report ?? '', /buffer changed/);
         assert.equal((await evaluate('(buffer-string)')).value, '"old wording\\nrest\\n"');
       } else {
         assert.equal(result.value, '#t', JSON.stringify(result.error));
         assert.equal((await evaluate('(buffer-string)')).value, '"Hello\\nrest\\n"');
+        assert.equal((await evaluate('(begin (undo) (buffer-string))')).value, '"old wording\\nrest\\n"', 'the replacement is one undo step');
       }
     }
   } finally { client.close(); }

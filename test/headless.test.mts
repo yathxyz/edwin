@@ -293,6 +293,48 @@ test('ranged substitute commits only on its original revision after a worker wai
   });
 });
 
+test('a review in a narrow frame shows invisible characters, pages to its last line and passes only on yes', { timeout: 5000 }, async () => {
+  const truncation = ed.L.get('truncate-lines');
+  const text = `long review \u2060\u202e\u200b${'x'.repeat(520)}\nTAIL`;
+  let rendered: Edwin;
+  const frame = ed.Ed.makeFrame(null, { backend: { size: () => ({ cols: 44, rows: 8 }), draw: (m: Edwin) => { rendered = m; } } });
+  try {
+    ed.L.set('truncate-lines', true);
+    const b = ed.E.current, point = b.pt;
+    for (const answer of ['no', 'y', 'yes']) {
+      const { promise: reply, resolve } = Promise.withResolvers<Edwin>();
+      ed.Ed.deferCommand(() => {
+        const review = ed.Ed.hooks.aiReview('ai-disclosure', 'Send this? ', text, { cancelled: false, onCancel: null });
+        resolve(review);
+        return review;
+      });
+      for (let i = 0; i < 1000 && !ed.E.mini; i++) await new Promise(resolve => setImmediate(resolve));
+      assert.equal(ed.E.mini?.prompt, 'Send this? ');
+      ed.Ed.render();
+      assert.ok(rendered.windows.some((w: Edwin) => w.buffer === '*AI Disclosure Review*'));
+      const view = frame.preview;
+      assert.ok(view.previewOnly);
+      assert.equal(view.buffer.readOnly, true);
+      assert.equal(ed.E.buffers.includes(view.buffer), false);
+      assert.doesNotMatch(view.buffer.text, /[\u2060\u202e\u200b]/);
+      assert.ok(view.buffer.text.replaceAll('\n', '').includes('\\u2060\\u202e\\u200b'));
+      const tail = () => rendered.lines.some((line: Edwin[]) => line.map(s => s.text).join('').includes('TAIL'));
+      assert.equal(tail(), false);
+      for (let i = 0; i < 30 && !tail(); i++) { await ed.keys('C-v'); ed.Ed.render(); }
+      assert.ok(tail(), 'the long logical line can be paged through without clipping the suffix');
+      await ed.type(answer + '\n');
+      assert.deepEqual({ ...await reply }, { review: true, approved: answer === 'yes' });
+      await ed.Ed.whenIdle();
+      assert.equal(frame.preview ?? null, null, 'an answered review closes its window');
+      assert.equal(b.pt, point);
+    }
+  } finally {
+    if (ed.E.mini) await ed.keys('C-g');
+    frame.destroy();
+    ed.L.set('truncate-lines', truncation);
+  }
+});
+
 test('a page without an editor owner has no AI commands and takes no backend', () => {
   for (const name of ['ai-chat', 'microagent', 'microagent-model']) assert.equal(ed.L.isCommand(ed.L.intern(name)), false, name);
   assert.equal(ed.eval('(ai-backends)'), ed.L.NIL);
