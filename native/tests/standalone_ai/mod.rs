@@ -314,7 +314,7 @@ fn standalone_ai_microagent_sends_the_page_that_is_typed() {
     t.esc().keys_until(":w talk.md\r", b"Wrote talk.md");
     t.keys(":qa!\r");
     assert_eq!(t.exit(), 0);
-    assert_eq!(read(&file), "<!-- ai:user -->\n## Context\nMara\nAsk here\n<!-- ai:end -->\n<!-- ai:assistant -->\nchat-head-marker chat-tail-marker\n<!-- ai:end -->\n<!-- ai:user -->\nAgain\n<!-- ai:end -->\n<!-- ai:assistant -->\nchat-head-marker second-answer-marker\n<!-- ai:end -->\n");
+    assert_eq!(read(&file), "<!-- ai:user -->\n## Context\nMara\nAsk here\n<!-- ai:end -->\n<!-- ai:assistant -->\nchat-head-marker chat-tail-marker\n<!-- ai:end -->\n<!-- ai:user -->\nAgain\n<!-- ai:end -->\n<!-- ai:assistant -->\nchat-head-marker second-answer-marker\n<!-- ai:end -->\n\n");
 
     // The file is the conversation, in another Edwin too.
     let mut t = provider.editor(&["-nw", "talk.md"]);
@@ -546,7 +546,7 @@ fn attached_ai_conversation_from_the_first_key_to_the_saved_page() {
         { "role": "assistant", "content": "chat-head-marker chat-tail-marker" }, { "role": "user", "content": "Again" }]));
     let page = d.join("page.md");
     t.esc().keys_until(&format!(":w {}\r", page.display()), b"Wrote ");
-    assert!(read(&page).ends_with("<!-- ai:assistant -->\nchat-head-marker second-answer-marker\n<!-- ai:end -->\n"));
+    assert!(read(&page).ends_with("<!-- ai:assistant -->\nchat-head-marker second-answer-marker\n<!-- ai:end -->\n\n"));
     t.keys(":qa!\r");
     assert_eq!(t.exit(), 0);
     up.finish();
