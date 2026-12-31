@@ -279,6 +279,7 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
            (set! text (string-append text response))
            (unless open? (set! part (+ part 1)))
            (let* ((filtered (ai-chat-filter text settings)) (attributes (if (= part 1) '() (list (cons 'part (number->string part)))))
+                  ;; string-append: a filter that gives no text fails here, before anything is changed
                   (new (if marked? (ai-chat--write-marker 'assistant attributes filtered) (string-append filtered))))
              (begin! #f)
              (show! new 'assistant))

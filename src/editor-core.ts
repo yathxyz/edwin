@@ -2937,30 +2937,33 @@ function shiftTextProperties(b: EdBuffer, pos: number, del: number, ins: number)
   }
 }
 
-/* As in Emacs, text that undo or redo puts back has the properties it had when it was deleted. They are kept by the text: the
-   edits of a shared undo are not those that were made. */
-const DELETED_TEXTS = 100;
-const deletedProperties = new WeakMap<EdBuffer, Map<string, [name: string, runs: EdTextSpan[]][]>>();
-function keepProperties(b: EdBuffer, pos: number, text: string) {
-  const kept = deletedProperties.get(b), properties: [string, EdTextSpan[]][] = [];
-  if (!text || !b.textProperties && !kept) return;
-  for (const [name, spans] of b.textProperties ?? []) {
-    const runs: EdTextSpan[] = [], end = pos + text.length;
+/* As in Emacs, text that undo or redo puts back has the properties it had when it was deleted. They are kept by the edit
+   that deleted it: its own text when it was made or made again, the text it had put in when it was undone. */
+type TextProperties = [name: string, runs: EdTextSpan[]][];
+const madeDeleted = new WeakMap<EdLogEntry, TextProperties>(), undoneDeleted = new WeakMap<EdLogEntry, TextProperties>();
+function keepProperties(b: EdBuffer, entry: EdLogEntry, undo: boolean) {
+  const kept = undo ? undoneDeleted : madeDeleted, properties: TextProperties = [];
+  const pos = entry.pos, end = pos + (undo ? entry.ins : entry.del).length;
+  if (pos < end) for (const [name, spans] of b.textProperties ?? []) {
+    const runs: EdTextSpan[] = [];
     for (let i = firstSpan(spans, pos); i < spans.length && spans[i].s < end; i++)
       runs.push({ s: Math.max(spans[i].s, pos) - pos, e: Math.min(spans[i].e, end) - pos, value: spans[i].value });
     if (runs.length) properties.push([name, runs]);
   }
-  kept?.delete(text);
-  if (!properties.length) return;
-  const texts = kept ?? new Map<string, [string, EdTextSpan[]][]>();
-  if (!kept) deletedProperties.set(b, texts);
-  if (texts.size === DELETED_TEXTS) texts.delete(texts.keys().next().value!);
-  texts.set(text, properties);
+  if (properties.length) kept.set(entry, properties); else kept.delete(entry);
 }
-/* After OPS, the edits of an undo or redo, were made in order. */
-function giveBackProperties(b: EdBuffer, ops: EdAppliedOp[]) {
-  ops.forEach(([pos, , ins], i) => {
-    for (const [name, runs] of ins && deletedProperties.get(b)?.get(ins) || []) {
+const hadProperties = (entry: EdLogEntry) => madeDeleted.has(entry);
+function hadSameProperties(one: EdLogEntry, other: EdLogEntry) {
+  const a = madeDeleted.get(one) ?? [], b = madeDeleted.get(other) ?? [];
+  return a.length === b.length && a.every(([name, runs], i) => name === b[i][0] && runs.length === b[i][1].length && runs.every((r, j) => {
+    const o = b[i][1][j]; return r.s === o.s && r.e === o.e && L.equal(r.value, o.value);
+  }));
+}
+/* After OPS, the edits of an undo or redo, were made in order. FROM gives the edit that deleted the text of the Ith. */
+function giveBackProperties(b: EdBuffer, ops: EdAppliedOp[], from: (i: number) => LocalMove | null | undefined) {
+  ops.forEach(([pos], i) => {
+    const move = from(i);
+    for (const [name, runs] of move && (move.undo ? madeDeleted : undoneDeleted).get(move.entry) || []) {
       const spans = runs.map(r => ({ s: r.s + pos, e: r.e + pos, value: r.value }));
       for (const [pos, del, ins] of ops.slice(i + 1)) shiftTextSpans(spans, pos, del.length, ins.length);
       for (const r of spans) setTextProperty(b, r.s, r.e, name, r.value, false);
@@ -3007,7 +3010,7 @@ function replayMarkerMoves(entry: EdLogEntry, undo: boolean) {
 function replayMarkers(b: EdBuffer, entry: EdLogEntry, undo: boolean) {
   const moved = replayMarkerMoves(entry, undo);
   const back = moved ? moved.filter(([m, , , q]) => b.markers.has(m) && m.pos === q) : null;
-  keepProperties(b, entry.pos, undo ? entry.ins : entry.del);
+  keepProperties(b, entry, undo);
   shiftMarkers(b, entry.pos, (undo ? entry.ins : entry.del).length, (undo ? entry.del : entry.ins).length,
     entry, undo ? inverseMarkersMoved : markersMoved);
   if (back) for (const [m, p, dead] of back) { m.pos = p; m.dead = dead; }
@@ -3192,9 +3195,9 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, out: EdApplie
   if (whole !== undefined && b.ver === ver && n + ins.length > (whole.length >> 1)) { removed = b.rope.slice(pos, pos + n); b.rope.reset(whole); if (removed || ins) logEdit(b as Buffer, pos, removed, ins); }
   else removed = ropeEdit(b, pos, n, ins);
   if (removed || ins) {
-    const entry = b.log[b.log.length - 1];
-    keepProperties(b, pos, removed);
-    shiftMarkers(b, pos, removed.length, ins.length, entry?.v === b.ver ? entry : null);
+    const last = b.log.at(-1), entry = last?.v === b.ver ? last : null;
+    if (entry) keepProperties(b, entry, false);
+    shiftMarkers(b, pos, removed.length, ins.length, entry);
     out.push([pos, removed, ins]);   // before the hooks: C-g in one leaves the edit
   }
   if (hk) runChangeHook(b, 'after-change-functions', [pos + 1, pos + ins.length + 1, removed.length]);
@@ -7198,7 +7201,7 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
     if (!out) ropeEdit(b, pre, oldMid.length, text);
     point = firstChange(r, pre, oldMid, text);
   }
-  giveBackProperties(b, ops.map(({ entry: e, undo }) => undo ? [e.pos, e.ins, e.del] : [e.pos, e.del, e.ins]));
+  giveBackProperties(b, ops.map(({ entry: e, undo }) => undo ? [e.pos, e.ins, e.del] : [e.pos, e.del, e.ins]), i => ops[i]);
   for (const n of up) tree.move(n.parent!);
   for (const n of down) tree.move(n);
   h.ver = b.ver; h.typeRun = 0;
@@ -9760,7 +9763,7 @@ globalThis.Ed = {
   applyCursorEdits,
   applyBufferEdits,
   checkHookLeft,
-  validTextFace, getTextProperty, setTextProperty, shiftTextSpans, giveBackProperties,
+  validTextFace, getTextProperty, setTextProperty, shiftTextSpans, hadProperties, hadSameProperties, giveBackProperties,
   planHitsReadOnlyText,
   setBufferFolds, getBufferFolds, revealFold,
   applyBackgroundEdit, applyBackgroundEdits, undoTogether,

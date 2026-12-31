@@ -93,6 +93,7 @@ interface SyncBufState extends EdBufferSync {
   begun?: SharedGroup['key']; // restorePendingGroups
   /* The undo or redo being applied: its edits, how many of them were made, and whether anything was changed. */
   pendingUndo?: { tag: SyncUndo; ops: EdOTOp[]; made: number; parts: { ops: EdOTOp[]; asked: boolean }[] } | null;
+  deleted: Map<SharedGroup['key'], EdLogEntry[]>; // keepDeleted
   /* Acks only move a batch from pending to sequenced; these changes can invalidate a checkout. */
   historyEpoch: number;
   stopped?: { at: UndoNode<SharedEdge>; ver: number; undo: boolean; plain: ReturnType<typeof plainSteps> }; // a walk, by C-g
@@ -480,7 +481,7 @@ function open(id: string, { create, boundedBytes, register, incarnation }: { cre
   b.id = id; b.shared = true; b.file = id; b.sver = -1; b.inflight = null; b.queue = []; b.hist = []; b.presence = [];
   b.meta = { file: null, mode: b.mode, modified: false, readOnly: false, saved: 0, diskChanged: null, eol: 'lf', anchors: [], locals: {} };
   b.readOnly = true;   // until the snapshot
-  b.sync = { sverText: '', tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), late: [], historyEpoch: 0, create: !!create, boundedBytes, expectedOpen: incarnation, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
+  b.sync = { sverText: '', tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), deleted: new Map(), late: [], historyEpoch: 0, create: !!create, boundedBytes, expectedOpen: incarnation, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
   Ed.registerBuffer(b); sync.buffers.set(id, b);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   const p = openPromise(b, register);
@@ -728,6 +729,26 @@ function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) 
   }
   for (const batch of batchesOf(ops)) enqueue(b, batch, u);
   for (const f of E.frames) if (f.sel && f.sel.buffer === b) Ed.frameEvent('status', f, b);
+  return u.g;
+}
+/* The edits of the latest undo groups that deleted text: an undo gives that text its properties back. The last COUNT edits
+   of B are of the group KEY. */
+const DELETED_GROUPS = 100;
+function keepDeleted(b: SyncBuffer, key: SharedGroup['key'], count: number) {
+  const { deleted } = b.sync, before = deleted.get(key), entries = b.log.slice(Math.max(0, b.log.length - count)).filter(e => e.del);
+  if (!entries.length || !before && !b.textProperties && !entries.some(Ed.hadProperties)) return;
+  if (before) { for (const e of entries) before.push(e); return; }
+  if (deleted.size === DELETED_GROUPS) deleted.delete(deleted.keys().next().value!);
+  deleted.set(key, entries);
+}
+/* The edit of the group that deleted each text; none for a text that it deleted more than once, with other properties. */
+function deletedTexts(b: SyncBuffer, key: SharedGroup['key']) {
+  const texts = new Map<string, { entry: EdLogEntry; undo: true } | null>();
+  for (const entry of b.sync.deleted.get(key) ?? []) {
+    const other = texts.get(entry.del);
+    texts.set(entry.del, other === undefined || other && Ed.hadSameProperties(other.entry, entry) ? { entry, undo: true } : null);
+  }
+  return texts;
 }
 function enqueue(b: SyncBuffer, ops: EdOTOp[], u: SyncUndo) {
   const last = b.queue.at(-1);
@@ -752,7 +773,8 @@ H.applied = (b, ops, origin) => {
   }
   s.replicaVer = b.ver;
   const u = s.pendingUndo;
-  if (!u) { local(replica, ops, null); return; }
+  keepDeleted(replica, u ? u.tag.g : local(replica, ops, null), ops.length);
+  if (!u) return;
   // What a change hook edits is part of the step, but none of the edits asked for.
   const asked = ops.every(([pos, del, ins], i) => { const op = u.ops[u.made + i]; return op && op[0] === pos && op[1] === del && op[2] === ins; });
   if (asked) u.made += ops.length;
@@ -868,6 +890,7 @@ function onEdits(msg: SyncEditsMsg) {
   if (!tracked || !exact || b.ver !== visibleVer + count || b.rope.length !== base.length) {
     divergence(b, 'the replica text does not match the sequenced edit'); return;
   }
+  if (own && undo) keepDeleted(b, undo.g, count);
   s.replicaVer = b.ver;
   if (liveCursors) liveCursors.ver = b.ver;
   if (msg.h !== undefined && OT.hash(s.sverText) !== msg.h) { divergence(b, 'the text hash differs'); return; }
@@ -1171,7 +1194,10 @@ function applyUndoBatch(b: SyncBuffer, ops: EdOTOp[], undo: NonNullable<SyncBufS
   b.sync.pendingUndo = undo;
   try {
     Ed.applyOps(b, ops, 'local');
-    if (undo.parts.every(part => part.asked)) Ed.giveBackProperties(b, ops);
+    if (undo.parts.every(part => part.asked)) {
+      const deleted = deletedTexts(b, undo.tag.of ?? undo.tag.re!);
+      Ed.giveBackProperties(b, ops, i => deleted.get(ops[i][2]));
+    }
   } finally {
     b.sync.pendingUndo = null;
     if (undo.parts.length) b.modified = true;

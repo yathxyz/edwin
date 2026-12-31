@@ -451,6 +451,21 @@ test('an edited answer stays one answer, also after its edit is undone', async (
   assert.deepEqual(turns(), [['user', 'Ask'], ['assistant', 'First\nXecond\nThird'], ['user', 'More']]);
 });
 
+for (const place of ['scratch', 'file']) for (const first of ['question', 'answer']) test(`a question and an answer of the same words stay what they are when both are deleted and put back (${place}, the ${first} first)`, async () => {
+  const b = place === 'file' ? await open(`same-${first}.txt`, 'yes') : await show('yes');
+  (await held('(ai-chat)')).text('yes').end(); await over();
+  assert.equal(b.text, 'yes\n\nyes');
+  for (const part of first === 'question' ? [0, 1] : [1, 0]) { b.pt = part && b.text.lastIndexOf('yes'); await keys('D'); await ai.Ed.whenIdle(); }
+  assert.equal(b.text, '\n\n');
+  for (const text of [first === 'question' ? '\n\nyes' : 'yes\n\n', 'yes\n\nyes']) { ai.frame('(evil-undo 1)'); await until(() => b.text === text, `the undo, not ${b.text}`); }
+  const roles = () => write("(text-property-ranges 'ai-role (point-min) (point-max))");
+  assert.equal(roles(), '((6 9 assistant))');
+  ai.frame('(evil-redo 1)'); ai.frame('(evil-redo 1)'); ai.frame('(evil-undo 1)'); ai.frame('(evil-undo 1)');
+  assert.equal(roles(), '((6 9 assistant))', 'and again');
+  await send('(goto-char (point-max)) (insert "\\n\\nMore")');
+  assert.deepEqual(turns(), [['user', 'yes'], ['assistant', 'yes'], ['user', 'More']]);
+});
+
 test('text that is typed during an answer is no part of it, and undo tells them apart', async () => {
   const b = await show('Ask\nBelow');
   b.pt = 3;
