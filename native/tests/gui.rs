@@ -363,13 +363,18 @@ fn the_ai_chat_menu_stays_open_for_the_next_key() {
     std::fs::write(dir.join("config/edwin/init.scm"), r#"
 (define-command (fixture-settings) (insert (format #f " ~a ~a" ai-chat-temperature ai-chat-use-tools)))
 (define-key evil-insert-state-map "C-c z" 'fixture-settings)
+(define-command (fixture-asked) (write-region #f #f "asked"))
+(define-key minibuffer-local-map "C-c z" 'fixture-asked)
 "#).unwrap();
     let Some(mut e) = Edwin::open(&d, &dir, &["a.txt"], &[]) else {
         return;
     };
     // The temperature, a question ended with C-g, whether to use tools, and out.
     e.typed("iset").key("Escape").key("space").typed("glt1").key("Return");
-    e.typed("t").key("ctrl+g").typed("uq");
+    // C-g waits for the question: one that comes before it closes the menu.
+    e.typed("t").key("ctrl+c").typed("z");
+    wait_for("the question", || dir.join("asked").exists());
+    e.key("ctrl+g").typed("uq");
     e.typed("A").key("ctrl+c").typed("z").key("Escape").typed(":wq").key("Return");
     assert_eq!(e.exit(), 0, "{}", e.stderr());
     assert_eq!(read(dir.join("a.txt")), "set 1 #f\n");
