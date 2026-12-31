@@ -249,6 +249,19 @@ test('tools are written into the buffer when that is wished, and are read again'
   assert.deepEqual(sent().tools ?? [], []);
 });
 
+test('the buffer tools reach the buffers there were when you sent, not one that takes a name of theirs', async () => {
+  fs.writeFileSync(path.join(ai.dir.dirs.notes, 'facts.txt'), 'A fact');
+  ai.Ed.getBufferCreate('*lent*').text = 'Lent';
+  await show('Ask');
+  const file = path.join(ai.dir.dirs.notes, 'facts.txt');
+  const x = await held(`(begin (setq-local ai-chat-context (list ${q(file)})) (setq-local ai-chat-tools '(read_buffer)) (setq-local ai-chat-tool-buffers '("*lent*"))
+    (ai-chat) (kill-buffer "*lent*") (with-current-buffer (get-buffer-create "*lent*") (insert "Private")))`), next = ai.provider.next();
+  x.call('r', 'read_buffer', { name: '*lent*' }).end('tools');
+  const y = await next;
+  y.text('So.').end(); await over();
+  assert.doesNotMatch(JSON.stringify(y.body), /Private/);
+});
+
 test('the tools and models there are can be listed from a frame', async () => {
   ai.frame(`(begin (define listed #f)
     (define-command (list-them) (interactive) (set! listed (list (find (lambda (tool) (eq? (assq-ref tool 'name) 'lookup)) (ai-tools)) (car (ai-models)))))

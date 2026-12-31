@@ -362,6 +362,30 @@ test('the buffer tools work in a buffer that only the frame has, and each change
   ai.frame('(undo)'); assert.equal(b.text, 'One and two');
 });
 
+test('a buffer that takes the name of a shared one gets none of its rights, and the old text is checked where it is written', async () => {
+  for (const change of ['new buffer', 'other text']) {
+    const first = ai.Ed.getBufferCreate('*lent*');
+    first.text = 'One and two';
+    const arrived = ai.provider.next(), r = ai.send(said('Change it'), `'((resources . ("*lent*")))`, "'(read_buffer edit_buffer)");
+    let next = ai.provider.next();
+    (await arrived).call('e', 'edit_buffer', { name: '*lent*', old: 'two', new: 'three' }).end('tools');
+    await r.until('tool-call');
+    await review('yes', () => {
+      const { ver } = first;
+      if (change === 'new buffer') { ai.frame('(kill-buffer "*lent*")'); ai.Ed.getBufferCreate('*lent*').text = 'One and two'; }
+      else first.text = 'One and six';
+      ai.Ed.getBuffer('*lent*').ver = ver;
+    });
+    const x = await next; next = ai.provider.next();
+    x.call('r', 'read_buffer', { name: '*lent*' }).end('tools');
+    (await next).end();
+    await r.until('stop');
+    assert.deepEqual([change, ...r.events.filter(e => e.kind === 'tool-result').map(e => e.outcome)], [change, 'error', change === 'new buffer' ? 'error' : 'ok']);
+    assert.equal(ai.Ed.getBuffer('*lent*').text, change === 'new buffer' ? 'One and two' : 'One and six');
+    ai.frame('(kill-buffer "*lent*")');
+  }
+});
+
 test('a tool does not read a file with secrets, nor one that the rules of the backend keep back', async () => {
   const names = [note('secrets.txt', 'Hidden one'), note('other.txt', 'Hidden two'), note('open.txt', 'Open')];
   for (const name of names) assert.ok(await ai.sync.open(name));

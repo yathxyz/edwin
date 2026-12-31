@@ -149,7 +149,8 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
          (turns (append (ai-chat--prompt-messages (cdr system)) turns))
          (context (if (setting 'use-context) (ai-chat--context (setting 'context)) '()))
          (files (filter string? context))
-         (tools (if (setting 'use-tools) (or (setting 'tools) '()) '())))
+         (tools (if (setting 'use-tools) (or (setting 'tools) '()) '()))
+         (buffers (if (null? tools) '() (ai-chat--tool-buffers context (setting 'tool-buffers)))))
     (define (go! texts)
       (let* ((extra (and (pair? context)
                          (ai-chat-context-string
@@ -163,7 +164,7 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
                       (append (list (cons 'system (if (and extra (not yours?))
                                                       (string-append (if (car system) (string-append (car system) "\n\n") "") extra)
                                                       (car system)))
-                                    (cons 'resources (if (null? tools) '() (ai-chat--tool-buffers context (setting 'tool-buffers)))))
+                                    (cons 'resources buffers))
                               (map (lambda (name) (assq name settings)) '(backend model temperature max-tokens effort stream confirm-tools)))
                       tools event!)))
         (ai-chat--note! answer 'ticket ticket)
@@ -183,14 +184,13 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
                                   (waiting? (with-current-buffer (ai-chat--answer-buffer answer) (go! texts))))))))
     (set! ai-chat--running (cons answer ai-chat--running))))
 
-;; The names of the buffers that the tools of a request may use.
+;; The buffers that the tools of a request may use.
 (define (ai-chat--tool-buffers context more)
-  (map buffer-name
-       (delete-duplicates
-        (append (list (current-buffer))
-                (filter-map (lambda (entry) (cond ((string? entry) #f) ((pair? entry) (car entry)) (else entry))) context)
-                (if (eq? more 'all) (filter (lambda (buffer) (not (string-prefix? " " (buffer-name buffer)))) (buffer-list))
-                    (filter-map get-buffer (or more '())))))))
+  (delete-duplicates
+   (append (list (current-buffer))
+           (filter-map (lambda (entry) (cond ((string? entry) #f) ((pair? entry) (car entry)) (else entry))) context)
+           (if (eq? more 'all) (filter (lambda (buffer) (not (string-prefix? " " (buffer-name buffer)))) (buffer-list))
+               (filter-map get-buffer (or more '()))))))
 
 ;; What gives CALLBACK the answer.
 (define (ai-chat--caller answer callback stream?)

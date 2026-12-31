@@ -170,7 +170,7 @@ D('%ai-share-roles', '', 'Tell the other windows of edwind on this buffer which 
 /* ---------- requests ---------- */
 /* What the editor owner tells of a request: how it goes, or a tool that waits for an answer. */
 type AiEvent = { ticket: number; kind: string; [field: string]: unknown };
-type AiRequest = { ticket: number; procedure: SchemeProcedure; frame: EdFrame | null; queue: AiEvent[]; buffers: string[];
+type AiRequest = { ticket: number; procedure: SchemeProcedure; frame: EdFrame | null; queue: AiEvent[]; buffers: EdBuffer[];
   question?: { id: unknown; name: string; preview: string; cancel: EdPromptCancel } };
 const requests = new Map<number, AiRequest>();
 let tickets = 0;
@@ -201,11 +201,11 @@ const eventAlist = ({ ticket, t, ...fields }: AiEvent) => listOf(Object.entries(
 
 /* What the buffer tools of R do, here where the buffers are. The owner checks the file and asks the person. */
 function useBuffer(r: AiRequest, event: AiEvent): unknown {
-  const { op, name, limit, ver, start, old, text } = event;
-  const about = (b: EdBuffer) => ({ name: b.name, id: b.shared ? String(b.id) : null, file: b.file, ver: b.ver });
-  const open = r.buffers.map(name => Ed.getBuffer(name)).filter((b): b is EdBuffer => !!b && !b.fileFormat?.binary);
+  const { op, name, buffer, limit, ver, start, old, text } = event;
+  const about = (b: EdBuffer) => ({ buffer: r.buffers.indexOf(b), name: b.name, id: b.shared ? String(b.id) : null, file: b.file, ver: b.ver });
+  const open = r.buffers.filter(b => E.buffers.includes(b) && !b.fileFormat?.binary);
   if (op === 'list') return open.map(about);
-  const b = open.find(b => b.name === name), found = String(old ?? '');
+  const b = open.find(b => op === 'change' ? b === r.buffers[Number(buffer)] : b.name === name), found = String(old ?? '');
   if (!b) return signal('user-error', 'That buffer is not one of those shared with this request');
   if (op === 'read') return { ...about(b), text: b.rope.slice(0, Number(limit)) };
   Ed.checkRO(b);
@@ -214,10 +214,11 @@ function useBuffer(r: AiRequest, event: AiEvent): unknown {
     if (at < 0 || found && b.rope.indexOf(found, at + 1) >= 0) return signal('user-error', 'The old text must occur exactly once');
     return { ...about(b), start: at, line: b.rope.lineOf(at) + 1 };
   }
-  if (b.ver !== ver) return signal('user-error', 'The buffer changed after the change was shown');
+  const from = Number(start), to = from + found.length;
+  if (b.ver !== ver || b.rope.slice(from, to) !== found) return signal('user-error', 'The buffer changed after the change was shown');
   const current = E.current;
   E.current = b;
-  try { if (found !== text) Ed.undoTogether(b, event, () => Ed.replaceText(b, Number(start), Number(start) + found.length, String(text))); }
+  try { if (found !== text) Ed.undoTogether(b, event, () => Ed.replaceText(b, from, to, String(text))); }
   finally { E.current = current; }
 }
 
@@ -278,17 +279,21 @@ function cancel(r: AiRequest, reason = 'cancelled', message?: string) {
 }
 D('ai-send', 'MESSAGES SETTINGS TOOLS PROCEDURE', `Send MESSAGES to a model and call PROCEDURE with each event of the answer, in this frame and in order, while the model writes. Return a ticket for ai-cancel at once.
 MESSAGES is a list of alists: role (user or assistant), text and, for an assistant that used tools, calls: a list of alists with id, name, arguments (JSON text), outcome (ok, denied or error) and result.
-SETTINGS is an alist of any of backend, model, system, temperature, max-tokens, effort, stream (#f: the text of each round in one piece), confirm-tools (auto, the default: ask before a write or execute tool; #t: before every tool; #f: never) and resources (names of the buffers that the buffer tools may use).
+SETTINGS is an alist of any of backend, model, system, temperature, max-tokens, effort, stream (#f: the text of each round in one piece), confirm-tools (auto, the default: ask before a write or execute tool; #t: before every tool; #f: never) and resources (the buffers that the buffer tools may use, or their names).
 TOOLS lists the names of tools made with ai-make-tool on the editor owner.
 An event is an alist with a kind: start (backend model recipient), text (text), tool-call (id name arguments), tool-result (id name outcome text), usage (input output) of one round, and last, once, stop (reason message), where reason is done, length, cancelled or error. The message of an error is also shown in the echo area of this frame. PROCEDURE cannot wait; if it fails, the request ends. It is not called before ai-send returns.`,
 ([messages, settings, tools, procedure]: SchemeValue[]) => {
-  const { resources, ...given } = fromScheme(settings) as Record<string, unknown>, buffers = (resources ?? []) as string[];
-  const args = [fromScheme(messages), given, fromScheme(tools)];
+  const rows = L.arr(settings) as SchemePair[], resources = rows.find(row => row.car === intern('resources')), missing: string[] = [];
+  const args = [fromScheme(messages), fromScheme(listOf(rows.filter(row => row !== resources))), fromScheme(tools)];
+  const buffers = L.arr(resources?.cdr ?? NIL).flatMap(x => {
+    const b = x instanceof Ed.Buffer ? x : Ed.getBuffer(str(x));
+    if (!b) missing.push(str(x));
+    return b ?? [];
+  });
   const r: AiRequest = { ticket: ++tickets, procedure: L.toFn(procedure), frame: E.frame, queue: [], buffers };
   requests.set(r.ticket, r);
   const failed = (message: string) => onEvent({ ticket: r.ticket, kind: 'stop', reason: 'error', message });
-  const missing = buffers.find(name => !Ed.getBuffer(name));
-  if (missing !== undefined) failed(`There is no buffer named ${missing}`);
+  if (missing.length) failed(`There is no buffer named ${missing[0]}`);
   else if (JSON.stringify(args).length > EdOT.editWireBytes) failed('That is too much text for one AI request');
   else askOwner('ai-send', [r.ticket, ...args]).catch(e => failed(Ed.errorText(e)));
   return r.ticket;
