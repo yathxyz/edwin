@@ -287,6 +287,7 @@ ATTRIBUTES is an alist of symbols and strings, TEXT a string. Without :read the 
  marked?   the turns of this buffer stand between comments, and mark?, your last one does not yet
  warnings  what is wrong with comments, as texts"
   (define (setting name) (cdr (or (assq name (or given '())) (cons name (ai-chat-setting name)))))
+  (%ai-take-roles)
   (define before (string-trim (ai-chat--by-mode (setting 'prompt-prefix))))
   (define after (string-trim (ai-chat--by-mode (setting 'response-prefix))))
   (define warnings '())

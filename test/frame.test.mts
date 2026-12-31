@@ -2008,7 +2008,7 @@ test('R9.12 anchors arrive in meta, move with local and remote edits, and anchor
   assert.equal(b.meta.anchors[0].pos, 6);
   const ack = await c.edit(id, b.sver, [[0, '', 'Y']]); assert.equal(ack.t, 'ack');
   await until(() => b.meta.anchors[0].pos === 7, 'moved by the remote insert');
-  const myId = await sync.anchorAdd(id, 1, 'mine', 'mine-1');
+  const myId = await sync.anchorAdd(sync.buffers.get(id), 1, 'mine', 'mine-1');
   assert.equal(myId, 'mine-1');
   await until(() => b.meta.anchors.length === 2, 'the second anchor');
   assert.equal(await sync.anchorRemove(id, 'mine-1'), true);

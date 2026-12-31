@@ -270,6 +270,7 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
            (let ((start (assq-ref (ai-chat-answer-info answer) 'start)) (stop (copy-marker end))
                  (prefix (ai-chat--by-mode (setting 'prompt-prefix))))
              (ai-chat--note! answer 'end stop)
+             (%ai-share-roles)
              (unless (or over (string-null? prefix)) (write! (here) (string-append separator prefix) #f))
              (ai-chat--call-all (setting 'post-response-functions) (marker-position start) (marker-position stop))))))
   (lambda (response)
@@ -378,6 +379,7 @@ next turn goes after that. ai-chat-abort stops it. With C-u choose first how to 
 (define (ai-chat--save-state)
   (when (and (ai-chat--markdown?) (ai-chat-setting 'save-state))
     (ai-chat--call-all (ai-chat-setting 'save-state-hook))
+    (%ai-take-roles)
     (let* ((old (ai-chat--state-line))
            (end (if old (- old 1) (point-max)))
            (answers (map (lambda (range) (string-append (number->string (car range)) "-" (number->string (cadr range))))
@@ -407,6 +409,8 @@ next turn goes after that. ai-chat-abort stops it. With C-u choose first how to 
 ;; Last, since the places of the answers are those of the text that is written.
 (add-hook! 'before-save-hook 'ai-chat--save-state #t)
 (add-hook! 'find-file-hook 'ai-chat--restore-state)
+;; A new buffer has become one that other windows can open.
+(add-hook! 'after-save-hook '%ai-share-roles)
 
 ;;;; Keys
 

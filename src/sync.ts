@@ -2576,9 +2576,11 @@ function setSharedFileCoding(b: EdBuffer, coding: EdFileCoding) {
   setFileCoding(b, coding).then(r => { Ed.message(r.error ? `${b.name}: ${r.error.report}` : `Save ${b.name} as ${coding}`); Ed.scheduleRender(); });
   return false;
 }
-function anchorAdd(buf: SyncBuffer | string, pos: number, label?: string | null, id?: string | null) {
-  const bid = typeof buf === 'string' ? buf : buf.id;
-  const args: unknown[] = [bid, pos]; if (label !== undefined && label !== null) args.push(label); if (id !== undefined && id !== null) { if (args.length < 3) args.push(null); args.push(id); }
+/* POS is a place of the text here; edwind gets it once it has that text too. */
+async function anchorAdd(b: SyncBuffer, pos: number, label?: string | null, id?: string | null) {
+  const place = b.marker(pos, 'after'), bid = b.id;
+  await waitForQueuedEdits(b, true);
+  const args: unknown[] = [bid, place.pos]; place.release(); if (label !== undefined && label !== null) args.push(label); if (id !== undefined && id !== null) { if (args.length < 3) args.push(null); args.push(id); }
   return call({ cmd: 'anchor-add', args, buf: bid, ctx: {} }).then(r => { if (r.error) throw Object.assign(new Error(r.error.report), r.error); return r.value && (r.value as { id?: unknown }).id !== undefined ? (r.value as { id?: unknown }).id : r.value; });
 }
 function anchorRemove(buf: SyncBuffer | string, id: string) { const bid = typeof buf === 'string' ? buf : buf.id; return call({ cmd: 'anchor-remove', args: [bid, id], buf: bid, ctx: {} }).then(r => { if (r.error) throw Object.assign(new Error(r.error.report), r.error); return r.value; }); }

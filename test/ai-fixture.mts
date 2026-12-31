@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import { EditClient, makeDir, startEdwind, stopEdwind, transport } from './edit-client.mts';
 import type { EdwindChild, FakeSocket, Msg, TestDir } from './edit-client.mts';
+import { freshFrame } from './frame-runtime.mts';
 import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
 
@@ -143,6 +144,8 @@ export interface AiFixture {
   provider: Provider; dir: TestDir; child: EdwindChild; cli: EditClient; Ed: Edwin; E: Edwin; L: Edwin; sync: Edwin;
   /* Break the connection of the frame. */
   drop(): void;
+  /* Another window of the same edwind, which stop closes too. */
+  second(): Promise<{ Ed: Edwin; E: Edwin; L: Edwin; frame(source: string): any }>; // any: a Scheme value
   /* Scheme in the frame, and in edwind. */
   frame(source: string): any; // any: a Scheme value
   owner(source: string): Promise<string>;
@@ -199,9 +202,16 @@ export async function startAi({ config = {}, preload = '', init, accounts }: { c
   await Ed.whenIdle();
   const frame = (source: string) => { L.resetOps(); return L.evalText(source); };
   const plain = (v: any): any => v instanceof L.S.Sym ? v.name : v; // any: a Scheme value
+  const others: Edwin[] = [];
   let logs = 0;
   return { provider, dir, child, cli, Ed, E: Ed.E, L, sync, frame, owner, until,
     drop: () => socket!.close(),
+    async second() {
+      const { Ed, L } = freshFrame() as unknown as { Ed: Edwin; L: Edwin };
+      others.push(await Ed.bootServed({ transport: transport(dir.cfg.socket), device: 'ai-frame-2' }));
+      await Ed.whenIdle();
+      return { Ed, E: Ed.E, L, frame: source => { L.resetOps(); return L.evalText(source); } };
+    },
     send(messages, settings = "'()", tools = "'()") {
       const events: AiEvent[] = [], name = `ai-fixture-log-${++logs}`;
       L.D(name, 'event', '', ([event]: any[]) => { events.push(Object.fromEntries(L.arr(event).map((row: any) => [plain(row.car), plain(row.cdr)])) as AiEvent); return false; }); // any: Scheme values
@@ -212,7 +222,8 @@ export async function startAi({ config = {}, preload = '', init, accounts }: { c
       } };
     },
     async stop() {
-      sync.shutdown(); cli.close();
+      for (const each of [sync, ...others]) each.shutdown();
+      cli.close();
       await stopEdwind(child);
       await provider.stop();
       fs.rmSync(dir.root, { recursive: true, force: true });

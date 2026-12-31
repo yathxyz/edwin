@@ -314,6 +314,47 @@ test('a buffer saved under a name on the server keeps who said what, also while 
   assert.deepEqual(sent().messages.map((m: Msg) => [m.role, m.content.trim()]), [['user', 'First'], ['assistant', 'Half and half.'], ['user', 'Next']]);
 });
 
+test('another window of edwind knows which text of a plain buffer the model wrote', async () => {
+  const other = await ai.second(); other.frame('(set! ai-chat-system #f)');
+  const roles = () => sent().messages.map((m: Msg) => [m.role, m.content]);
+  const open = async (name: string) => {
+    const b = await other.Ed.sync.open(name);
+    other.Ed.setWindowBuffer(b); other.E.current = b; await other.Ed.whenIdle();
+    return b;
+  };
+  const ask = async (text: string) => {
+    const b = other.E.current, count = ai.provider.requests.length;
+    other.frame(`(begin (goto-char (point-max)) (insert ${JSON.stringify(text)}) (ai-chat))`);
+    await until(() => ai.provider.requests.length > count && other.frame('(ai-chat-state)').name === 'ready', 'the answer in the other window');
+    return b.text as string;
+  };
+  // The window that opens the file after the answer, and one that had it open before.
+  await show('shared-prose.md', 'First question');
+  await send();
+  await until(() => ai.E.current.meta.anchors.length === 2, 'the marks at edwind');
+  await open('shared-prose.md');
+  assert.equal(await ask('\n\nSecond question'), 'First question\n\nA reply.\n\nSecond question\n\nA reply.');
+  assert.deepEqual(roles(), [['user', 'First question'], ['assistant', 'A reply.'], ['user', 'Second question']]);
+  await until(() => ai.E.current.text === other.E.current.text && ai.E.current.meta.anchors.length === 4, 'the second answer here');
+  await send('(goto-char (point-max)) (insert "\\n\\nThird question")');
+  assert.deepEqual(roles(), [['user', 'First question'], ['assistant', 'A reply.'], ['user', 'Second question'], ['assistant', 'A reply.'], ['user', 'Third question']]);
+  // An answer that was taken back leaves nothing that counts as the model's.
+  ai.frame('(undo)');
+  await until(() => other.E.current.text.endsWith('Third question'), 'the undo');
+  await ask(' and more');
+  assert.deepEqual(roles().at(-1), ['user', 'Third question and more']);
+  // One character, and a buffer that gets its name after the answer.
+  ai.provider.reply = x => { x.text('7').end(); };
+  await show('Unnamed prose', 'How many?');
+  await send();
+  ai.frame(`(write-file ${JSON.stringify(path.join(ai.dir.dirs.notes, 'named-prose.md'))})`);
+  await until(() => ai.E.current.shared && ai.E.current.meta.anchors.length === 1, 'the marks of the saved buffer');
+  await open('named-prose.md');
+  await ask('\n\nSure?');
+  assert.deepEqual(roles(), [['user', 'How many?'], ['assistant', '7'], ['user', 'Sure?']]);
+  ai.provider.reply = reply;
+});
+
 test('a plain selection overrides the history and excludes both sides of the region', async () => {
   await show('*Selection*', 'Before Chosen After');
   assert.equal(await send('(goto-char 8) (set-mark 14)'), 'Before Chosen\n\nA reply. After');
