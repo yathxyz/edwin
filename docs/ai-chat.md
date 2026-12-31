@@ -9,8 +9,9 @@ choose in a menu or say in `init.scm`.
 `M-x ai-login`, then choose a provider: ChatGPT is the first, and all others that Pi knows are
 there. Finish in the browser, or type the key that is asked for. An account made with the
 `pi` command works at once, and so does a key in a variable such as `DEEPSEEK_API_KEY`. In a
-window of edwind it is the account of edwind that counts. Anthropic is asked only when you
-choose it: with no other account the menu says that no model is chosen, and `m` chooses one.
+window of edwind it is the account of edwind that counts. An Anthropic key in a variable is used only
+when you choose it: with no other account the menu says that no model is chosen, and `m` chooses one. A
+server in the `edit.json` of edwind is used when there is no other account, Anthropic too.
 See [providers](ai-backends.md) for more.
 
 ## Send in any buffer

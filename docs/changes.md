@@ -1,12 +1,12 @@
 # Edwin release highlights
 
-## Next
+## 0.40.0
 
 **Ask a model in any buffer**
 
 - `C-c i` sends what you selected, or the text up to the cursor, and the answer is written behind it while it comes. It works in
   `*scratch*`, in a file and in a buffer without one, without a project. The cursor stays where it is, one undo takes the answer back,
-  and what you type below goes on with the conversation. `SPC g k` stops it.
+  and what you type below goes on with the conversation. `SPC g k` stops it, and so does an undo while it is written.
 - `C-c a` or `SPC g l` opens a menu with a key for each line: model, instructions, preset, what is sent along, tools. A key changes its
   line and the menu stays; `s` sends.
 - `SPC g r` rewrites the selection. `C-c a`, then `y`, shows the change before it is made.
