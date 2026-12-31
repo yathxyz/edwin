@@ -201,6 +201,21 @@ test('auto-mode-alist in init.scm can open files in microagent-mode', async () =
   assert.deepEqual(screen(), [' Local / local-model   Ready', 'user', 'Hello']);
 });
 
+test('a separator of your own stands on lines of its own between the turns', async () => {
+  for (const [separator, between] of [['\n---\n', '\n---\n'], ['\n\n---\n\n', '\n---\n\n'], ['\n', '\n'], [' ', ' \n']]) {
+    await page();
+    ai.frame(`(setq-local ai-chat-response-separator ${JSON.stringify(separator)})`);
+    type('Hi');
+    await send();
+    const one = `<!-- ai:user -->\nHi\n<!-- ai:end -->${between}<!-- ai:assistant -->\nAnswer 1.\n<!-- ai:end -->\n`;
+    assert.equal(text(), one);
+    type('More');
+    await send();
+    assert.equal(text(), one + `<!-- ai:user -->\nMore\n<!-- ai:end -->${between}<!-- ai:assistant -->\nAnswer 2.\n<!-- ai:end -->\n`);
+    assert.deepEqual(sent(), ['Hi', 'Answer 1.', 'More']);
+  }
+});
+
 test('a comment that is unknown or broken is text that is shown, warned about and sent', async () => {
   await page();
   const wrong = '<!-- ai:shout -->\n<!-- ai:brief words=ten -->\nStill sent';
@@ -209,6 +224,7 @@ test('a comment that is unknown or broken is text that is shown, warned about an
   await send();
   assert.deepEqual(sent(), [wrong]);
   assert.match(ai.Ed.getBuffer('*Messages*').text, /Line 1: this comment is not one Edwin knows, so it counts as text\. Line 2: this comment is not one/);
+  assert.match(ai.E.echo, /Line 1: this comment is not one Edwin knows/, 'the bottom line still says so after the answer');
   assert.deepEqual(screen().slice(1, 5), ['user', '\\<!-- ai:shout -->', '\\<!-- ai:brief words=ten -->', 'Still sent'], 'in a turn it is marked as text');
 });
 

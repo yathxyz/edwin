@@ -137,7 +137,7 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
          (set! ai-chat--tokens (cons (+ (car ai-chat--tokens) (field 'input)) (+ (cdr ai-chat--tokens) (field 'output)))))
         ((stop)
          (over! (field 'reason))
-         (when (equal? (current-message) asking) (message #f))
+         (when (and (null? warnings) (equal? (current-message) asking)) (message #f))
          (case (field 'reason)
            ((error) (ai-chat--note! answer 'error (field 'message)) (respond #f))
            ((cancelled) (message "The answer was stopped") (respond 'abort))
@@ -276,11 +276,12 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
     (when (eq? (current-buffer) (ai-chat--answer-buffer answer))
       (undo-together answer (lambda () (write-response! response))))))
 ;; SEPARATOR without the line ends that stand before AT already, so that what follows begins a line. The comment that ends a
-;; turn counts as one: a microagent page shows it as an empty line.
+;; turn counts as one of two: a microagent page shows it as an empty line.
 (define (ai-chat--new-line separator at)
   (let* ((before (buffer-substring (max (point-min) (- at (string-length separator) 15)) at))
          (text (regexp-replace (regexp "\\n+$") before "")) (ends (- (string-length before) (string-length text)))
-         (have (min (string-length separator) (if (string-suffix? "<!-- ai:end -->" text) (+ ends 1) ends)))
+         (comment? (and (string-suffix? "<!-- ai:end -->" text) (string-prefix? "\n\n" separator)))
+         (have (min (string-length separator) (if comment? (+ ends 1) ends)))
          (rest (if (string-prefix? (make-string have #\newline) separator) (substring separator have) separator)))
     (if (or (> ends 0) (= at (point-min)) (string-suffix? "\n" rest)) rest (string-append rest "\n"))))
 
