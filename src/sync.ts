@@ -738,11 +738,11 @@ function keepDeleted(b: SyncBuffer, key: SharedGroup['key'], count: number) {
   const { deleted } = b.sync, before = deleted.get(key), entries = b.log.slice(Math.max(0, b.log.length - count)).filter(e => e.del);
   if (!entries.length || !before && !b.textProperties && !entries.some(Ed.hadProperties)) return;
   if (before) { for (const e of entries) before.push(e); return; }
-  deleted.set(key, entries);
-  if (deleted.size > DELETED_GROUPS) {
+  if (deleted.size > DELETED_GROUPS) {   // one more than that, for the group of KEY may delete more
     const plain = [...deleted].find(([, edits]) => !edits.some(Ed.hadProperties));   // it has nothing to give back
     deleted.delete(plain ? plain[0] : deleted.keys().next().value!);
   }
+  deleted.set(key, entries);
 }
 /* The edit of the group that deleted each text; none for a text that it deleted more than once, with other properties. */
 function deletedTexts(b: SyncBuffer, key: SharedGroup['key']) {

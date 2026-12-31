@@ -459,8 +459,9 @@ function* withoutNoops(history: EdOTBatch[], text: string, first: number, sliced
         const one = yield* gathered(batches, before, text, group!, sliced);
         if (one) {
           history.splice(i, batches.length, ...one);
-          // The text after the batches of this group that stand here is another now: more of the group may come before them.
-          after = one.slice(0, last - i + 1).reduce((t, b) => apply(t, b.ops), before);
+          // Others wrote between its batches: the text after those that stand here is another now, and more of the group
+          // may come before them.
+          if (last < backLast!) after = one.slice(0, last - i + 1).reduce((t, b) => apply(t, b.ops), before);
         }
       }
     }
