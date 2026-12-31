@@ -228,6 +228,16 @@ test('a tool round goes back to the provider as it came, with effort, through an
   assert.equal(second.input.at(-1).output, '3');
 });
 
+test('a last message larger than a pipe holds arrives whole', async t => {
+  const f = fixture(t, { openai: { type: 'api_key', key: 'sk-key-secret' } }, `
+    return [{ type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'signed'.repeat(1e6) },
+      { type: 'function_call', id: 'fc_1', call_id: 'call_x', name: 'tally', arguments: '{}' }];`);
+  const out = await worker(f.env, round(f.file, 'openai')).done;
+  assert.ok(out.endsWith('\n'), `cut off after ${out.length} characters`);
+  assert.match(out.slice(out.lastIndexOf('\n', out.length - 2)), /^\n\{"result":\{"reason":"tools"/);
+  assert.ok(out.length > 6e6);
+});
+
 test('a refused model, a refused key and a refused setting', async t => {
   const f = fixture(t, { openai: { type: 'api_key', key: 'sk-key-secret' } }, `
     if (body.temperature !== undefined) return { status: 400, text: '{"error":{"message":"Unsupported parameter: temperature. key-secret"}}' };

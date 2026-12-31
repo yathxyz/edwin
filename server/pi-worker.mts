@@ -55,6 +55,9 @@ try {
     }
     send(step.value);
   }
-  if (!closed.signal.aborted) process.exit();
+  if (!closed.signal.aborted) {
+    await new Promise(resolve => process.stdout.write('', resolve)); // An exit drops what the pipe has not taken yet.
+    process.exit();
+  }
 } catch { process.exitCode = 1; }
 finally { lines.close(); }
