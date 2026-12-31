@@ -286,7 +286,7 @@
 
 ;;;; Commands
 (define-command (agent-sessions)
-  "List every agent, those that need you first (C-c a l)."
+  "List every agent, those that need you first (C-c A l)."
   (interactive)
   (%agent-sessions-open #t)
   #f)
@@ -548,7 +548,7 @@ state, a: harness or kind, n: name, o: host. RET keeps it, ESC then shows all ag
                                       (list (caar (agent-sessions-words record)) (ag-project record) (ag-host record) (ag-harness record)))
                               " · ")))
 (define-command (agent-find)
-  "Find any agent, however deep, by words of its name, task, type, project, host or state, and open it (C-c a f)."
+  "Find any agent, however deep, by words of its name, task, type, project, host or state, and open it (C-c A f)."
   (interactive)
   (let* ((found (make-string-hash-table))
          (lst (agent-list (%agent-sessions-open #f)))

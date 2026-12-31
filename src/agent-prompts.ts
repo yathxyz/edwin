@@ -52,7 +52,7 @@ H.bufferMeta = (b, locals, ver) => {
   const stateMaps = H.stateMaps;
   H.stateMaps = b => metadata(b) ? [map, ...(stateMaps ? stateMaps(b) : [])] : stateMaps ? stateMaps(b) : [];
   // Answer requests from any buffer; no transcript needs to be selected.
-  if (steer) Ed.defineKey(L.get('global-map') as EdKeymap, Ed.kbd('C-c a !'), intern('agent-session-answer'));
+  if (steer) Ed.defineKey(L.get('global-map') as EdKeymap, Ed.kbd('C-c A !'), intern('agent-session-answer'));
 }
 
 if (steer) {

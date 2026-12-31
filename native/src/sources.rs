@@ -206,6 +206,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("evil.scm", include_str!("../../scm/evil.scm")),
     ("ai-chat-settings.scm", include_str!("../../scm/ai-chat-settings.scm")),
     ("ai-chat-conversation.scm", include_str!("../../scm/ai-chat-conversation.scm")),
+    ("ai-chat-screen.scm", include_str!("../../scm/ai-chat-screen.scm")),
     ("ai-chat-menu.scm", include_str!("../../scm/ai-chat-menu.scm")),
     ("ai-chat.scm", include_str!("../../scm/ai-chat.scm")),
     ("microagent.scm", include_str!("../../scm/microagent.scm")),

@@ -259,17 +259,17 @@ test('after edwind was away the line knows its models again', async () => {
 
 test('its parts are a list: a change is on the screen the next time it is drawn', async () => {
   await page();
-  const parts = ai.frame('microagent-header-parts');
+  const screenRows = ai.frame('ai-chat-screen');
   try {
-    ai.frame(`(set! microagent-header-parts
-      '((microagent-words "~a words") (microagent-state (ready "Your turn") (waiting "Thinking"))))
+    ai.frame(`(set! ai-chat-screen
+      '((header microagent-words "~a words") (header microagent-state (ready . "Your turn") (waiting . "Thinking"))))
       (define (microagent-words settings) (length (string-split (string-trim (buffer-string)) " ")))`);
     ai.frame('(define (microagent-words settings) (length (string-split (string-trim (buffer-string)) " ")))');
     type('one two three');
     assert.deepEqual(header(), ['3 words', 'Your turn']);
     ai.frame('(define (microagent-words settings) (car 5))');
     assert.match(screen()[0], /^ header-line-format: /);
-  } finally { ai.L.set('microagent-header-parts', parts); }
+  } finally { ai.L.set('ai-chat-screen', screenRows); }
 });
 
 test('a request that fails says so there, and the page keeps the turn as it was typed', async () => {

@@ -1,58 +1,8 @@
 ;;; ai-chat-menu.scm --- The menu of ai-chat: a key for each line, and what counts now beside it  -*- scheme -*-
 (require 'ai-chat-conversation)
+(require 'ai-chat-screen)
 
-;;;; What the menu says
-
-(defvar ai-chat-menu-entries
-  '(("Send" "s" "Send" ai-chat-menu-prompt ai-chat
-     (selection . "the selected text") (topic . "the text of this topic up to point") (text . "the text up to point")
-     (nothing . "nothing yet: type or select some text"))
-    ("Send" "k" "Stop the answer" ai-chat-state ai-chat-abort
-     (ready . "no answer is being written") (waiting . "the model has not answered yet") (writing . "the model is writing")
-     (tool . "the model is using a tool") (error . "the last request failed"))
-    ("Model" "m" "Model" model model
-     (unknown . "not known now") (none . "no account yet: i signs in") (no-account . "no account for ~a: i signs in"))
-    ("Model" "i" "Sign in to a provider" #f ai-login)
-    ("Model" "t" "Temperature" temperature temperature (#f . "the model's own"))
-    ("Model" "l" "Most tokens in an answer" max-tokens max-tokens (#f . "no limit"))
-    ("Model" "e" "Reasoning effort" effort effort (#f . "the model's own") ("low" . "low") ("medium" . "medium") ("high" . "high"))
-    ("Prompt" "d" "Instructions" system system (#f . "none"))
-    ("Prompt" "p" "Preset" preset preset (#f . "none"))
-    ("Prompt" "n" "Your turns sent" num-messages num-messages (#f . "all"))
-    ("Context" "a" "Add selection or buffer" context ai-chat-menu-add-text (() . "nothing is sent along"))
-    ("Context" "f" "Add a file" #f ai-chat-menu-add-file)
-    ("Context" "x" "Remove one" #f ai-chat-menu-remove)
-    ("Context" "w" "Send it" use-context use-context (system . "with the instructions") (user . "with your turn") (#f . "not at all"))
-    ("Tools" "u" "Use tools" use-tools use-tools (#t . "yes") (#f . "no"))
-    ("Tools" "o" "Which tools" tools tools (() . "none"))
-    ("Tools" "c" "Ask before a tool runs" confirm-tools confirm-tools
-     (auto . "if it writes or runs something") (#t . "always") (#f . "never"))
-    ("Scope" "=" "Changes count for" ai-chat-menu-scope-text ai-chat-menu-next-scope))
-  "The lines of the menu in their order, each as (GROUP KEY WORDS SHOW DO (VALUE . WORDS) ...). It is read anew each time the
-menu is drawn, so a change shows at once.
- SHOW   what stands beside the words: a setting of ai-chat-settings, a procedure (its name, or a lambda) that gives a value, or
-        #f for nothing. A value is shown in its WORDS when it has some.
- DO     what the key does. A setting is changed: to the next of its values when they are few or cannot be typed, else to the
-        one you choose or type. A procedure is called and the menu stays; a text it gives is shown. A command closes the menu
-        and runs.
-Add one with (set! ai-chat-menu-entries (append ai-chat-menu-entries '((\"Send\" \"r\" \"Rewrite the selection\" #f ai-chat-rewrite)))).")
-
-(defvar ai-chat-menu-texts
-  '((keys . "s sends, q closes")
-    (no-key . "No line has the key ~a")
-    ;; Where a value comes from, and what a change counts for.
-    (request . "this request") (buffer . "this buffer") (global . "everywhere") (comment . "a comment in the text") (topic . "this topic")
-    (from . " (~a)")
-    (kept . "It is still ~a here (set: ~a)")
-    (wrong . "~a cannot be ~a")
-    (ask . "~a: ") (number . "~a, from ~a to ~a: ") (integer . "~a, ~a or more: ") (system . "~a, a name or your own words: ")
-    (now . "in use")
-    (sign-in . "Sign in to a provider")
-    (tool . "Add or remove which tool: ") (no-tools . "There are no tools here")
-    (file . "Add which file: ") (added . "Added: ~a") (there . "It is there already: ~a")
-    (remove . "Remove which: ") (everything . "all of them") (removed . "Removed: ~a") (empty . "There is nothing to remove"))
-  "The other texts of the menu.")
-(define (ai-chat-menu--say name . parts) (apply format #f (assq-ref ai-chat-menu-texts name) parts))
+(define (ai-chat-menu--say name . parts) (apply format #f (cadr (assq name (ai-chat-screen-rows 'text))) parts))
 
 ;;;; What counts now
 
@@ -80,15 +30,11 @@ Add one with (set! ai-chat-menu-entries (append ai-chat-menu-entries '((\"Send\"
 
 ;; The model that SETTINGS ask, one of WORDS when it cannot be asked.
 (define (ai-chat-menu--model settings words)
-  (let* ((models (or ai-chat-menu--models '()))
-         (backend (or (assq-ref settings 'backend) (and (pair? models) (assq-ref (car models) 'name))))
-         (usable (find (lambda (row) (equal? (assq-ref row 'name) backend)) models))
-         (model (or (assq-ref settings 'model) (and usable (pair? (assq-ref usable 'models)) (car (assq-ref usable 'models))))))
+  (let* ((models (or ai-chat-menu--models '())) (asked (ai-chat-asked-model settings models)))
     (cond ((not ai-chat-menu--models) (assq-ref words 'unknown))
-          ((not backend) (assq-ref words 'none))
-          ((not usable) (format #f (assq-ref words 'no-account) backend))
-          (model (string-append backend " / " model))
-          (else backend))))
+          ((not (car asked)) (assq-ref words 'none))
+          ((not (any (lambda (row) (equal? (assq-ref row 'name) (car asked))) models)) (format #f (assq-ref words 'no-account) (car asked)))
+          (else (ai-chat-model-label asked)))))
 
 ;; What stands beside the words of ENTRY.
 (define (ai-chat-menu--value entry settings)
@@ -104,7 +50,7 @@ Add one with (set! ai-chat-menu-entries (append ai-chat-menu-entries '((\"Send\"
 
 (define (ai-chat-menu--draw columns)
   (let* ((conversation (ai-chat-conversation)) (settings (ai-chat-effective-settings '() conversation))
-         (entries ai-chat-menu-entries))
+         (entries (ai-chat-screen-rows 'menu)))
     (define (width column) (+ 2 (apply max (map (lambda (entry) (string-length (column entry))) entries))))
     (define widths (map width (list car cadr caddr)))
     (define (from entry)
@@ -177,8 +123,8 @@ comment for example, give a text that says so."
   (let* ((now (ai-chat-menu--model settings '((none . "") (no-account . ""))))
          (rows (append-map (lambda (backend)
                              (map (lambda (model)
-                                    (let ((words (string-append (assq-ref backend 'name) " / " model)))
-                                      (list words (cons (assq-ref backend 'name) model) (if (equal? words now) (ai-chat-menu--say 'now) ""))))
+                                    (let* ((one (cons (assq-ref backend 'name) model)) (words (ai-chat-model-label one)))
+                                      (list words one (if (equal? words now) (ai-chat-menu--say 'now) ""))))
                                   (assq-ref backend 'models)))
                            ai-chat-menu--models))
          (choice (ai-chat-menu--choose (ai-chat-menu--say 'ask label) (append rows (list (list (ai-chat-menu--say 'sign-in) 'ai-login ""))))))
@@ -227,7 +173,7 @@ comment for example, give a text that says so."
 
 (define-command (ai-chat-menu)
   "Choose how to ask the model, and ask. Each line has a key, and beside it what counts now. A key changes that and the menu
-stays, s sends, q or C-g closes it. The lines are in ai-chat-menu-entries."
+stays, s sends, q or C-g closes it. The lines are in ai-chat-screen."
   (interactive)
   (define trouble
     (guard (e (#t (set! ai-chat-menu--models #f) (error-message e)))
@@ -236,7 +182,7 @@ stays, s sends, q or C-g closes it. The lines are in ai-chat-menu-entries."
   (define (ask-keys ask)
     (let loop ((note trouble))
       (let* ((keys (ai-chat-menu--say 'keys)) (key (ask (if (string? note) (string-append note "   (" keys ")") keys)))
-             (entry (find (lambda (entry) (equal? (cadr entry) key)) ai-chat-menu-entries)))
+             (entry (find (lambda (entry) (equal? (cadr entry) key)) (ai-chat-screen-rows 'menu))))
         (cond ((equal? key "C-g") #f)
               (entry (let* ((done (catch-quit (lambda () (guard (e (#t (error-message e))) (ai-chat-menu--do entry))))) (result (and done (car done))))
                        (if (and (symbol? result) (commandp result)) result (loop result))))

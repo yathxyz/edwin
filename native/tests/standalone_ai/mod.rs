@@ -376,7 +376,7 @@ fn standalone_ai_menu_shows_and_changes_what_is_sent() {
     let provider = Provider::start("standalone-ai-menu", false);
     provider.init(&r#"
 (ai-make-backend "Mine" 'openai-chat :url "@origin@" :key (credential "fake-model-key") :models '("fixture-chat" "fixture-large"))
-(set! ai-chat-menu-entries (append ai-chat-menu-entries '(("Send" "y" "My line" #f (lambda () "My line was pressed")))))
+(set! ai-chat-screen (append ai-chat-screen '((menu "Send" "y" "My line" #f (lambda () "My line was pressed")))))
 "#.replace("@origin@", provider.origin.trim()));
     let mut t = provider.editor(&["-nw"]);
     let sent = |number: usize| {

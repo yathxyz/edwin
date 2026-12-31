@@ -39,6 +39,13 @@ async function send() {
   await gives(() => write('(ai-chat-state)'), 'ready', 'the answer is there');
   assert.equal(ai.provider.requests.length, count + 1);
 }
+/* Type FORM at M-:, which in an attached window is evaluated in edwind. */
+async function evaluate(form: string) {
+  ai.Ed.feedKey('M-:'); await asks('Eval: ');
+  for (const c of form) ai.Ed.feedKey(c === ' ' ? 'SPC' : c);
+  ai.Ed.feedKey('RET');
+  await ai.Ed.whenIdle();
+}
 let n = 0;
 async function show(text: string, mode = 'text-mode'): Promise<Edwin> {
   const b = ai.Ed.getBufferCreate(`b${++n}`);
@@ -56,7 +63,7 @@ const plain = `(begin (set! ai-chat-menu-scope 'global)
 before(async () => {
   ai = await startAi({ init: `
     (ai-chat-make-preset 'prose :description "For stories" :temperature 1 :system "Write well")
-    (set! ai-chat-menu-entries (append ai-chat-menu-entries '(("Tools" "v" "Write while it comes" stream stream (#t . "yes") (#f . "no")))))` });
+    (set! ai-chat-screen (append ai-chat-screen '((menu "Tools" "v" "Write while it comes" stream stream (#t . "yes") (#f . "no")))))` });
   ai.provider.reply = x => { x.text('A reply.').end(); };
   await ai.owner(`(begin (set! ai-chat-backend "Local")
     (ai-make-backend "Other" 'openai-chat :url "${ai.provider.origin}/openai" :models '("other-one" "other-two"))
@@ -325,17 +332,16 @@ test('the lines are a list: init.scm adds one, and one changed while the menu is
   assert.equal(write('ai-chat-stream'), '#f', 'the line that init.scm added sets it');
   press('v'); await shows('Write while it comes', 'yes');
   ai.frame(`(begin (define menu-pressed 0)
-    (set! ai-chat-menu-entries
-      (append '(("Mine" "z" "Count" (lambda () menu-pressed) (lambda () (set! menu-pressed (+ menu-pressed 1)) "One more")) ("Mine" "Z" "Fails" no-such-name no-such-name)
-                ("Mine" "g" "Go" #f forward-word))
-              (map (lambda (entry) (if (equal? (cadr entry) "t") (append (list (car entry) "T" "Warmth") (cdddr entry)) entry)) ai-chat-menu-entries))))`);
+    (set! ai-chat-screen
+      (append '((menu "Mine" "z" "Count" (lambda () menu-pressed) (lambda () (set! menu-pressed (+ menu-pressed 1)) "One more")) (menu "Mine" "Z" "Fails" no-such-name no-such-name)
+                (menu "Mine" "g" "Go" #f forward-word))
+              (map (lambda (row) (if (equal? (list-head row 3) '(menu "Model" "t")) (append '(menu "Model" "T" "Warmth") (list-tail row 4)) row)) ai-chat-screen))))`);
   press('=');
   await shows('Warmth', "the model's own"); await shows('Temperature', undefined);
   await gives(() => /Unbound variable/.test(beside('Fails') ?? ''), true);
   press('z'); await says('One more   (s sends, q closes)'); await shows('Count', '1');
   await close();
-  // As M-: does in an attached window.
-  await ai.owner("(set! ai-chat-menu-entries (append ai-chat-menu-entries '((\"Send\" \"y\" \"Rewrite\" #f ai-chat-rewrite))))");
+  await evaluate(`(set! ai-chat-screen (append ai-chat-screen '((menu "Send" "y" "Rewrite" #f ai-chat-rewrite))))`);
   await menu();
   await shows('Rewrite', '');
   await close();

@@ -6,27 +6,11 @@
 
 ;;;; The line above the text
 
-(defvar microagent-header-parts
-  '((microagent-model "~a")
-    (microagent-state (no-account "No account for a model: M-x ai-login")
-                      (ready "Ready") (waiting "Waiting for the model") (writing "Writing") (tool "Using a tool") (error "Error"))
-    (microagent-preset "Preset: ~a")
-    (microagent-context "Context: ~a")
-    (microagent-tools "Tools: ~a")
-    (microagent-answer-tokens "Answer: ~a tokens")
-    (microagent-session-tokens "Session: ~a tokens"))
-  "What the line above a microagent page shows, in this order, as (PROCEDURE TEXT). PROCEDURE gets the settings of the next
-turn, an alist, and gives a value, which stands for ~a in TEXT. #f leaves the part out. (PROCEDURE (VALUE TEXT) ...) has a text
-for each value.")
-
 (define (microagent-model settings)
   "The provider and the model of the next turn, or of the answer that comes now."
-  (let* ((now (if (memq (ai-chat-state) '(waiting writing tool)) (ai-chat-info) '()))
-         (known (or (ai-known-models) '()))
-         (backend (or (assq-ref now 'backend) (assq-ref settings 'backend) (and (pair? known) (assq-ref (car known) 'name))))
-         (models (assq-ref (or (find (lambda (row) (equal? (assq-ref row 'name) backend)) known) '()) 'models '()))
-         (model (or (assq-ref now 'model) (assq-ref settings 'model) (and (pair? models) (car models)))))
-    (and backend (if model (string-append backend " / " model) backend))))
+  (let ((asked (ai-chat-asked-model (append (if (memq (ai-chat-state) '(waiting writing tool)) (filter cdr (ai-chat-info)) '()) settings)
+                                    (or (ai-known-models) '()))))
+    (and (car asked) (ai-chat-model-label asked))))
 (define (microagent-state settings)
   "What ai-chat-state gives, or no-account when there is no model to ask."
   (if (null? (ai-known-models)) 'no-account (ai-chat-state)))
@@ -48,14 +32,14 @@ for each value.")
   (microagent--sum (car (ai-chat-tokens)) (cdr (ai-chat-tokens))))
 
 (define (microagent-header-line)
-  "The line above a microagent page, made of microagent-header-parts."
+  "The line above a microagent page, made of the header rows of ai-chat-screen."
   (let ((settings (ai-chat-effective-settings '() microagent--comments)))
     (string-join
      (filter-map (lambda (part)
                    (let* ((value ((eval (car part)) settings))
-                          (text (and value (if (string? (cadr part)) (cadr part) (cadr (or (assoc value (cdr part)) '(#f #f)))))))
+                          (text (and value (if (string? (cadr part)) (cadr part) (assoc-ref (cdr part) value)))))
                      (and text (format #f text value))))
-                 microagent-header-parts)
+                 (ai-chat-screen-rows 'header))
      "   ")))
 
 ;; The settings that comments give the next turn, as in ai-chat-conversation. A long page takes a while to read, so that is

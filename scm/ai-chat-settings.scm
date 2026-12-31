@@ -76,10 +76,6 @@ or #f), string, (number LOW HIGH), (integer LOW), (choice VALUE ...), functions,
 (define (ai-chat-setting-kind name)
   "The kind of value the setting NAME has. See ai-chat-settings."
   (cadr (ai-chat--setting-row name)))
-(define (ai-chat-setting-variable name)
-  "The variable of the setting NAME."
-  (ai-chat--setting-row name)
-  (symbol-append 'ai-chat- name))
 
 ;;;; One setting at a time
 
@@ -113,13 +109,10 @@ or #f), string, (number LOW HIGH), (integer LOW), (choice VALUE ...), functions,
     ((buffer) (%set-local! (ai-chat--variable name) value))
     (else (set-default (ai-chat--variable name) value))))
 
-(define (ai-chat-setting-scope name)
-  "Where the current buffer has the value of the setting NAME from: request, buffer or global."
-  (ai-chat--setting-row name)
-  (find (lambda (scope) (ai-chat--get name scope)) '(request buffer global)))
 (define (ai-chat-setting name)
   "The value of the setting NAME for the next request from the current buffer, comments in its text aside."
-  (car (ai-chat--get name (ai-chat-setting-scope name))))
+  (ai-chat--setting-row name)
+  (car (any (lambda (scope) (ai-chat--get name scope)) '(request buffer global))))
 (define (ai-chat-set-setting! name value scope)
   "Give the setting NAME a VALUE for the next request from this buffer, for this buffer, or for all of them. SCOPE is
 request, buffer or global."

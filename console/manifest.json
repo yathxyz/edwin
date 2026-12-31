@@ -109,6 +109,7 @@
   "scm/brain.scm",
   "scm/ai-chat-settings.scm",
   "scm/ai-chat-conversation.scm",
+  "scm/ai-chat-screen.scm",
   "scm/ai-chat-menu.scm",
   "scm/ai-chat.scm",
   "scm/microagent.scm",

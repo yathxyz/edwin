@@ -7,7 +7,7 @@ helpers at any depth. It reads their history as a tree and writes to them. The w
 
 ## The list
 
-`M-x agent-sessions` (`C-c a l`) lists the agents. The line at the top counts those that need you, those finished for you to
+`M-x agent-sessions` (`C-c A l`) lists the agents. The line at the top counts those that need you, those finished for you to
 read and those that work. Each agent is one line: a sign, its number in Workbench, its title, how it stands and what matters now
 (the question it asks, what it runs, or the first words of what it made), and for how long. From 110 columns on the harness
 is there too, and the host where it is not the usual one.
@@ -46,10 +46,10 @@ In a filter `s:needs` looks only at the state, `a:codex` at the harness or kind,
 
 The small window shows the whole title, folder, harness and host, then the whole question and how long it waits, what the
 agent does now, or its last answer; then what became of your last message, or why no message can reach it. Permission requests are not
-answered from the list: `C-c a !` answers those of sessions the hub runs, and any other is answered where the agent runs.
+answered from the list: `C-c A !` answers those of sessions the hub runs, and any other is answered where the agent runs.
 `M-x agent-session-remove` ends and forgets a session the hub runs.
 
-`M-x agent-find` (`C-c a f`) finds an agent the same way from anywhere and opens it. Running ones come first.
+`M-x agent-find` (`C-c A f`) finds an agent the same way from anywhere and opens it. Running ones come first.
 
 ### A new agent
 
@@ -191,7 +191,7 @@ it is what came before the prompt. `F` there, or straight from the tree, writes 
 keeps just that, in a window titled `Fork after: ...` with what was said or done last before it; your own prompt is the
 draft. While that window is open, a line in the tree shows where the new session starts. Files are not put back, and the new
 session asks before it acts, whatever the first one was allowed. Sending the prompt opens the new session's history; what
-it asks `C-c a !` answers. When no session can start from an entry, both say why. After a lost answer
+it asks `C-c A !` answers. When no session can start from an entry, both say why. After a lost answer
 send the same words again: until Edwin, or the daemon it is attached to, ends, that does not start a second session.
 
 ## Messages

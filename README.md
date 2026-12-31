@@ -692,7 +692,7 @@ edit.sock client.
   so keep `steer` off unless the hub is known to enforce them.
   If the hub refuses a guarded action, Edwin does not retry without the guard.
   Revive is refused: the hub's revive route cannot be bound to a session incarnation.
-  `C-c C-c` then sends a draft and `C-c a !` answers permissions/elicitations. Resource attachments,
+  `C-c C-c` then sends a draft and `C-c A !` answers permissions/elicitations. Resource attachments,
   named reuse and several destinations are `agent-prompt-*` commands. Drafts live under stateDir/agent-prompts.
   Only configured prompt-store writers take the exclusive lock. Without `agentHub`, startup, recovery
   and live export use the ordinary editor paths; nothing reserves `stateDir/agent-prompts/`.

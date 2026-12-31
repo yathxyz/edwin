@@ -386,5 +386,15 @@ this buffer, by the topic, and for all buffers. CONVERSATION is what ai-chat-con
   (let ((conversation (or conversation (ai-chat-conversation given))))
     (ai-chat--merge (map cdr (ai-chat--layers given conversation)))))
 
+(define (ai-chat-asked-model settings models)
+  "The provider and the model that SETTINGS ask, as a pair. Where they name none it is the first of MODELS, a list as ai-models
+gives it, and #f when that is empty."
+  (let* ((backend (or (assq-ref settings 'backend) (and (pair? models) (assq-ref (car models) 'name))))
+         (row (find (lambda (row) (equal? (assq-ref row 'name) backend)) models)) (offered (if row (assq-ref row 'models) '())))
+    (cons backend (or (assq-ref settings 'model) (and (pair? offered) (car offered))))))
+(define (ai-chat-model-label asked)
+  "The words for ASKED, a provider and a model as a pair."
+  (if (cdr asked) (string-append (car asked) " / " (cdr asked)) (car asked)))
+
 (provide 'ai-chat-conversation)
 ;;; ai-chat-conversation.scm ends here

@@ -52,7 +52,7 @@ test('a setting is for one request, one buffer or all, and the nearest one count
   await show('Ask');
   ai.frame("(begin (setq-local ai-chat-backend \"Other\") (setq-local ai-chat-model \"other-two\") (set! ai-chat-temperature 0.5))");
   ai.frame("(ai-chat-set-setting! 'temperature 0.25 'request)");
-  assert.equal(write("(map ai-chat-setting-scope '(model temperature stream))"), '(buffer request global)');
+  assert.equal(write("(map ai-chat-setting-source '(model temperature stream))"), '(buffer request global)');
   await send();
   assert.deepEqual([sent().model, sent().temperature], ['other-two', 0.25]);
   await show('Ask');

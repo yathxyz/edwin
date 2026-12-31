@@ -241,8 +241,8 @@ test('feature activation: no agentHub leaves the agent UI and key bindings absen
   assert.deepEqual(L.commandNames().filter((name: string) => agentName.test(name)), []);
   assert.deepEqual(L.variableNames().filter((name: string) => agentName.test(name) && name.endsWith('-map')), []);
   assert.deepEqual([...E.aux.keys()].filter((name: string) => agentName.test(name)), []);
-  assert.equal(L.evalText('(lookup-key global-map "C-c a !")'), false);
-  assert.equal(L.evalText('(lookup-key global-map "C-c a p")'), false);
+  assert.equal(L.evalText('(lookup-key global-map "C-c A !")'), false);
+  assert.equal(L.evalText('(lookup-key global-map "C-c A p")'), false);
 });
 
 test('served replica receives encoding metadata and dispatches the file coding commands', async t => {
@@ -612,8 +612,8 @@ test('served boot binds the palette without enabling Agent Hub commands or keys'
   for (const name of ['agent-sessions', 'agent-prompt-compose', 'agent-session-answer']) {
     assert.equal(L.isCommand(L.intern(name)), false, name);
   }
-  assert.equal(Ed.lookupKey('C-c a p', E.win), undefined);
-  assert.equal(Ed.lookupKey('C-c a !', E.win), undefined);
+  assert.equal(Ed.lookupKey('C-c A p', E.win), undefined);
+  assert.equal(Ed.lookupKey('C-c A !', E.win), undefined);
 });
 
 test('served M-x and buffer completion reuse a narrowed read-only replica', async () => {
