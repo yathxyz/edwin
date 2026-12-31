@@ -82,6 +82,7 @@ def main():
     parser.add_argument(
         "--gate-chat", action="store_true", help="wait for HOME/chat-continue between chat chunks"
     )
+    parser.add_argument("--no-key", action="store_true", help="answer chat requests without a key")
     opts = parser.parse_args()
     home = opts.home.resolve()
     gate = home / "chat-continue" if opts.gate_chat else None
@@ -158,7 +159,7 @@ def main():
             if self.path not in ("/v1/chat/completions", "/infill"):
                 self.send_error(404)
                 return
-            if self.path == "/v1/chat/completions" and self.headers.get("Authorization") != "Bearer " + credential:
+            if self.path == "/v1/chat/completions" and not opts.no_key and self.headers.get("Authorization") != "Bearer " + credential:
                 self.send_error(401, "Missing fixture authorization")
                 return
             self.connection.settimeout(10)

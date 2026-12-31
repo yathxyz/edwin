@@ -224,7 +224,7 @@ lib.mapAttrs (name: check:
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
     export EDWIN_WEB=${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web}
-    node --test ${edwin}/edwin/test/console-touch.test.mts
+    node --test ${edwin}/edwin/test/console-touch.test.mts ${edwin}/edwin/test/ai-chat-menu-browser.test.mts
     export EDWIN_WEB_RED=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount = "/teams/red/"; })}
     export EDWIN_WEB_BLUE=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount = "/teams/blue/"; })}
     export EDWIN_WEB_RELATIVE=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount.pageDir = "edwin/"; })}
@@ -940,7 +940,7 @@ lib.mapAttrs (name: check:
     touch $out
   '';
 
-  edit-agent = suite "agent" [ "ai-send.test.mts" "ai-init.test.mts" "ai-chat.test.mts" "ai-chat-settings.test.mts" "microagent.test.mts" "pi-provider.test.mts" "pi-accounts.test.mts" ];
+  edit-agent = suite "agent" [ "ai-send.test.mts" "ai-init.test.mts" "ai-chat.test.mts" "ai-chat-settings.test.mts" "ai-chat-menu.test.mts" "microagent.test.mts" "pi-provider.test.mts" "pi-accounts.test.mts" ];
   edit-ai-completion = suite "ai-completion" [ "ai-completion.test.mts" ];
 
   # edwin --daemon from the package (test/daemon.test.mts): a start returns once the socket answers, two starts at

@@ -8,7 +8,7 @@ an answer back whole, unless you typed while it came.
 | Action | Keys | Command |
 | --- | --- | --- |
 | Send | `C-c i`, in Markdown also `C-c RET`, in Normal and Visual state `SPC g j` | `ai-chat` |
-| Choose first how to ask | `C-c a` or `SPC g l`; `C-u` before Send where `C-u` is Emacs' own | `ai-chat-menu` |
+| Choose first how to ask | `SPC g l`; `C-u` before Send where `C-u` is Emacs' own | `ai-chat-menu` |
 | Stop | `SPC g k`, in Markdown also `C-c C-k` | `ai-chat-abort` |
 | Rewrite the selection | `SPC g r` | `ai-chat-rewrite`, then `ai-review-rewrite` |
 | Send a buffer, region or file along | | `ai-chat-add-context` |
@@ -22,6 +22,41 @@ says who gets the text; when that fails, it says why. See
 
 `ai-chat-rewrite` asks how to change the selection. When the new text is ready,
 `ai-review-rewrite` shows both. `yes` puts it in place, anything else keeps the old.
+
+## The menu
+
+`SPC g l` shows below the text what the next request takes, a line for each key. `C-c a`
+does the same on the web and in a window of edwind; in an Edwin of its own the keys for
+agents begin with it.
+
+| Group | Keys |
+| --- | --- |
+| Send | `s` sends, `k` stops the answer |
+| Model | `m` provider and model, `i` sign in, `t` temperature, `l` most tokens in an answer, `e` reasoning effort |
+| Prompt | `d` instructions, by name or in your own words, `p` preset, `n` how many of your turns are sent |
+| Context | `a` add the selection or this buffer, `f` add a file, `x` remove one, `w` how it is sent |
+| Tools | `u` use them or not, `o` which, `c` when to ask before one runs |
+| Scope | `=` what a change counts for: this request, this buffer or everywhere |
+
+A key changes the value and the menu stays. `s` sends, `q` or `C-g` closes it, and
+`C-g` in a question goes back to it. Behind a value stands where it comes from, unless
+it counts everywhere. When a comment in the text or a topic counts more than your
+change, the last line says so. An answer that is coming is written on when the menu
+closes.
+
+The lines are the list `ai-chat-menu-entries`, each `(GROUP KEY WORDS SHOW DO
+(VALUE . WORDS) ...)`. `SHOW` is what stands beside the words: a setting, a procedure
+(its name or a `lambda`) that gives a value, or `#f`. `DO` is what the key does: a
+setting is changed, a procedure is called, and a command closes the menu and runs. The
+pairs say values in words. Other texts of the menu are in `ai-chat-menu-texts`. A
+change shows the next time the menu is drawn:
+
+```scheme
+(set! ai-chat-menu-entries
+  (append ai-chat-menu-entries
+          '(("Send" "r" "Rewrite the selection" #f ai-chat-rewrite)
+            ("Tools" "v" "Write while it comes" stream stream (#t . "yes") (#f . "no")))))
+```
 
 ## Settings
 

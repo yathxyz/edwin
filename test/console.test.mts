@@ -192,7 +192,6 @@ test('SPC g r proposes a rewrite of the selection, which is applied only after i
 });
 
 test('Microagent opens an empty Markdown buffer, and the menu sends what stands there as marked turns', async () => {
-  const read = Ed.readMini;
   await keys('SPC g a');
   const b = E.current;
   assert.equal(b.name, '*Microagent*');
@@ -201,15 +200,14 @@ test('Microagent opens an empty Markdown buffer, and the menu sends what stands 
   assert.ok(!b.file && !b.shared);
   assert.equal(b.text, '');
   await keys('# # SPC C o n t e x t RET M a r a RET RET T e s t ESC');
-  Ed.readMini = async (prompt: string) => { assert.equal(prompt, 'AI chat: '); return 'Send'; };
   const first = '<!-- ai:user -->\n## Context\nMara\n\nTest\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nHello\n<!-- ai:end -->\n';
-  try {
-    await keys('SPC g l');
-    await until(() => b.text === first, 'the answer after Send in the menu');
-    await replied();
-    assert.match(messages(), /Asking anthropic · tier-default at /);
-    assert.deepEqual(lastModelMessages, [{ role: 'user', content: '## Context\nMara\n\nTest' }], 'a heading he wrote is text');
-  } finally { Ed.readMini = read; }
+  for (const k of ['SPC', 'g', 'l']) Ed.feedKey(k);
+  await until(() => E.prompt === 's sends, q closes', 'the menu');
+  await keys('s');
+  await until(() => b.text === first, 'the answer after Send in the menu');
+  await replied();
+  assert.match(messages(), /Asking anthropic · tier-default at /);
+  assert.deepEqual(lastModelMessages, [{ role: 'user', content: '## Context\nMara\n\nTest' }], 'a heading he wrote is text');
   await keys('SPC g a');
   assert.equal(E.current, b);
   await keys('M o r e C-c RET');

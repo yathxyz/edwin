@@ -1,4 +1,4 @@
-use super::{contains, read, workdir, Pty};
+use super::{client, contains, have_node, read, workdir, EdwindUp, Pty};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -24,6 +24,10 @@ struct Provider {
 
 impl Provider {
     fn start(name: &str, gate_chat: bool) -> Self {
+        Self::start_with(name, if gate_chat { &["--gate-chat"] } else { &[] })
+    }
+
+    fn start_with(name: &str, options: &[&str]) -> Self {
         let home = workdir(name);
         let mut command = Command::new("python3");
         command
@@ -32,10 +36,8 @@ impl Provider {
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-ai-provider.py"),
             ])
             .arg(&home)
+            .args(options)
             .stdout(Stdio::piped());
-        if gate_chat {
-            command.arg("--gate-chat");
-        }
         let mut fixture = Self {
             home,
             child: command.spawn().unwrap(),
@@ -219,6 +221,9 @@ esac
     t.wait_until("browser handed a Pi authorization URL", |_| home.join("browser").exists().then_some(()));
     t.keys_until("\x1bxai-chat-abort\r", b"Sign-in cancelled");
     assert!(!home.join(".pi/agent/auth.json").exists());
+    t.esc().keys_until(" gl", b"no account yet: i signs in");
+    t.keys_until("i", b"Sign in to:");
+    t.keys_until("\x07", b"Quit");
     t.esc().keys(":qa!\r");
     assert_eq!(t.exit(), 0);
 }
@@ -364,6 +369,74 @@ fn standalone_ai_answer_in_code_is_one_undo_step_and_point_stays() {
 }
 
 /// Everything about a request is said in init.scm: settings, presets, hooks and a command of one's own.
+/// The menu by its keys in an 80x24 terminal: a model, a value for one request and one for all, a line of init.scm, C-g in a
+/// question, Send, and the same menu on the Microagent page.
+#[test]
+fn standalone_ai_menu_shows_and_changes_what_is_sent() {
+    let provider = Provider::start("standalone-ai-menu", false);
+    provider.init(&r#"
+(ai-make-backend "Mine" 'openai-chat :url "@origin@" :key (credential "fake-model-key") :models '("fixture-chat" "fixture-large"))
+(set! ai-chat-menu-entries (append ai-chat-menu-entries '(("Send" "y" "My line" #f (lambda () "My line was pressed")))))
+"#.replace("@origin@", provider.origin.trim()));
+    let mut t = provider.editor(&["-nw"]);
+    let sent = |number: usize| {
+        let requests = provider.requests();
+        assert_eq!(requests.len(), number);
+        let body = &requests[number - 1]["body"];
+        (body["model"].clone(), body["temperature"].clone(), body["messages"].as_array().unwrap().last().unwrap()["content"].clone())
+    };
+    t.ready().keys("iAsk here").esc().keys_until(" gl", b"s sends, q closes");
+    for words in ["Stop the answer", "My line", "Sign in to a provider", "Changes count for", "everywhere"] {
+        t.wait_for(0, words.as_bytes());
+    }
+    t.keys_until("y", b"My line was pressed");
+    t.keys_until("m", b"Mine / fixture-large");
+    t.keys_until("Mine / fixture-large\r", b"s sends, q closes");
+    t.keys_until("t", b"Temperature, from 0 to 2");
+    t.keys_until("0.5\r", b"s sends, q closes");
+    t.keys_until("=", b"this request");
+    t.keys_until("t", b"Temperature, from 0 to 2");
+    t.keys_until("\x07", b"s sends, q closes");
+    t.keys_until("t", b"Temperature, from 0 to 2");
+    t.keys_until("0.25\r", b"(this request)");
+    t.keys_until("s", b"chat-tail-marker");
+    assert_eq!(sent(1), (json!("fixture-large"), json!(0.25), json!("Ask here")));
+
+    t.esc().keys_until(" ga", b"*Microagent*");
+    t.keys("Page").esc().keys_until(" gl", b"s sends, q closes");
+    t.keys_until("s", b"chat-tail-marker");
+    assert_eq!(sent(2), (json!("fixture-large"), json!(0.5), json!("Page")));
+    t.esc().keys_until(" gl", b"s sends, q closes");
+    t.keys("q:qa!\r");
+    assert_eq!(t.exit(), 0);
+}
+
+/// The same menu in a terminal attached to edwind, which asks the model there.
+#[test]
+fn attached_ai_menu_shows_and_changes_what_is_sent() {
+    if !have_node() {
+        return;
+    }
+    let provider = Provider::start_with("attached-ai-menu", &["--no-key"]);
+    let up = EdwindUp::start_with_init(Some(&r#"
+(ai-make-backend "Mine" 'openai-chat :url "@origin@" :models '("fixture-chat" "fixture-large"))
+(set! ai-chat-backend "Mine")
+"#.replace("@origin@", provider.origin.trim())));
+    let d = workdir("attached-ai-menu-client");
+    let mut t = Pty::spawn_program(&d, &client(&d), &["--socket", &up.socket, "-nw", "ask.txt"], &[]);
+    t.ready().keys("iAsk here").esc().keys_until(" gl", b"s sends, q closes");
+    t.wait_for(0, b"Mine / fixture-chat");
+    t.keys_until("q\x03a", b"s sends, q closes");
+    t.keys_until("t", b"Temperature, from 0 to 2");
+    t.keys_until("0.5\r", b"s sends, q closes");
+    t.keys_until("s", b"chat-tail-marker");
+    let requests = provider.requests();
+    assert_eq!((requests.len(), &requests[0]["body"]["temperature"]), (1, &json!(0.5)));
+    t.keys(":q!\r");
+    assert_eq!(t.exit(), 0);
+    up.finish();
+}
+
 #[test]
 fn standalone_ai_init_file_says_how_to_ask() {
     let provider = Provider::start("standalone-ai-settings", false);

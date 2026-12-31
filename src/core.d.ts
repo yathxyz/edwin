@@ -1145,6 +1145,7 @@ interface EdMetrics {
   ch0: number;
   cw: number;
   ch: number;
+  padT: number;
   [field: string]: unknown;
 }
 
@@ -2231,6 +2232,8 @@ interface EdApi {
   setWindowPreview(window: EdWindow | null): void;
   selectWindow(w: EdWindow, keepPoint?: boolean): void;
   splitWindow(w: EdWindow | null, dir: string, size?: number): EdWindow;
+  openBottomWindow(b: EdBuffer): EdWindow;
+  closeBottomWindow(w: EdWindow): void;
   exchangeWindows(a: EdWindow, b: EdWindow): void;
   moveWindowToEdge(w: EdWindow, dir: 'h' | 'v', first: boolean): void;
   deleteWindow(w: EdWindow, checkpoint?: boolean): void;
@@ -3190,6 +3193,7 @@ interface EdDisplayApi {
   windowRects(): EdWindowRect[];
   fits(tree: EdPaneTree, cols: number, rows: number): boolean;
   resizeWindow(w: EdWindow, cols: number, rows: number, repeat?: boolean): void;
+  fitWindow(w: EdWindow): void;
   balanceWindows(): void;
   frameModel(f: EdFrame): EdDisplayModel;
   posAt(f: EdFrame, x: number, y: number): EdDisplayHit;
