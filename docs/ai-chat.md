@@ -26,7 +26,8 @@ See [providers](ai-backends.md) for more.
 
 What you selected is sent, or else the text up to the cursor. In the middle of a word the
 whole word goes. Nothing else of the buffer goes, and the bottom line says to whom. It needs no file and
-no project.
+no project. The text of a buffer you send from or add yourself is sent also when a rule keeps
+its [file here](ai-backends.md#files-that-stay-here).
 
 The cursor stays where it is. To go on, type below the answer and send again: the model
 gets its own answers as its own. One undo takes a whole answer back, unless you typed while
@@ -61,6 +62,8 @@ Who left?
 Mara.
 <!-- ai:end -->
 ```
+
+The whole of such a turn is sent, wherever the cursor is in it.
 
 A tool the model used stands there too, with what it gave. The page shows of a comment only
 a dimmed word or two, such as `user` or `used count_words`. With the cursor on it you see all
