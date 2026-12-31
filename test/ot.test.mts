@@ -277,7 +277,7 @@ test('A’s undo removes only text that A wrote, whatever other writers undo or 
       const ops = OT.toOps(OT.undoOps({ cid: 'A', g }, hist.slice(first), text).op, text);
       for (const [, del, ins] of ops) assert.match(del + '|' + ins, /^A*\|$/, `seed ${seed}`);
     }
-  }), { ...params, examples: [] });
+  }), { ...params, examples: [[651956878]] });
 });
 test('batches that falsely claim to undo another are read once, not once for each of the others', () => {
   const hist: UndoBatch[] = [{ ver: 1, ops: [[0, '', 'X']], cid: 'A', undo: { g: 1 } }, { ver: 2, ops: [[1, '', 'Y']], cid: 'B', undo: { g: 1 } }];
