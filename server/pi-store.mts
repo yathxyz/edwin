@@ -3,13 +3,13 @@
 // (proper-lockfile: mkdir auth.json.lock, kept alive by its mtime, abandoned after 30 s without one).
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { defaultProviderAuthContext } from '@earendil-works/pi-ai';
 import type { AuthContext, Credential, CredentialStore } from '@earendil-works/pi-ai';
 import { builtinModels } from '@earendil-works/pi-ai/providers/all';
 
-const LOCK_STALE_MS = 30_000, LOCK_ALIVE_MS = 3000, MAX_BYTES = 1024 * 1024;
+const LOCK_STALE_MS = 30_000, LOCK_ALIVE_MS = 3000, LOCK_SETTLE_MS = 1000, MAX_BYTES = 1024 * 1024;
 type Entries = Record<string, Credential>;
 
 /** Its message is written here, names no secret, and may be shown. */
@@ -40,8 +40,8 @@ function writeEntries(file: string, entries: Entries) {
   } finally { fs.rmSync(temp, { force: true }); }
 }
 
-/** Runs FN with the lock. It gets a check that throws once another process has taken the lock over. */
-async function locked<T>(file: string, signal: AbortSignal | undefined, fn: (check: () => void) => Promise<T>): Promise<T> {
+/** Runs FN with the lock. It gets a test of whether this is still the holder: after 30 s asleep another program may be. */
+async function locked<T>(file: string, signal: AbortSignal | undefined, fn: (owned: () => boolean) => Promise<T>): Promise<T> {
   const dir = path.dirname(file), lock = file + '.lock', deadline = Date.now() + LOCK_STALE_MS;
   const make = (name: string, options?: fs.MakeDirectoryOptions) => {
     try { fs.mkdirSync(name, options); }
@@ -53,25 +53,34 @@ async function locked<T>(file: string, signal: AbortSignal | undefined, fn: (che
   make(dir, { recursive: true, mode: 0o700 });
   const stat = fs.lstatSync(dir);
   if (!stat.isDirectory() || stat.uid !== process.getuid?.() || stat.mode & 0o022) throw new PiStoreError('The directory of Pi auth.json must be yours alone to write');
-  const mtime = () => fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs;
+  // The holder knows its lock by the time it gave it, which is a little in the past: a new directory never has it.
+  let mine = 0;
+  const mark = (set: (seconds: number) => void) => { mine = Date.now() - randomInt(1, 1000); set(mine / 1000); };
+  const renew = () => mark(time => fs.utimesSync(lock, time, time));
+  const owned = () => fs.statSync(lock, { throwIfNoEntry: false })?.mtime.getTime() === mine;
+  /* Marks an abandoned lock through its descriptor, since another program's new lock may have the name by now. */
+  const claim = () => {
+    let fd: number;
+    try { fd = fs.openSync(lock, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY); } catch { return false; }
+    try {
+      if (fs.fstatSync(fd).mtimeMs >= Date.now() - LOCK_STALE_MS) return false;
+      mark(time => fs.futimesSync(fd, time, time));
+      return true;
+    } finally { fs.closeSync(fd); }
+  };
   for (let wait = 10; ; wait = Math.min(wait * 2, 1000)) {
     signal?.throwIfAborted();
-    try { make(lock); break; }
+    try { make(lock); renew(); break; }
     catch (e) { if (e instanceof PiStoreError) throw e; }
-    const held = mtime();
-    if (held !== undefined && held < Date.now() - LOCK_STALE_MS) fs.rmSync(lock, { recursive: true, force: true });
-    else if (Date.now() > deadline) throw new PiStoreError('Pi auth.json stays locked by another program');
+    if (claim()) {
+      // Another program that found it abandoned too may still mark it, or remove it as the pi command does.
+      await sleep(LOCK_SETTLE_MS);
+      if (owned()) break;
+    } else if (Date.now() > deadline) throw new PiStoreError('Pi auth.json stays locked by another program');
     else await sleep(wait, undefined, { signal });
   }
-  let mine = mtime();
-  const owned = () => mine !== undefined && mtime() === mine;
-  const alive = setInterval(() => {
-    if (!owned()) return;
-    const now = new Date();
-    fs.utimesSync(lock, now, now);
-    mine = mtime();
-  }, LOCK_ALIVE_MS);
-  try { return await fn(() => { if (!owned()) throw new PiStoreError('Another program took over Pi auth.json'); }); }
+  const alive = setInterval(() => { if (owned()) renew(); }, LOCK_ALIVE_MS);
+  try { return await fn(owned); }
   finally {
     clearInterval(alive);
     if (owned()) fs.rmdirSync(lock);
@@ -116,6 +125,15 @@ export function piStore(file: string): CredentialStore {
       await sleep(50, undefined, { signal });
     }
   }
+  /* Stores NEXT for the account ID, which was WAS before it was renewed. If the lock was lost meanwhile, another program
+     may have changed the account; then that stays. A renewed token is not thrown away: the one before it is spent. */
+  async function store(id: string, was: string | undefined, next: Credential, owned: () => boolean): Promise<Credential | undefined> {
+    const latest = await entries();
+    if (!owned()) return locked(file, undefined, again => store(id, was, next, again));
+    if (JSON.stringify(latest[id]) !== was) return latest[id];
+    writeEntries(file, { ...latest, [id]: next });
+    return next;
+  }
   return {
     async read(id, options) {
       const c = (await entries(options?.signal))[id];
@@ -126,18 +144,15 @@ export function piStore(file: string): CredentialStore {
     async list(options) {
       return Object.entries(await entries(options?.signal)).map(([providerId, { type }]) => ({ providerId, type }));
     },
-    modify: (id, fn, options) => locked(file, options?.signal, async check => {
-      const current = (await entries())[id], next = await fn(current);
+    modify: (id, fn, options) => locked(file, options?.signal, async owned => {
+      const current = (await entries())[id], was = JSON.stringify(current), next = await fn(current);
       if (!next) return current;
       if (claudePlan(id, next)) throw new PiStoreError('Edwin does not use a Claude subscription. Use an Anthropic API key');
-      const latest = await entries();
-      check();
-      writeEntries(file, { ...latest, [id]: next });
-      return next;
+      return store(id, was, next, owned);
     }),
-    delete: (id, options) => locked(file, options?.signal, async check => {
+    delete: (id, options) => locked(file, options?.signal, async owned => {
       const { [id]: _, ...rest } = await entries();
-      check();
+      if (!owned()) throw new PiStoreError('Another program took over Pi auth.json');
       writeEntries(file, rest);
     }),
   };

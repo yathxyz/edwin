@@ -326,7 +326,11 @@ D('%ai-read-files', 'BACKEND MODEL FILES PROCEDURE', 'Read FILES for BACKEND, #f
   const names = L.arr(files).map(str), frame = E.frame;
   const tell = (...answer: SchemeValue[]) => {
     const run = () => L.apply(L.toFn(procedure), answer);
-    Ed.deferCommand(() => { Ed.runTimer(() => { if (frame && E.frames.includes(frame)) Ed.withFrame(frame, run); else run(); }); });
+    Ed.deferCommand(() => { Ed.runTimer(() => {
+      if (frame && E.frames.includes(frame)) return Ed.withFrame(frame, run);
+      if (frame) answer = ['The window closed before anything was sent', false, false];
+      run();
+    }); });
   };
   askOwner('ai-files', [backend, model, names]).then(answer => {
     const { texts, ...settled } = answer as { backend: string; model: string; texts: string[] };
