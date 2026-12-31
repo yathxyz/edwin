@@ -362,6 +362,28 @@ test('another window of edwind knows which text of a plain buffer the model wrot
   ai.provider.reply = reply;
 });
 
+test('another window does not take the text behind an answer for the answer when its end was deleted', async () => {
+  const other = await ai.second(); other.frame('(set! ai-chat-system #f)');
+  const ways: [answer: string, gone: number, left: string][] = [['7', 1, ''], ['A reply.', 1, 'A reply'], ['A reply.', 8, ''], ['\u{1F600}', 0, '\u{1F600}'], ['Yes \u{1F600}', 2, 'Yes ']];
+  try {
+    for (const [i, [answer, gone, left]] of ways.entries()) for (const behind of ['', ' Mine']) {
+      const name = `behind-${i}${behind.trim()}.md`;
+      ai.provider.reply = x => { x.text(answer).end(); };
+      const b = await show(name, 'How many?'); await send();
+      await until(() => b.meta.anchors.length === (answer.length > 2 ? 2 : 1), `the marks of ${answer}`);
+      const end = b.text.length;
+      ai.Ed.replaceText(b, end, end, behind);
+      ai.Ed.deleteText(b, end - gone, end); await ai.Ed.whenIdle();
+      const c = await other.Ed.sync.open(name);
+      other.Ed.setWindowBuffer(c); other.E.current = c; await other.Ed.whenIdle();
+      await until(() => c.text === `How many?\n\n${left}${behind}`, `the text there, not ${c.text}`);
+      other.frame('(%ai-take-roles)');
+      const parts = other.L.S.write(other.frame("(map (lambda (part) (buffer-substring (car part) (cadr part))) (text-property-ranges 'ai-role (point-min) (point-max)))"));
+      assert.equal(parts, left ? `("${left}")` : '()', `${answer} less ${gone}, before "${behind}"`);
+    }
+  } finally { ai.provider.reply = reply; }
+});
+
 test('a plain selection overrides the history and excludes both sides of the region', async () => {
   await show('*Selection*', 'Before Chosen After');
   assert.equal(await send('(goto-char 8) (set-mark 14)'), 'Before Chosen\n\nA reply. After');

@@ -140,16 +140,21 @@ D('ai-backends', '', 'Names of the registered chat backends.', () => listOf([...
 
 /* ---------- which text is an answer, for all windows ---------- */
 /* What the model wrote has the text property ai-role. To the other windows of edwind on a buffer two anchors say so: one at the
-   first character of a part and, if there are more, one at its last, which has END behind the name of the first. */
+   first character of a part and, if there are more, one at its last, which has END behind the name of the first. An anchor whose
+   character was deleted is at the next one, so the label of the first says which the last is. */
 const ROLE = 'ai-role', END = '-end';
+const lastCharacter = (text: string) => [...text.slice(-2)].at(-1)!;
 function takeRoles(b: EdBuffer) {
   const anchors = b.shared && b.meta?.anchors || [], parts: { s: number; e: number }[] = [];
   for (const first of anchors) {
-    const [key, role] = (first.label ?? '').split(' '), last = anchors.find(a => a.id === first.id + END) ?? first;
+    const [key, role, code] = (first.label ?? '').split(' '), last = anchors.find(a => a.id === first.id + END) ?? first;
     // A part that was deleted has both its anchors at one place.
-    if (key !== ROLE || last !== first && last.pos <= first.pos || last.pos >= b.rope.length) continue;
-    Ed.setTextProperty(b, first.pos, last.pos + 1, ROLE, intern(role), false);
-    parts.push({ s: first.pos, e: last.pos + 1 });
+    if (key !== ROLE || last !== first && last.pos <= first.pos) continue;
+    const at = b.rope.slice(last.pos, last.pos + 2).codePointAt(0);
+    const end = at === Number(code) ? last.pos + String.fromCodePoint(at).length : last.pos;
+    if (end === first.pos) continue;
+    Ed.setTextProperty(b, first.pos, end, ROLE, intern(role), false);
+    parts.push({ s: first.pos, e: end });
   }
   return parts;
 }
@@ -161,7 +166,8 @@ D('%ai-share-roles', '', 'Tell the other windows of edwind on this buffer which 
   for (const { s, e, value } of b.textProperties?.get(ROLE) ?? []) {
     if (known.some(part => part.s <= s && part.e >= e)) continue;
     const id = 'ai-' + Math.random().toString(36).slice(2), add = (pos: number, label: string | null, name: string) => Ed.sync.anchorAdd(b, pos, label, name);
-    Promise.all([e - s > 1 && add(e - 1, null, id + END), add(s, `${ROLE} ${value}`, id)])
+    const character = lastCharacter(b.rope.slice(s, e)), last = e - character.length;
+    Promise.all([last > s && add(last, null, id + END), add(s, `${ROLE} ${value} ${character.codePointAt(0)}`, id)])
       .catch(problem => Ed.message(`Another window does not know yet that this is an answer: ${problem.message}`));
   }
   return false;
