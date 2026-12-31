@@ -225,7 +225,7 @@ esac
     t.ready().keys_until(":b *scratch*\r", b"*scratch*");
     t.keys("iKeep my draft").keys_until("\x03i", b"ai-login");
     t.keys_until("\x1bxai-login\r", b"Sign in to:");
-    t.keys_until("openai-codex / OAuth\r", b"Finish sign-in");
+    t.keys_until("ChatGPT Plus\r", b"Finish sign-in");
     t.wait_until("browser handed a Pi authorization URL", |_| home.join("browser").exists().then_some(()));
     t.keys_until("\x1bxai-chat-abort\r", b"Sign-in cancelled");
     assert!(!home.join(".pi/agent/auth.json").exists());
@@ -314,7 +314,7 @@ fn standalone_ai_microagent_sends_the_page_that_is_typed() {
     t.esc().keys_until(":w talk.md\r", b"Wrote talk.md");
     t.keys(":qa!\r");
     assert_eq!(t.exit(), 0);
-    assert_eq!(read(&file), "<!-- ai:user -->\n## Context\nMara\nAsk here\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nchat-head-marker chat-tail-marker\n<!-- ai:end -->\n<!-- ai:user -->\nAgain\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nchat-head-marker second-answer-marker\n<!-- ai:end -->\n");
+    assert_eq!(read(&file), "<!-- ai:user -->\n## Context\nMara\nAsk here\n<!-- ai:end -->\n<!-- ai:assistant -->\nchat-head-marker chat-tail-marker\n<!-- ai:end -->\n<!-- ai:user -->\nAgain\n<!-- ai:end -->\n<!-- ai:assistant -->\nchat-head-marker second-answer-marker\n<!-- ai:end -->\n");
 
     // The file is the conversation, in another Edwin too.
     let mut t = provider.editor(&["-nw", "talk.md"]);

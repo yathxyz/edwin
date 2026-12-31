@@ -70,8 +70,8 @@ test('markdown-comment-regexp shortens the comments it matches until point is on
   const plain = b.text.split('\n').slice(0, 6);
   ev('(goto-char 27)');
   assert.deepEqual(shown(), plain, 'nothing is hidden in Markdown itself');
-  ev('(set! markdown-comment-regexp "^<!-- ai:(?:end|(one( [a-z]+=\\"[^\\"]*\\")*)) -->$")');
-  assert.deepEqual(shown(), ['one name="x"', 'text', '', '<!-- ai:other -->', '```', '<!-- ai:one -->'], 'a comment that does not match and one in code stay');
+  ev('(set! markdown-comment-regexp "^<!-- ai:(?:end|(one)(?: name(=\\"[^\\"]*\\"))?) -->$")');
+  assert.deepEqual(shown(), ['one="x"', 'text', '', '<!-- ai:other -->', '```', '<!-- ai:one -->'], 'a comment that does not match and one in code stay');
   assert.equal(faceOf('one name'), 'markdown-markup');
   ev('(goto-char 1)');
   assert.deepEqual(shown().slice(0, 3), [plain[0], 'text', ''], 'point on the line shows it');

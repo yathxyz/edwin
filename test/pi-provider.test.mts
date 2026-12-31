@@ -156,7 +156,7 @@ test('clean startup, Pi browser sign-in, account reload, and the models to choos
     void realFetch(local).then(r => r.text());
   };
   const loginCodex = (path: string, browse: (url: string) => void, signal: AbortSignal) =>
-    loginPi(path, 'openai-codex / OAuth', {
+    loginPi(path, 'openai-codex / OpenAI (ChatGPT Plus/Pro)', {
       signal,
       prompt: async p => {
         signal.throwIfAborted();
@@ -170,7 +170,7 @@ test('clean startup, Pi browser sign-in, account reload, and the models to choos
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.deepEqual(JSON.parse(saved).openai, other);
   assert.equal(JSON.parse(saved)['openai-codex'].access, access);
-  assert.equal((await frame.form('(begin (ai-login "openai-codex / OAuth") ai-chat-backend)')).value, '"pi-openai-codex"');
+  assert.equal((await frame.form('(begin (ai-login "openai-codex / OpenAI (ChatGPT Plus/Pro)") ai-chat-backend)')).value, '"pi-openai-codex"');
   const choices = await models(frame);
   assert.deepEqual(choices.map(b => b.name), ['pi-openai-codex', 'pi-openai'], 'the default comes first');
   assert.deepEqual(choices[0].models, piCatalog['openai-codex'].groups[0].models);
@@ -200,6 +200,7 @@ test('every Pi chat provider and model can be chosen, without a restart', async 
   const accounts: Record<string, unknown> = {};
   let count = 0;
   const methods = (await client.form('(%pi-logins)')).value;
+  assert.match(methods, /^\("openai-codex \/ OpenAI \(ChatGPT Plus\/Pro\)" /);
   for (const p of builtinProviders()) {
     const models = p.getModels().map((m: { id: string }) => m.id);
     if (!models.length) continue;
@@ -211,14 +212,14 @@ test('every Pi chat provider and model can be chosen, without a restart', async 
   }
   fs.writeFileSync(file, JSON.stringify(accounts), { mode: 0o600 });
   assert.equal((await models(client)).flatMap(b => b.models).length, count);
-  assert.equal((await client.form('(begin (ai-login "deepseek / API key") ai-chat-backend)')).value, '"pi-deepseek"');
+  assert.equal((await client.form('(begin (ai-login "deepseek / DeepSeek API key") ai-chat-backend)')).value, '"pi-deepseek"');
   assert.equal((await models(client))[0].name, 'pi-deepseek');
 });
 
 test('Pi key login and a DeepSeek chat round use the provider URL, authorization and decoder', async t => {
   const dir = makeDir(), file = path.join(dir.root, 'auth.json');
   t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
-  await loginPi(file, 'deepseek / API key', {
+  await loginPi(file, 'deepseek / DeepSeek API key', {
     signal: AbortSignal.timeout(6000),
     prompt: async p => { assert.equal(p.type, 'secret'); return 'credential-fixture'; },
     notify() {},

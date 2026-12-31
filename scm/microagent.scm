@@ -63,9 +63,10 @@
 ;;;; The page
 
 (define (microagent-comments)
-  "The regexp of the comments that a microagent page shows short: those ai-chat-define-marker knows. ai:end is not shown at all."
-  (string-append "^<!-- ai:(?:end|((?:" (string-join (map (lambda (marker) (symbol->string (car marker))) ai-chat-markers) "|")
-                 ")(?: [a-z-]+=\"[^\"<>]*\")*)) -->\\s*$"))
+  "The regexp of the comments that a microagent page shows short: those ai-chat-define-marker knows. ai:end is not shown at
+all, nor is the id of a tool call."
+  (string-append "^<!-- ai:(?:end|(" (string-join (map (lambda (marker) (symbol->string (car marker))) ai-chat-markers) "|")
+                 ")(?: id=\"[^\"<>]*\")?((?: [a-z-]+=\"[^\"<>]*\")*)) -->\\s*$"))
 
 (define (microagent-next-turn start end)
   "Leave an empty line below the answer that ends at END, and put point there unless you have moved it since you asked."

@@ -115,6 +115,7 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
 
 (define (ai-chat--send answer turns settings respond warnings)
   (define (setting name) (assq-ref settings name))
+  (define asking "")                    ; what the echo area says while the model answers
   (define (add! key count) (ai-chat--note! answer key (+ count (or (assq-ref (ai-chat-answer-info answer) key) 0))))
   (define (over! status)
     (ai-chat--note! answer 'status status)
@@ -126,8 +127,8 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
       (case (field 'kind)
         ((start)
          (for-each (lambda (key) (ai-chat--note! answer key (field key))) '(backend model recipient))
-         (message "Asking ~a · ~a at ~a~a" (field 'backend) (field 'model) (field 'recipient)
-                  (apply string-append (map (lambda (warning) (string-append ". " warning)) warnings))))
+         (set! asking (message "Asking ~a at ~a~a" (ai-chat-model-label (cons (field 'backend) (field 'model))) (field 'recipient)
+                               (apply string-append (map (lambda (warning) (string-append ". " warning)) warnings)))))
         ((text) (ai-chat--note! answer 'status 'writing) (respond (field 'text)))
         ((tool-call) (ai-chat--note! answer 'status 'tool) (respond (cons 'tool-call event)))
         ((tool-result) (ai-chat--note! answer 'status 'waiting) (respond (cons 'tool-result event)))
@@ -136,6 +137,7 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
          (set! ai-chat--tokens (cons (+ (car ai-chat--tokens) (field 'input)) (+ (cdr ai-chat--tokens) (field 'output)))))
         ((stop)
          (over! (field 'reason))
+         (when (equal? (current-message) asking) (message #f))
          (case (field 'reason)
            ((error) (ai-chat--note! answer 'error (field 'message)) (respond #f))
            ((cancelled) (message "The answer was stopped") (respond 'abort))
@@ -230,7 +232,7 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
       (set! shown new)))
   (define (begin! comment?)
     (cond (open? #f)
-          ((not empty?) (write! (here) "\n\n" 'assistant))
+          ((not empty?) (write! (here) (if marked? (ai-chat--new-line "\n\n" (here)) "\n\n") 'assistant))
           (else
            (ai-chat--call-all (setting 'pre-response-hook))
            (let ((turn (assq-ref place 'turn)) (behind (copy-marker end #t)))
@@ -273,12 +275,14 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
   (lambda (response)
     (when (eq? (current-buffer) (ai-chat--answer-buffer answer))
       (undo-together answer (lambda () (write-response! response))))))
-;; SEPARATOR without the line ends that stand before AT already, so that what follows begins a line.
+;; SEPARATOR without the line ends that stand before AT already, so that what follows begins a line. The comment that ends a
+;; turn counts as one: a microagent page shows it as an empty line.
 (define (ai-chat--new-line separator at)
-  (let* ((before (buffer-substring (max (point-min) (- at (string-length separator))) at))
-         (have (- (string-length before) (string-length (regexp-replace (regexp "\\n+$") before ""))))
+  (let* ((before (buffer-substring (max (point-min) (- at (string-length separator) 15)) at))
+         (text (regexp-replace (regexp "\\n+$") before "")) (ends (- (string-length before) (string-length text)))
+         (have (min (string-length separator) (if (string-suffix? "<!-- ai:end -->" text) (+ ends 1) ends)))
          (rest (if (string-prefix? (make-string have #\newline) separator) (substring separator have) separator)))
-    (if (or (> have 0) (= at (point-min)) (string-suffix? "\n" rest)) rest (string-append rest "\n"))))
+    (if (or (> ends 0) (= at (point-min)) (string-suffix? "\n" rest)) rest (string-append rest "\n"))))
 
 ;;;; Commands
 

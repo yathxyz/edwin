@@ -5,7 +5,7 @@ What there is beyond `M-x ai-login` in [the guide](ai-chat.md#sign-in).
 ## Accounts
 
 `ai-login` lists every provider for a chat that Pi knows. Finish a sign-in in the browser
-within five minutes; for `openai-codex / OAuth` port 1455 on this machine must be free. Some
+within five minutes; for `openai-codex` port 1455 on this machine must be free. Some
 providers also need settings of their cloud or a paid model, so a model in the list may still
 be refused. Edwin never asks another provider instead by itself.
 

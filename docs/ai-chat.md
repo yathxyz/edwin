@@ -6,10 +6,11 @@ choose in a menu or say in `init.scm`.
 
 ## Sign in
 
-`M-x ai-login`, then choose a provider. For ChatGPT it is `openai-codex / OAuth`; finish in
-the browser. All providers that Pi knows are there. An account made with the `pi` command
-works at once, and so does a key in a variable such as `DEEPSEEK_API_KEY`. In a window of
-edwind it is the account of edwind that counts. See [providers](ai-backends.md) for more.
+`M-x ai-login`, then choose a provider: ChatGPT is the first, and all others that Pi knows are
+there. Finish in the browser, or type the key that is asked for. An account made with the
+`pi` command works at once, and so does a key in a variable such as `DEEPSEEK_API_KEY`. In a
+window of edwind it is the account of edwind that counts. See [providers](ai-backends.md) for
+more.
 
 ## Send in any buffer
 
@@ -56,7 +57,6 @@ Each turn stands between two comments:
 <!-- ai:user -->
 Who left?
 <!-- ai:end -->
-
 <!-- ai:assistant -->
 Mara.
 <!-- ai:end -->

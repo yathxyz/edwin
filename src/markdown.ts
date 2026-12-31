@@ -986,8 +986,8 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
     }
     let m;
     if ((m = COMMENT?.exec(line))) {
-      const [a, z] = row === ptLine ? [0, line.length] : m.indices![1] ?? [0, 0];
-      fill(ls, le, F.hidden); fill(ls + a, ls + z, F.markup);
+      fill(ls, le, F.hidden);
+      for (const shown of row === ptLine ? [[0, line.length]] : m.indices!.slice(1)) if (shown) fill(ls + shown[0], ls + shown[1], F.markup);
       return;
     }
     if ((m = HEAD.exec(line))) {
@@ -1504,7 +1504,7 @@ L.evalText(`
 (defvar-local page-name #f "The page name of this buffer (a string), or #f for the file name without its extension.")
 (defvar-local markdown-comment-regexp #f
   "The lines that are comments to be shown short: a regexp, or a procedure that gives one, or #f for none.
-Of such a line only what the first group matched is shown, dimmed; with point on the line all of it is.")
+Of such a line only what the groups matched is shown, dimmed; with point on the line all of it is.")
 (defvar markdown-todo-cycle-order '("TODO" "NEXT" "WAITING" "DONE")
   "Task states that markdown-todo-cycle steps through.")
 (defvar markdown-todo-columns

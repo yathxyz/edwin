@@ -183,7 +183,7 @@ test('ai-chat-abort keeps what was written, in a block that is closed, and frees
   await until(() => b.text.includes('Half'), 'the beginning');
   ai.frame('(ai-chat-abort)');
   await x.closed; await over();
-  assert.equal(b.text, start + '\n\n<!-- ai:assistant -->\nHalf\n<!-- ai:end -->');
+  assert.equal(b.text, start + '\n<!-- ai:assistant -->\nHalf\n<!-- ai:end -->');
 });
 
 test('what a person writes elsewhere during a reply stays, and the reply goes on behind its prompt', async () => {

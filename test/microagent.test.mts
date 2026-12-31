@@ -75,14 +75,15 @@ test('typing and sending makes a page that reads as Markdown and is the whole co
   await page();
   await keys(...'Hi', 'SPC', ...'there');
   await send();
-  const one = '<!-- ai:user -->\nHi there\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nAnswer 1.\n<!-- ai:end -->\n';
+  const one = '<!-- ai:user -->\nHi there\n<!-- ai:end -->\n<!-- ai:assistant -->\nAnswer 1.\n<!-- ai:end -->\n';
   assert.equal(text(), one);
   assert.equal(ai.E.current.pt, one.length, 'point is on a fresh line');
   assert.deepEqual(screen(), [' Local / local-model   Ready   Answer: 11 tokens   Session: 11 tokens',
-    'user', 'Hi there', '', '', 'assistant', 'Answer 1.']);
+    'user', 'Hi there', '', 'assistant', 'Answer 1.']);
+  assert.equal(ai.E.echo, '', 'the bottom line does not say that it still asks');
   await keys(...'More');
   await send();
-  assert.equal(text(), one + '<!-- ai:user -->\nMore\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nAnswer 2.\n<!-- ai:end -->\n');
+  assert.equal(text(), one + '<!-- ai:user -->\nMore\n<!-- ai:end -->\n<!-- ai:assistant -->\nAnswer 2.\n<!-- ai:end -->\n');
   assert.deepEqual(sent(), ['Hi there', 'Answer 1.', 'More']);
   assert.deepEqual(header().slice(2), ['Answer: 11 tokens', 'Session: 22 tokens']);
   ai.frame('(goto-char 1)');
@@ -132,7 +133,7 @@ test('an answer that is stopped keeps what came, and the page goes on from there
     await command('ai-chat-abort');
     await ready();
   } finally { ai.provider.reply = reply; }
-  assert.equal(text(), '<!-- ai:user -->\nLong\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nHalf\n<!-- ai:end -->\n');
+  assert.equal(text(), '<!-- ai:user -->\nLong\n<!-- ai:end -->\n<!-- ai:assistant -->\nHalf\n<!-- ai:end -->\n');
   assert.deepEqual([header()[1], ai.E.current.pt], ['Ready', text().length]);
   type('On');
   await send();
@@ -144,7 +145,7 @@ test('an answer in the middle of the page leaves an empty line for the next turn
   type('First\n\nLater');
   ai.frame('(goto-char 6)');
   await send();
-  assert.equal(text(), '<!-- ai:user -->\nFirst\n<!-- ai:end -->\n\n<!-- ai:assistant -->\nAnswer 1.\n<!-- ai:end -->\n\nLater');
+  assert.equal(text(), '<!-- ai:user -->\nFirst\n<!-- ai:end -->\n<!-- ai:assistant -->\nAnswer 1.\n<!-- ai:end -->\n\nLater');
   assert.equal(ai.E.current.pt, text().indexOf('\nLater'));
 });
 
@@ -154,9 +155,9 @@ test('a tool leaves its call and its result on the page, and they are sent on', 
   assert.deepEqual(header().slice(0, 3), ['Local / local-model', 'Ready', 'Tools: 1']);
   type('Which dish?');
   await send();
-  assert.deepEqual(screen().slice(1), ['user', 'Which dish?', '', '', 'assistant', 'Looking.', '', '',
-    'call id="abc" name="lookup"', '```json', '{"name":"Mara"}', '```', '',
-    'result id="abc" outcome="ok"', '```', 'blue dish', '```', '', 'assistant', 'Answer 1.']);
+  assert.deepEqual(screen().slice(1), ['user', 'Which dish?', '', 'assistant', 'Looking.', '',
+    'call name="lookup"', '```json', '{"name":"Mara"}', '```', '',
+    'result outcome="ok"', '```', 'blue dish', '```', '', 'assistant', 'Answer 1.']);
   type('Sure?');
   ai.frame('(setq-local ai-chat-use-tools #f)');
   assert.equal(header()[2], 'Answer: 22 tokens', 'the tokens of both rounds, and no tools now');
@@ -186,7 +187,7 @@ test('a saved page is the same conversation in another file, and is shown the sa
   await command('microagent-mode');
   assert.equal(text(), b.text);
   await command('end-of-buffer');
-  assert.deepEqual(screen().slice(1), ['user', 'Remember this', '', '', 'assistant', 'Answer 1.']);
+  assert.deepEqual(screen().slice(1), ['user', 'Remember this', '', 'assistant', 'Answer 1.']);
   type('And now?');
   await send();
   assert.deepEqual(sent(), ['Remember this', 'Answer 1.', 'And now?']);

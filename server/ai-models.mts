@@ -125,19 +125,20 @@ export interface ModelHttpResponse {
   cancel(): void;
 }
 export type PiCatalog = Record<string, {
-  key: boolean; oauth: boolean; env: string[];
+  /** Pi's words for the account and the key that the provider takes, or null. */
+  oauth: string | null; key: string | null; env: string[];
   groups: { endpoint: string; models: string[] }[];
 }>;
+/** What ai-login offers, ChatGPT first. */
 export function piLoginChoices(catalog: PiCatalog) {
-  return Object.entries(catalog).flatMap(([id, p]) => [
-    ...(p.oauth ? [id + ' / OAuth'] : []), ...(p.key ? [id + ' / API key'] : []),
-  ]);
+  return Object.entries(catalog).sort(([a], [b]) => Number(b === 'openai-codex') - Number(a === 'openai-codex'))
+    .flatMap(([id, p]) => [p.oauth, p.key].filter(name => name !== null).map(name => id + ' / ' + name));
 }
 /** Whether an entry of Pi's auth.json is an account for this provider. Whether it still works is known only at the send. */
 function piAccount(id: string, entry: unknown, catalog: PiCatalog): boolean {
   if (!entry || typeof entry !== 'object' || !Object.hasOwn(catalog, id)) return false;
   const { type, key } = entry as Record<string, unknown>;
-  return type === 'oauth' ? catalog[id].oauth : type === 'api_key' && catalog[id].key && !/^\s*!|sk-ant-oat/.test(String(key));
+  return type === 'oauth' ? !!catalog[id].oauth : type === 'api_key' && !!catalog[id].key && !/^\s*!|sk-ant-oat/.test(String(key));
 }
 
 // These endpoints depend on account-specific settings, absent from Pi's catalog.
