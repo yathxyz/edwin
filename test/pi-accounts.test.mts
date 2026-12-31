@@ -16,7 +16,7 @@ import { piStore } from '../server/pi-store.mts';
 import { piCatalog } from '../server/pi-catalog.mts';
 
 const codex = piCatalog['openai-codex'].groups[0];
-const expired = { type: 'oauth', access: token('old'), refresh: 'old-refresh-secret', expires: Date.now() - 1000 };
+const expired = { type: 'oauth' as const, access: token('old'), refresh: 'old-refresh-secret', expires: Date.now() - 1000 };
 const SECRETS = /refresh-secret|key-secret|e30\./;
 /* What a request ended with: its text, or why it failed. */
 async function ask(frame: EditClient, text: string, settings: Msg = {}) {
@@ -139,6 +139,63 @@ test('writing waits for the pi command, keeps what it wrote, and takes over a lo
   fs.writeFileSync(f.file, '{"openai": ');
   await assert.rejects(store.modify('xai', async () => ({ type: 'api_key', key: 'x' })), /not valid JSON/);
   assert.equal(fs.readFileSync(f.file, 'utf8'), '{"openai": ');
+});
+
+/* The lock of the pi command that ends another one: taken now, let go after MS. */
+function piTakes(lock: string, ms: number) {
+  fs.rmdirSync(lock);
+  fs.mkdirSync(lock);
+  const mine = fs.statSync(lock).ino, held = { over: false, kept: false };
+  setTimeout(() => {
+    held.over = true;
+    held.kept = fs.statSync(lock, { throwIfNoEntry: false })?.ino === mine;
+    if (held.kept) fs.rmdirSync(lock);
+  }, ms);
+  return held;
+}
+const leaveLock = (lock: string) => { fs.mkdirSync(lock); fs.utimesSync(lock, new Date(Date.now() - 60000), new Date(Date.now() - 60000)); };
+
+test('of two programs that find a lock left behind only one takes it', async t => {
+  for (const first of ['looked', 'took']) {
+    const f = fixture(t, {}), lock = f.file + '.lock';
+    let pi: ReturnType<typeof piTakes> | undefined, early = false;
+    leaveLock(lock);
+    if (first === 'looked') for (const name of ['statSync', 'fstatSync'] as const) {
+      const look = fs[name] as (...args: unknown[]) => fs.Stats | undefined;
+      t.mock.method(fs, name, (...args: unknown[]) => {
+        const stat = look(...args);
+        if (!pi && stat?.isDirectory() && stat.mtimeMs < Date.now() - 30000) pi = piTakes(lock, 300);
+        return stat;
+      });
+    } else {
+      const timer = setInterval(() => {
+        if (pi || fs.statSync(lock).mtimeMs < Date.now() - 30000) return;
+        clearInterval(timer);
+        pi = piTakes(lock, 1500);
+      }, 1);
+    }
+    await piStore(f.file).modify('openai', async () => { early = !pi?.over; return { type: 'api_key', key: 'one-key-secret' }; });
+    t.mock.restoreAll();
+    assert.equal(early, false, `${first}: no token is renewed while the pi command has the lock`);
+    assert.equal(pi!.kept, true, `${first}: the lock of the pi command stays`);
+    assert.deepEqual(Object.keys(f.accounts()), ['openai']);
+    assert.ok(!fs.existsSync(lock));
+  }
+});
+
+test('a token renewed while the lock was lost is stored, unless the account changed meanwhile', async t => {
+  const renewed = { ...expired, access: token('new'), refresh: 'new-refresh-secret' }, theirs = { ...renewed, refresh: 'their-refresh-secret' };
+  for (const [now, want] of [[expired, renewed], [theirs, theirs], [undefined, undefined]]) {
+    const f = fixture(t, { 'openai-codex': expired });
+    const got = await piStore(f.file).modify('openai-codex', async () => {
+      fs.writeFileSync(f.file, JSON.stringify({ 'openai-codex': now, groq: { type: 'api_key', key: 'three-key-secret' } }));
+      piTakes(f.file + '.lock', 100);
+      return renewed;
+    });
+    assert.deepEqual(got, want);
+    assert.deepEqual(f.accounts(), JSON.parse(JSON.stringify({ 'openai-codex': want, groq: { type: 'api_key', key: 'three-key-secret' } })));
+    assert.ok(!fs.existsSync(f.file + '.lock'));
+  }
 });
 
 test('keys and cloud files of the environment work without a stored account; a Claude subscription never does', async t => {
