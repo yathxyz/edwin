@@ -35,14 +35,14 @@ export function installAiEditorTools(server: AiOwner, make: (tool: ToolDefinitio
         return text.length > READ_LIMIT ? text.slice(0, READ_LIMIT) + '\n[cut]' : text;
       } };
     } });
-  /* The place is found before the question. Afterwards only a buffer that has not changed since is changed. */
+  /* The place is found before the question. Afterwards only a buffer that has not changed since, and is still of that file, is changed. */
   const change = (name: string, description: string, args: SchemeValue, edit: (args: JsonObject) => { old: string; text: string }) =>
     make({ name, description, args, tier: 'write', *plan(args, request) {
       const { old, text } = edit(args), { name } = args;
       if (!(old + text) || old.length + text.length > CHANGE_LIMIT) throw error('Change between 1 and 4096 characters at a time');
-      const { buffer, ver, start, line } = yield* about(request, 'find', { name, old });
+      const { buffer, id, file, ver, start, line } = yield* about(request, 'find', { name, old });
       return { preview: Ed.aiRewriteDiff(String(name), old, text, line), *run(): Gen<string> {
-        yield* request.frame('change', { buffer, ver, start, old, text });
+        yield* request.frame('change', { buffer, was: { id, file }, ver, start, old, text });
         return `Replaced ${old.length} characters with ${text.length}.`;
       } };
     } });

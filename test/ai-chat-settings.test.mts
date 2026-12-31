@@ -466,6 +466,18 @@ for (const place of ['scratch', 'file']) for (const first of ['question', 'answe
   assert.deepEqual(turns(), [['user', 'yes'], ['assistant', 'yes'], ['user', 'More']]);
 });
 
+test('text keeps its looks through undo, however much plain text was deleted after it', async () => {
+  const b = await open('looks.txt', `Red and red\n${'z'.repeat(130)}`);
+  ai.frame("(begin (put-text-property 1 4 'face 'kw) (put-text-property 9 12 'face 'kw))");
+  b.pt = 0; await keys('d w');
+  b.pt = b.text.indexOf('z');
+  for (let i = 0; i < 120; i++) await keys('x');
+  await ai.Ed.whenIdle();
+  ai.frame('(evil-undo 121)');
+  await until(() => b.text.startsWith('Red and red'), 'the undo');
+  assert.equal(write("(get-text-property 1 'face)"), 'kw');
+});
+
 test('text that is typed during an answer is no part of it, and undo tells them apart', async () => {
   const b = await show('Ask\nBelow');
   b.pt = 3;

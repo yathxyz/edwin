@@ -635,6 +635,7 @@ fn standalone_ai_answers_of_a_file_are_answers_after_the_next_start() {
   :models '("fixture-chat" "fixture-large")))
 (set! ai-chat-save-state #t)
 (define-command (fixture-large) (setq-local ai-chat-model "fixture-large"))
+(define-command (fixture-state) (message "state ~a" (ai-chat-state)))
 (define-command (fixture-edit) (goto-char (point-min)) (search-forward "chat-head") (insert "-edited"))
 (define-command (fixture-more) (goto-char (point-min)) (search-forward "tail-marker") (insert "\n\nMore"))
 (define-command (fixture-topic) (ai-chat-set-topic) (goto-char (point-max)))
@@ -658,6 +659,7 @@ fn standalone_ai_answers_of_a_file_are_answers_after_the_next_start() {
     let mut t = provider.editor(&["-nw", "kept.md"]);
     t.ready().keys("\x1bxfixture-large\r").keys("G$").keys_until("\x1bxai-chat\r", b"chat-tail-marker");
     assert_eq!(sent(1), (json!("fixture-large"), json!([{ "role": "user", "content": "Ask   \nmore" }])));
+    answered(&mut t);
     t.keys("\x1bxfixture-edit\r").keys_until("\x18\x13", b"Wrote kept.md");
     let answer = "chat-head-edited-marker chat-tail-marker";
     assert_eq!(read(&file), format!("Ask\nmore\n\n{answer}\n<!-- ai:state answers=\"11-51\" model=\"fixture-large\" -->\n"));
@@ -668,6 +670,7 @@ fn standalone_ai_answers_of_a_file_are_answers_after_the_next_start() {
     t.ready().keys("\x1bxfixture-more\r").keys_until("\x1bxai-chat\r", b"second-answer-marker");
     assert_eq!(sent(2), (json!("fixture-large"), json!([{ "role": "user", "content": "Ask\nmore" },
         { "role": "assistant", "content": answer }, { "role": "user", "content": "More" }])));
+    answered(&mut t);
     t.esc().keys("ggviw").keys(" gj");
     provider.wait_for_requests(&mut t, 3);
     assert_eq!(sent(3), (json!("fixture-large"), json!([{ "role": "user", "content": "Ask" }])));

@@ -207,7 +207,7 @@ const eventAlist = ({ ticket, t, ...fields }: AiEvent) => listOf(Object.entries(
 
 /* What the buffer tools of R do, here where the buffers are. The owner checks the file and asks the person. */
 function useBuffer(r: AiRequest, event: AiEvent): unknown {
-  const { op, name, buffer, limit, ver, start, old, text } = event;
+  const { op, name, buffer, was, limit, ver, start, old, text } = event;
   const about = (b: EdBuffer) => ({ buffer: r.buffers.indexOf(b), name: b.name, id: b.shared ? String(b.id) : null, file: b.file, ver: b.ver });
   const open = r.buffers.filter(b => E.buffers.includes(b) && !b.fileFormat?.binary);
   if (op === 'list') return open.map(about);
@@ -221,7 +221,8 @@ function useBuffer(r: AiRequest, event: AiEvent): unknown {
     return { ...about(b), start: at, line: b.rope.lineOf(at) + 1 };
   }
   const from = Number(start), to = from + found.length;
-  if (b.ver !== ver || b.rope.slice(from, to) !== found) return signal('user-error', 'The buffer changed after the change was shown');
+  const { id, file } = about(b), before = was as { id: unknown; file: unknown };
+  if (id !== before.id || file !== before.file || b.ver !== ver || b.rope.slice(from, to) !== found) return signal('user-error', 'The buffer changed after the change was shown');
   const current = E.current;
   E.current = b;
   try { if (found !== text) Ed.undoTogether(b, event, () => Ed.replaceText(b, from, to, String(text))); }
