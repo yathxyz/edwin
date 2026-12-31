@@ -41,7 +41,7 @@ below the old one, and `y` puts it in place.
 model, the instructions, a preset, the buffers and files sent along, the tools. A key changes
 its line and the menu stays. `s` sends, `q` closes.
 
-`=` says what a change counts for: this request, this buffer or everywhere. Behind a value
+`=` says where a change counts: for this request, in this buffer or everywhere. Behind a value
 stands where it comes from when that is not everywhere. What counts most is this request,
 then a comment in the text, the buffer, the topic, and last what counts everywhere.
 
@@ -123,7 +123,8 @@ Several settings under a name:
 ```
 
 Choose it with `p` in the menu or with `(ai-chat-apply-preset 'story)`. For one mode, put
-`(ai-chat-apply-preset 'story 'buffer)` in its hook.
+`(ai-chat-apply-preset 'story 'buffer)` in its hook. When something else counts more for a
+part of it, the menu says so: `story, but not its instructions`.
 
 ### Instructions
 

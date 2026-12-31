@@ -88,7 +88,7 @@ export const effects: Record<string, (r: Reader) => Promise<void>> = {
   async 'A preset'(r) {
     r.buffer('Ask');
     r.type('C-c a'); await r.shows(/s sends, q closes/);
-    r.type('=', '='); await r.shows(/Changes count for +this buffer/);
+    r.type('=', '='); await r.shows(/Where a change counts +this buffer/);
     r.type('p'); await until(() => r.ai.E.mini?.prompt === 'Preset: ', 'the question');
     r.type('story', 'RET'); await r.shows(/Preset +story \(this buffer\)/);
     const { system, body } = await r.asks(() => r.type('s'));

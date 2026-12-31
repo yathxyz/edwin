@@ -105,18 +105,18 @@ test('each line has its key and the value that counts, and all of them are on a 
     "         t  Temperature               the model's own",
     '         l  Most tokens in an answer  no limit',
     "         e  Reasoning effort          the model's own",
-    'Prompt   d  Instructions              none',
     '         p  Preset                    none',
-    '         n  Your turns sent           all',
-    'Context  a  Add selection or buffer   nothing is sent along',
+    'Context  d  Instructions              none',
+    '         a  Add selection or buffer   nothing is sent along',
     '         f  Add a file',
     '         x  Remove one',
-    '         w  Send it                   with the instructions',
+    '         w  Where the context goes    with the instructions',
+    '         n  How many turns are sent   all',
     'Tools    u  Use tools                 yes',
     '         o  Which tools               none',
     '         c  Ask before a tool runs    if it writes or runs something',
     '         v  Write while it comes      yes',
-    'Scope    =  Changes count for         everywhere']);
+    'Scope    =  Where a change counts     everywhere']);
   await close();
 });
 
@@ -125,12 +125,12 @@ test('a change counts for this request, this buffer or everywhere, and the reque
   const b = await show('Ask'), t = async (value: string, shown: string) => { press('t'); await asks('Temperature, from 0 to 2: '); press(value + ' RET'); await shows('Temperature', shown); };
   await menu();
   await t('0.5', '0.5');
-  press('='); await shows('Changes count for', 'this request');
+  press('='); await shows('Where a change counts', 'this request');
   await t('0.9', '0.9 (this request)');
-  press('='); await shows('Changes count for', 'this buffer');
+  press('='); await shows('Where a change counts', 'this buffer');
   await shows('Temperature', '0.9 (this request)');
   await t('0.7', '0.7 (this buffer)');
-  press('= ='); await shows('Changes count for', 'this request');
+  press('= ='); await shows('Where a change counts', 'this request');
   await t('0.9', '0.9 (this request)');
   await send();
   assert.equal(sent().temperature, 0.9);
@@ -145,7 +145,7 @@ test('a change counts for this request, this buffer or everywhere, and the reque
   assert.equal(sent().temperature, 0.5);
   ai.Ed.setWindowBuffer(b); ai.E.current = b; await ai.Ed.whenIdle();
   await menu();
-  press('= ='); await shows('Changes count for', 'everywhere');
+  press('= ='); await shows('Where a change counts', 'everywhere');
   await t('0.3', '0.3');
   await send();
   assert.equal(sent().temperature, 0.3, 'what is changed for everywhere counts here too');
@@ -226,6 +226,20 @@ test('instructions by name and in your own words, and a preset', async () => {
   await close();
 });
 
+test('a preset counts whole when the menu chooses it, and else its line says what it does not decide', async () => {
+  ai.frame(plain);
+  await show('Ask');
+  ai.frame(`(begin (ai-chat-set-setting! 'system "For this buffer" 'buffer) (ai-chat-apply-preset 'prose))`);
+  await menu();
+  await shows('Preset', 'prose, but not its instructions'); await shows('Instructions', 'For this buffer (this buffer)'); await shows('Temperature', '1');
+  press('p'); await asks('Preset: '); press('prose RET');
+  await shows('Preset', 'prose'); await shows('Instructions', 'Write well');
+  press('t'); await asks('Temperature, from 0 to 2: '); press('0.5 RET');
+  await shows('Preset', 'prose, but not its temperature');
+  await send();
+  assert.deepEqual([sent().messages[0].content, sent().temperature], ['Write well', 0.5]);
+});
+
 test('context and tools', async () => {
   ai.frame(plain);
   const notes = await show('The dish is blue.');
@@ -236,7 +250,7 @@ test('context and tools', async () => {
   await show('Which colour?');
   await menu();
   await shows('Add selection or buffer', notes.name);
-  press('w'); await shows('Send it', 'with your turn');
+  press('w'); await shows('Where the context goes', 'with your turn');
   press('o'); await asks('Add or remove which tool: '); press('lookup RET');
   await shows('Which tools', 'lookup');
   press('c'); await shows('Ask before a tool runs', 'always');
@@ -245,7 +259,7 @@ test('context and tools', async () => {
   assert.deepEqual(sent().tools.map((tool: Msg) => tool.function.name), ['lookup']);
   await menu();
   press('u'); await shows('Use tools', 'no');
-  press('w'); await shows('Send it', 'not at all');
+  press('w'); await shows('Where the context goes', 'nowhere');
   await send();
   assert.equal(sent().tools, undefined);
   assert.doesNotMatch(JSON.stringify(sent()), /The dish is blue/);
@@ -395,7 +409,7 @@ test('what is set for this request is for what you send, not for a rewrite befor
   ai.frame(plain);
   const b = await show('One two');
   await menu();
-  press('='); await shows('Changes count for', 'this request');
+  press('='); await shows('Where a change counts', 'this request');
   press('t'); await asks('Temperature, from 0 to 2: '); press('0.9 RET'); await shows('Temperature', '0.9 (this request)');
   await close();
   b.pt = 0; press('v e SPC g r'); await asks('Rewrite how: '); press('shorter RET');

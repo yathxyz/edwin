@@ -28,6 +28,22 @@
         ((procedure? value) (format #f "~a" value))
         (else (ai-chat-menu--line (ai-chat-write-value value)))))
 
+;; What the menu calls the setting NAME, or its name when it has no line there.
+(define (ai-chat-menu--name name)
+  (let* ((name (if (eq? name 'backend) 'model name)) (entry (find (lambda (entry) (eq? (list-ref entry 4) name)) (ai-chat-screen-rows 'menu))))
+    (if entry (string-downcase (caddr entry)) (symbol->string name))))
+(define (ai-chat-menu-preset settings conversation)
+  "The preset that counts in SETTINGS, with the names of what it sets where another value counts, or #f. CONVERSATION is as
+for ai-chat-effective-settings."
+  (let* ((preset (assq-ref settings 'preset)) (source (ai-chat-setting-source 'preset conversation))
+         (given (cond ((not preset) '())
+                      ((memq source '(request buffer global)) (car (or (ai-chat--get 'preset-undo source) '(()))))
+                      (else (map (lambda (entry) (list (car entry) (cdr entry))) (ai-chat--preset-settings (ai-chat--preset-line preset))))))
+         (without (filter-map (lambda (row) (and (not (equal? (cadr row) (assq-ref settings (car row)))) (ai-chat-menu--name (car row)))) given)))
+    (cond ((not preset) #f)
+          ((null? without) (symbol->string preset))
+          (else (ai-chat-menu--say 'partly preset (string-join (delete-duplicates without) ", "))))))
+
 ;; The model that SETTINGS ask, one of WORDS when it cannot be asked.
 (define (ai-chat-menu--model settings words)
   (let* ((models (or ai-chat-menu--models '())) (asked (ai-chat-asked-model settings models)))
@@ -37,12 +53,13 @@
           (else (ai-chat-model-label asked)))))
 
 ;; What stands beside the words of ENTRY.
-(define (ai-chat-menu--value entry settings)
+(define (ai-chat-menu--value entry settings conversation)
   (let* ((show (list-ref entry 3)) (words (list-tail entry 5))
          (value (cond ((assq show settings) => cdr) (else ((eval show)))))
          (value (if (eq? show 'context) (map ai-chat-menu--label (ai-chat--context value)) value)))
     (cond ((eq? show 'model) (ai-chat-menu--model settings words))
           ((assoc value words) => cdr)
+          ((eq? show 'preset) (ai-chat-menu-preset settings conversation))
           ((eq? show 'system)
            (string-append (if (symbol? value) (string-append (symbol->string value) ": ") "")
                           (ai-chat-menu--line (or (car (ai-chat--system-parts value (assq-ref settings 'directives))) ""))))
@@ -63,7 +80,7 @@
               (cons (string-pad-right (cadr entry) (cadr widths)) 'wk-key)
               (string-pad-right (caddr entry) (caddr widths))
               ;; An entry that fails says so on its line, and the others are there all the same.
-              (cons (cut (if (list-ref entry 3) (guard (e (#t (error-message e))) (ai-chat-menu--value entry settings)) "")
+              (cons (cut (if (list-ref entry 3) (guard (e (#t (error-message e))) (ai-chat-menu--value entry settings conversation)) "")
                          (- columns (apply + widths) (string-length source)))
                     'st)
               (cons source 'ca))))
@@ -75,9 +92,12 @@
 ;;;; What the keys do
 
 (define (ai-chat-menu-set! name value)
-  "Give the setting NAME a VALUE for what the menu's changes count for, so that it counts here. When it does not, because of a
-comment for example, give a text that says so."
-  (for-each (lambda (stronger) (ai-chat-unset-setting! name stronger))
+  "Give the setting NAME a VALUE for what the menu's changes count for, so that it counts here, and all that a preset sets with
+it. When it does not, because of a comment for example, give a text that says so."
+  (for-each (lambda (stronger)
+              (ai-chat-unset-setting! name stronger)
+              (when (and value (eq? name 'preset))
+                (for-each (lambda (entry) (ai-chat-unset-setting! (car entry) stronger)) (ai-chat--preset-settings (ai-chat--preset-line value)))))
             (case ai-chat-menu-scope ((request) '()) ((buffer) '(request)) (else '(request buffer))))
   (ai-chat-set-setting! name value ai-chat-menu-scope)
   (let* ((conversation (ai-chat-conversation)) (now (assq-ref (ai-chat-effective-settings '() conversation) name)))

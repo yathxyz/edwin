@@ -187,6 +187,22 @@ test('of several keys in the environment OpenAI is asked first, and Anthropic on
   assert.match(anthropic.sent.error!.report, /No model is chosen\. C-c a, then m, chooses one/);
 });
 
+test('without an effort the provider hears nothing of reasoning, whatever Pi has for its API', async t => {
+  const key = { type: 'api_key', key: 'sk-key-secret' };
+  const models = [['openai-codex', 'gpt-6-luna'], ['openai-codex', 'gpt-6-sol'], ['openai', 'gpt-6-luna'], ['openai', 'gpt-5'], ['deepseek', 'deepseek-flash'],
+    ['openrouter', '~deepseek/deepseek-flash-latest'], ['anthropic', 'claude-haiku-4-5'], ['zai', 'glm-5.2'], ['mistral', 'glm-5-2'], ['baseten', 'zai-org/GLM-5.2'],
+    ['together', 'deepseek-ai/DeepSeek-V4-Pro-0813'], ['google', 'gemini-2.5-flash'], ['qwen-token-plan', 'deepseek-v4-flash']];
+  const f = fixture(t, { ...Object.fromEntries(models.map(([profile]) => [profile, key])), 'openai-codex': { ...expired, expires: Date.now() + 3e6 } });
+  for (const [profile, model] of models) {
+    const before = f.trace().filter(c => c.body).length, { endpoint } = piCatalog[profile].groups.find(g => g.models.includes(model))!;
+    const out = await worker(f.env, { ...round(f.file, profile, { model }), endpoint }).done, calls = f.trace().filter(c => c.body);
+    assert.equal(calls.length, before + 1, `${profile} ${model}: ${out}`);
+    const { include, ...body } = calls.at(-1).body;
+    assert.doesNotMatch(JSON.stringify(body), /reasoning|thinking|effort/, `${profile} ${model}`);
+    if (/^openai/.test(profile)) assert.deepEqual(include, ['reasoning.encrypted_content'], 'what it thought can be sent on with a tool call');
+  }
+});
+
 test('a tool round goes back to the provider as it came, with effort, through an account that is not local', async t => {
   const f = fixture(t, { openai: { type: 'api_key', key: 'sk-key-secret' } }, `
     if (body.input.some(i => i.type === 'function_call_output')) return [];

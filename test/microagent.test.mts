@@ -301,7 +301,9 @@ test('the line above says what the next turn is sent with, comments on the page 
     assert.deepEqual(header(), ['Local / local-model', 'Ready', 'Context: 1']);
     ai.frame("(ai-chat-apply-preset 'careful 'buffer)");
     assert.deepEqual(header(), ['Other / large', 'Ready', 'Preset: careful', 'Context: 1']);
-    ai.frame("(ai-chat-remove-preset 'buffer)");
+    ai.frame(`(ai-chat-set-setting! 'system "Fast" 'buffer)`);
+    assert.equal(header()[2], 'Preset: careful, but not its instructions');
+    ai.frame("(begin (ai-chat-unset-setting! 'system 'buffer) (ai-chat-remove-preset 'buffer))");
     assert.equal(header()[0], 'Local / local-model');
     await keys(...'Hm.', 'RET', ...'<!--', 'SPC', ...'ai:preset', 'SPC', ...'name="careful"', 'SPC', ...'-->', 'RET', ...'Go');
     await until(() => header()[0] === 'Other / large', 'the preset of the comment');

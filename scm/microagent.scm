@@ -20,7 +20,7 @@ to ask, or no-model when none is chosen."
           ((and models (not (car (microagent--asked settings)))) 'no-model)
           ((and (eq? state 'ready) (eq? (ai-chat-waiting) 'rewrite)) 'asking)
           (else state))))
-(define (microagent-preset settings) (assq-ref settings 'preset))
+(define (microagent-preset settings) (ai-chat-menu-preset settings microagent--comments))
 (define (microagent--count entries) (and (pair? entries) (length entries)))
 (define (microagent-context settings)
   "How many buffers, regions and files are sent along."

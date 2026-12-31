@@ -57,6 +57,16 @@ function result(msg: AssistantMessage, requireStop: boolean, who: string): Extra
     ...(calls.length ? { toolBlocks, replay: msg.content } : {}), usage: { input, output } } };
 }
 
+// Pi takes a request without an effort as one not to reason, and says so in the words of each API. Here it leaves that to the
+// provider, so those words go. What the model thought still has to come back with its tool calls, to be sent on with them.
+function withoutReasoning(payload: unknown, model: Model<Api>) {
+  const { reasoning, reasoning_effort, reasoningEffort, enable_thinking, chat_template_args, thinking, config, ...body } = payload as { [field: string]: any };
+  if (thinking?.type === 'adaptive') body.thinking = thinking;
+  if (config) body.config = { ...config, thinkingConfig: undefined };
+  if (model.reasoning && /^(azure-)?openai-responses$/.test(model.api)) body.include = ['reasoning.encrypted_content'];
+  return body;
+}
+
 // Built-in accounts use Pi's own sign-in, refresh and transport, including its provider-specific
 // URL, headers, request encoding and streaming format. Only text and tool calls cross the pipe.
 async function* accountRound(input: PiInput, signal?: ModelSignal): PiStream {
@@ -81,6 +91,7 @@ async function* accountRound(input: PiInput, signal?: ModelSignal): PiStream {
     const options: SimpleStreamOptions = {
       signal: cancel.signal, maxRetries: 0, transport: 'sse', timeoutMs: 120000, reasoning: req.effort as SimpleStreamOptions['reasoning'] || undefined,
       temperature: req.temperature, maxTokens: req.maxTokens, cacheRetention: 'none',
+      onPayload: req.effort ? undefined : withoutReasoning,
       onResponse: response => { status = response.status; },
     };
     // Google's SDK takes no fetch; Pi refuses one there.

@@ -454,7 +454,7 @@ fn standalone_ai_menu_shows_and_changes_what_is_sent() {
     let provider = Provider::start("standalone-ai-menu", false);
     provider.init(&r#"
 (ai-make-backend "Mine" 'openai-chat :url "@origin@" :key (credential "fake-model-key") :models '("fixture-chat" "fixture-large"))
-(set! ai-chat-screen (append ai-chat-screen '((menu "Send" "y" "My line" #f (lambda () "My line was pressed")))))
+(set! ai-chat-screen (append ai-chat-screen '((menu "Send" "z" "My line" #f (lambda () "My line was pressed")))))
 "#.replace("@origin@", provider.origin.trim()));
     let mut t = provider.editor(&["-nw"]);
     let sent = |number: usize| {
@@ -464,10 +464,10 @@ fn standalone_ai_menu_shows_and_changes_what_is_sent() {
         (body["model"].clone(), body["temperature"].clone(), body["messages"].as_array().unwrap().last().unwrap()["content"].clone())
     };
     t.ready().keys("iAsk here").esc().keys_until(" gl", b"s sends, q closes");
-    for words in ["Stop the answer", "My line", "Sign in to a provider", "Changes count for", "everywhere"] {
+    for words in ["Stop the answer", "My line", "Sign in to a provider", "Where a change counts", "everywhere"] {
         t.wait_for(0, words.as_bytes());
     }
-    t.keys_until("y", b"My line was pressed");
+    t.keys_until("z", b"My line was pressed");
     t.keys_until("m", b"Mine / fixture-large");
     t.keys_until("Mine / fixture-large\r", b"s sends, q closes");
     t.keys_until("t", b"Temperature, from 0 to 2");

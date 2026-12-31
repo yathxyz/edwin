@@ -33,15 +33,15 @@ test('the menu shows and changes what is sent, and closes as it opened', { timeo
   await press('i H i'); await shows(/Hi/);
   const before = await windows();
   await press('C-c a');
-  await shows(/Stop the answer +no answer is being written/); await shows(/Changes count for +everywhere/); await shows(/s sends, q closes/);
+  await shows(/Stop the answer +no answer is being written/); await shows(/Where a change counts +everywhere/); await shows(/s sends, q closes/);
   assert.deepEqual(await evaluate("(w => [Ed.windowRows(w) >= Ed.lineCountB(w.buffer), w.view.scrollTop])(Ed.windowList().at(-1))"), [true, 0], 'every line is seen');
   await press('t'); await shows(/Temperature, from 0 to 2/);
   await press('1 RET'); await shows(/Temperature +1\s/);
   await press('t'); await shows(/Temperature, from 0 to 2/);
   await press('C-g'); await shows(/s sends, q closes/);
-  await press('='); await shows(/Changes count for +this request/);
+  await press('='); await shows(/Where a change counts +this request/);
   assert.deepEqual(await evaluate("(w => [Ed.windowRows(w) >= Ed.lineCountB(w.buffer), w.view.scrollTop])(Ed.windowList().at(-1))"), [true, 0], 'and after a question too');
-  await press('q'); await until(async () => !/Changes count for/.test(await page()), 'the menu closed');
+  await press('q'); await until(async () => !/Where a change counts/.test(await page()), 'the menu closed');
   assert.deepEqual(await windows(), before);
   await press('C-c a'); await shows(/s sends, q closes/);
   await press('s'); await shows(/A reply\./);
