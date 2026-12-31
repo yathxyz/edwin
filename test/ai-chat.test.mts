@@ -362,6 +362,26 @@ test('another window of edwind knows which text of a plain buffer the model wrot
   ai.provider.reply = reply;
 });
 
+for (const below of ['', '\nBelow']) test(`what is typed where the end of an answer was deleted is yours, in every window (${below ? 'text' : 'nothing'} below)`, async () => {
+  const other = await ai.second(); other.frame('(set! ai-chat-system #f)');
+  const name = `typed-${below.length}.md`, b = await show(name, 'First'); await send();
+  await until(() => b.meta.anchors.length === 2, 'the marks at edwind');
+  const end = b.text.length;
+  ai.Ed.replaceText(b, end, end, below); await ai.Ed.whenIdle();
+  ai.Ed.deleteText(b, end - 1, end); await ai.Ed.whenIdle();
+  ai.Ed.replaceText(b, end - 1, end - 1, '\n\nMore'); await ai.Ed.whenIdle();
+  const expected = [['user', 'First'], ['assistant', 'A reply'], ['user', 'More' + below]];
+  await send('(goto-char (point-max))');
+  assert.deepEqual(sent().messages.map((m: Msg) => [m.role, m.content.trim()]), expected);
+  await until(() => b.meta.anchors.length === 6, 'the marks of both answers');
+  const c = await other.Ed.sync.open(name);
+  other.Ed.setWindowBuffer(c); other.E.current = c; await other.Ed.whenIdle();
+  const count = ai.provider.requests.length;
+  other.frame('(begin (goto-char (point-max)) (insert "\\n\\nLast") (ai-chat))');
+  await until(() => ai.provider.requests.length > count && other.frame('(ai-chat-state)').name === 'ready', 'the answer in the other window');
+  assert.deepEqual(sent().messages.map((m: Msg) => [m.role, m.content.trim()]), [...expected, ['assistant', 'A reply.'], ['user', 'Last']]);
+});
+
 test('another window does not take the text behind an answer for the answer when its end was deleted', async () => {
   const other = await ai.second(); other.frame('(set! ai-chat-system #f)');
   const ways: [answer: string, gone: number, left: string][] = [['7', 1, ''], ['A reply.', 1, 'A reply'], ['A reply.', 8, ''], ['\u{1F600}', 0, '\u{1F600}'], ['Yes \u{1F600}', 2, 'Yes ']];
@@ -374,6 +394,9 @@ test('another window does not take the text behind an answer for the answer when
       const end = b.text.length;
       ai.Ed.replaceText(b, end, end, behind);
       ai.Ed.deleteText(b, end - gone, end); await ai.Ed.whenIdle();
+      await until(() => !b.inflight && !b.queue.length, 'the edits at edwind');
+      ai.frame('(%ai-share-roles)');
+      if (left && gone) await until(() => b.meta.anchors.length === 4, `the new marks of ${answer}`);
       const c = await other.Ed.sync.open(name);
       other.Ed.setWindowBuffer(c); other.E.current = c; await other.Ed.whenIdle();
       await until(() => c.text === `How many?\n\n${left}${behind}`, `the text there, not ${c.text}`);

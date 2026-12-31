@@ -141,18 +141,18 @@ D('ai-backends', '', 'Names of the registered chat backends.', () => listOf([...
 /* ---------- which text is an answer, for all windows ---------- */
 /* What the model wrote has the text property ai-role. To the other windows of edwind on a buffer two anchors say so: one at the
    first character of a part and, if there are more, one at its last, which has END behind the name of the first. An anchor whose
-   character was deleted is at the next one, so the label of the first says which the last is. */
+   character was deleted goes on with the next one, behind all that is typed there. So the label of the first says which the last
+   is, and when it is another one these two say nothing any more: a window that knows the part marks it again. */
 const ROLE = 'ai-role', END = '-end';
 const lastCharacter = (text: string) => [...text.slice(-2)].at(-1)!;
 function takeRoles(b: EdBuffer) {
   const anchors = b.shared && b.meta?.anchors || [], parts: { s: number; e: number }[] = [];
   for (const first of anchors) {
     const [key, role, code] = (first.label ?? '').split(' '), last = anchors.find(a => a.id === first.id + END) ?? first;
-    // A part that was deleted has both its anchors at one place.
-    if (key !== ROLE || last !== first && last.pos <= first.pos) continue;
     const at = b.rope.slice(last.pos, last.pos + 2).codePointAt(0);
-    const end = at === Number(code) ? last.pos + String.fromCodePoint(at).length : last.pos;
-    if (end === first.pos) continue;
+    // A part that was deleted has both its anchors at one place.
+    if (key !== ROLE || last !== first && last.pos <= first.pos || at !== Number(code)) continue;
+    const end = last.pos + String.fromCodePoint(at).length;
     Ed.setTextProperty(b, first.pos, end, ROLE, intern(role), false);
     parts.push({ s: first.pos, e: end });
   }
