@@ -16,8 +16,9 @@
 - All of it is set in Scheme: a variable for each setting, presets, instructions by name, tools, hooks, commands of your own on
   `ai-chat-request`, comments of your own, and one list with all that the menu and the line at the top say.
   [The guide](ai-chat.md) has a piece of `init.scm` for each.
-- `M-x ai-login` signs in to any provider that Pi knows. Edwin shares the accounts of the `pi` command and renews their tokens, and a key
-  in the environment works without an account. `ai-make-backend` adds a server of your own. Tools work with every provider.
+- `M-x ai-login` signs in to any provider that Pi knows, ChatGPT first. Edwin shares the accounts of the `pi` command and renews their
+  tokens, and a key in the environment works without an account. `ai-make-backend` adds a server of your own. Tools work with every
+  provider. A provider has one name in the list, in the menu, in messages and in Scheme: `"ChatGPT"`, no longer `"pi-openai-codex"`.
 - When a request fails, the bottom line says why.
 
 **Keys that moved**
@@ -27,6 +28,8 @@
 
 **Any buffer**
 
+- With a daemon, `M-:` and `C-x C-e` evaluate a form about the buffer you are in, such as `(setq-local ai-chat-model "small")`, in your
+  window, where that buffer is. Before, it changed a buffer of the daemon.
 - `header-line-format` puts a line above the text of a window.
 - A file you open runs its major mode with its hooks, whatever the mode. A mode made from the one its name asks for stays when you save.
 - With a daemon too, a new buffer you save under a name stays the buffer you work in, with its mode, its settings and its marks.

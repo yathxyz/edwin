@@ -43,7 +43,10 @@ inspector, `n` and `p` page through large objects. The transcript and prompts ar
 
 The REPL and source evaluation use the same global environment: the local image in standalone
 Edwin, or the daemon image in `edwinclient`. `M-x eval-in-frame` and Evil `:(…)` deliberately
-address the frame itself. A form sent from a source buffer retains its source location and leaves
+address the frame itself. So do `M-:` and `C-x C-e` with a form about the buffer you are in: a
+variable that has a value of its own there, `setq-local`, or a call of a procedure whose name has
+the property `in-frame`, as in `(put 'my-procedure 'in-frame #t)`. A `begin` of such forms is one
+too. A form sent from a source buffer retains its source location and leaves
 any draft REPL input intact. Output from the current output port is added during evaluation, before
 the result. Attached output has a per-evaluation limit; the transcript marks truncation.
 `C-c C-c` in the REPL or `C-g` interrupts the running evaluation.

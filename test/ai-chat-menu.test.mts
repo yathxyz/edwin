@@ -150,6 +150,38 @@ test('a change counts for this request, this buffer or everywhere, and the reque
   assert.equal(sent().temperature, 0.3, 'what is changed for everywhere counts here too');
 });
 
+test('what is typed at M-: for this buffer counts here, is shown here and nowhere else', async () => {
+  ai.frame(plain);
+  const other = await show('Ask'), b = await show('Ask');
+  await evaluate('(setq-local ai-chat-backend "Other")');
+  await evaluate('(begin (setq-local ai-chat-model "other-two") (ai-chat-set-setting! \'temperature 0.4 \'buffer))');
+  await evaluate('ai-chat-model');
+  await gives(() => ai.E.echo, '"other-two"');
+  assert.equal(await ai.owner('(list ai-chat-backend ai-chat-model)'), '("Local" #f)', 'edwind keeps its own');
+  await menu();
+  await shows('Model', 'Other / other-two (this buffer)');
+  await send();
+  assert.deepEqual([sent().model, sent().temperature], ['other-two', 0.4]);
+  ai.Ed.setWindowBuffer(other); ai.E.current = other; await ai.Ed.whenIdle();
+  await menu();
+  await shows('Model', 'Local / local-model');
+  await send();
+  assert.equal(sent().model, 'local-model');
+  // A value of a buffer in edwind is nobody's default.
+  await ai.owner('(begin (setq-local ai-chat-backend "Other") (setq-local ai-chat-model "other-two"))');
+  await menu();
+  await shows('Model', 'Local / local-model');
+  await send();
+  assert.equal(sent().model, 'local-model');
+  await ai.owner('(begin (kill-local-variable \'ai-chat-backend) (kill-local-variable \'ai-chat-model))');
+  // One that is set for all is that of every window.
+  await evaluate('(set! ai-chat-model "local-model")');
+  await gives(() => write('ai-chat-model'), '"local-model"');
+  assert.equal(await ai.owner('ai-chat-model'), '"local-model"');
+  await evaluate('(set! ai-chat-model #f)');
+  ai.Ed.setWindowBuffer(b); ai.E.current = b;
+});
+
 test('a comment or a topic that counts more is named', async () => {
   ai.frame(plain);
   await show('# Food\n<!-- ai:topic temperature="0.4" -->\nWhich dish?', 'markdown-mode');
@@ -297,6 +329,21 @@ test('in Microagent', async () => {
   assert.deepEqual(turns(), [['user', 'Hello']]);
   assert.match(ai.E.current.text, /A reply\./);
   press('ESC'); await ai.Ed.whenIdle();
+});
+
+test('where no model is chosen by itself the menu says that one can be', async () => {
+  ai.frame(plain);
+  await show('Ask');
+  await ai.owner('((lambda () (set! ai-chat-backend "gone")))');
+  await menu();
+  await shows('Model', 'none chosen: m chooses one');
+  await close('s');
+  await gives(() => ai.E.echo, 'No model is chosen. C-c a, then m, chooses one');
+  await menu(); press('m'); await asks('Model: '); press('other-one RET');
+  await shows('Model', 'Other / other-one');
+  await send();
+  assert.equal(sent().model, 'other-one');
+  await ai.owner('((lambda () (set! ai-chat-backend "Local")))');
 });
 
 test('without an account the menu says so and i signs in', async () => {

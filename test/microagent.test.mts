@@ -279,10 +279,13 @@ test('after edwind was away the line knows its models again', async () => {
   await ai.owner('(set! ai-chat-backend "Other")');
   await until(() => ai.sync.state === 'online', 'the connection to come back');
   await until(() => header()[0] === 'Other / small', 'the default of edwind');
-  await ai.owner('(set! ai-chat-backend "Local")');
-  type('Back again?');
-  await send();
-  await until(() => header()[0] === 'Local / local-model', 'the default of edwind after a request');
+  ai.frame('(set! ai-chat-backend #f)');
+  await ai.owner('((lambda () (set! ai-chat-backend "Local")))');
+  await until(() => header()[0] === 'Local / local-model', 'the default of edwind, which another window changed');
+  await ai.owner('((lambda () (set! ai-chat-backend "gone")))');
+  await until(() => header()[0] === 'No model chosen: C-c a, then m', 'no default');
+  await ai.owner('((lambda () (set! ai-chat-backend "Local")))');
+  await until(() => header()[0] === 'Local / local-model', 'the default again');
 });
 
 test('its parts are a list: a change is on the screen the next time it is drawn', async () => {

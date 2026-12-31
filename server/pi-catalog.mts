@@ -23,6 +23,7 @@ for (const provider of builtinProviders()) {
     groups.get(endpoint)!.push(model.id);
   }
   piCatalog[id] = {
+    name: id === 'openai-codex' ? 'ChatGPT' : provider.name,
     oauth: id !== 'anthropic' && auth.oauth?.name || null, key: auth.apiKey?.name || null, env: await variables(auth),
     groups: Array.from(groups, ([endpoint, names]) => {
       // Preserve familiar defaults when present, without limiting the picker.

@@ -4,8 +4,11 @@ What there is beyond `M-x ai-login` in [the guide](ai-chat.md#sign-in).
 
 ## Accounts
 
-`ai-login` lists every provider for a chat that Pi knows. Finish a sign-in in the browser
-within five minutes; for `openai-codex` port 1455 on this machine must be free. Some
+`ai-login` lists every provider for a chat that Pi knows, ChatGPT and OpenAI first. The name
+you choose is the one in the menu, in messages and in `init.scm`: `(set! ai-chat-backend
+"ChatGPT")`. Where a provider takes an account and a key, the list has a line for each. Finish
+a sign-in in the browser
+within five minutes; for ChatGPT port 1455 on this machine must be free. Some
 providers also need settings of their cloud or a paid model, so a model in the list may still
 be refused. Edwin never asks another provider instead by itself.
 
@@ -21,8 +24,9 @@ comes first.
 A window of edwind uses the accounts and the environment of edwind. When edwind runs on
 another machine, sign in there.
 
-When you have not chosen a provider, Edwin takes `pi-openai-codex`, then `pi-openai`, another
-account, one from the environment, and last a server of your own. It never takes Anthropic by
+When you have not chosen a provider, Edwin takes the account of ChatGPT, then of OpenAI, then
+another account. Without an account it takes a key from the environment, that of OpenAI first,
+and last a server of your own. It never takes Anthropic by
 itself; choose it if you have a key. A Claude subscription is not used. A key that is a shell
 command (`!command`) in `auth.json` is not run. A web page that asks a
 model through edwind cannot use these accounts.

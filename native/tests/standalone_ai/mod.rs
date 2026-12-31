@@ -225,7 +225,7 @@ esac
     t.ready().keys_until(":b *scratch*\r", b"*scratch*");
     t.keys("iKeep my draft").keys_until("\x03i", b"ai-login");
     t.keys_until("\x1bxai-login\r", b"Sign in to:");
-    t.keys_until("ChatGPT Plus\r", b"Finish sign-in");
+    t.keys_until("\r", b"Finish sign-in");
     t.wait_until("browser handed a Pi authorization URL", |_| home.join("browser").exists().then_some(()));
     t.keys_until("\x1bxai-chat-abort\r", b"Sign-in cancelled");
     assert!(!home.join(".pi/agent/auth.json").exists());
@@ -240,7 +240,7 @@ esac
 #[test]
 fn standalone_ai_renews_a_token_that_has_run_out() {
     let provider = Provider::start_with("standalone-ai-account", &["--account"]);
-    provider.init("(set! ai-chat-backend \"pi-openai-codex\")\n");
+    provider.init("(set! ai-chat-backend \"ChatGPT\")\n");
     let certificate = provider.home.join("account.pem");
     let mut t = Pty::spawn(&provider.home, &["-nw"], &[("HTTPS_PROXY", provider.origin.trim()), ("NODE_USE_ENV_PROXY", "1"),
         ("NODE_EXTRA_CA_CERTS", certificate.to_str().unwrap())]);
@@ -265,9 +265,9 @@ fn standalone_ai_uses_a_key_from_the_environment() {
     // Pi is asked in the background, so the start does not wait for it.
     for _ in 0..50 {
         t.keys("\x1b:(message \"now %s\" ai-chat-backend)\r").pump(200);
-        if contains(&t.out, b"pi-deepseek") { break; }
+        if contains(&t.out, b"now DeepSeek") { break; }
     }
-    t.wait_for(0, b"pi-deepseek");
+    t.wait_for(0, b"now DeepSeek");
     assert!(!home.join(".pi").exists());
     t.esc().keys(":qa!\r");
     assert_eq!(t.exit(), 0);

@@ -43,8 +43,8 @@ test('Pi auth is first for scratch, origin-bound, private and not written withou
   const frame = new EditClient(dir.cfg.socket, { kind: 'frame' });
   t.after(async () => { frame.close(); await stopEdwind(daemon); fs.rmSync(dir.root, { recursive: true, force: true }); });
   await frame.connect(); await frame.hello();
-  assert.equal((await frame.form('ai-chat-backend')).value, '"pi-openai"');
-  assert.doesNotMatch((await frame.form('(ai-backends)')).value, /pi-anthropic/);
+  assert.equal((await frame.form('ai-chat-backend')).value, '"OpenAI"');
+  assert.doesNotMatch((await frame.form('(ai-backends)')).value, /Anthropic/);
   assert.equal((await frame.open(file)).error?.code, 'refused_path');
   const reply = await askRaw(frame, 'Ephemeral line');
   assert.equal(reply.text, 'Here', JSON.stringify(reply));
@@ -68,7 +68,7 @@ test('Pi refuses command keys, insecure stores and subscription credentials for 
     fs.writeFileSync(file, JSON.stringify({ [profile]: credential }), { mode: 0o600 });
     fs.chmodSync(file, mode);
     const { endpoint, models } = piCatalog[profile].groups[0];
-    const first = await piRound({ profile, endpoint, adapter: 'openai-chat', file,
+    const first = await piRound({ name: 'fixture', profile, endpoint, adapter: 'openai-chat', file,
       req: { tier: 'default', model: models[0], messages: [{ role: 'user', content: 'text' }], tools: [] } }).next();
     assert.ok(first.done && 'error' in first.value);
   }
@@ -82,7 +82,7 @@ test('Pi Codex builds a non-stored request from an account whose token is still 
   const original = JSON.stringify({ [profile]: { type: 'oauth', access, refresh: 'unused', expires: Date.now() + 1e7 } });
   fs.writeFileSync(file, original, { mode: 0o600 });
   const { endpoint, models } = piCatalog[profile].groups[0];
-  const round = piRound({ profile, endpoint, adapter: 'openai-chat', file,
+  const round = piRound({ name: 'fixture', profile, endpoint, adapter: 'openai-chat', file,
     req: { tier: 'default', model: models[0], messages: [{ role: 'user', content: 'text' }], tools: [] } });
   try {
     const first = await round.next();
@@ -156,7 +156,7 @@ test('clean startup, Pi browser sign-in, account reload, and the models to choos
     void realFetch(local).then(r => r.text());
   };
   const loginCodex = (path: string, browse: (url: string) => void, signal: AbortSignal) =>
-    loginPi(path, 'openai-codex / OpenAI (ChatGPT Plus/Pro)', {
+    loginPi(path, 'ChatGPT', {
       signal,
       prompt: async p => {
         signal.throwIfAborted();
@@ -170,9 +170,10 @@ test('clean startup, Pi browser sign-in, account reload, and the models to choos
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.deepEqual(JSON.parse(saved).openai, other);
   assert.equal(JSON.parse(saved)['openai-codex'].access, access);
-  assert.equal((await frame.form('(begin (ai-login "openai-codex / OpenAI (ChatGPT Plus/Pro)") ai-chat-backend)')).value, '"pi-openai-codex"');
+  const signedIn = await frame.form('(begin (ai-login "ChatGPT") ai-chat-backend)');
+  assert.deepEqual([signedIn.value, signedIn.msg], ['"ChatGPT"', 'Signed in. C-c i asks ChatGPT / ' + piCatalog['openai-codex'].groups[0].models[0]]);
   const choices = await models(frame);
-  assert.deepEqual(choices.map(b => b.name), ['pi-openai-codex', 'pi-openai'], 'the default comes first');
+  assert.deepEqual(choices.map(b => b.name), ['ChatGPT', 'OpenAI'], 'the default comes first');
   assert.deepEqual(choices[0].models, piCatalog['openai-codex'].groups[0].models);
   assert.doesNotMatch(daemon.logs, /fixture-refresh|Private text/);
 
@@ -199,12 +200,14 @@ test('every Pi chat provider and model can be chosen, without a restart', async 
   await client.connect(); await client.hello();
   const accounts: Record<string, unknown> = {};
   let count = 0;
-  const methods = (await client.form('(%pi-logins)')).value;
-  assert.match(methods, /^\("openai-codex \/ OpenAI \(ChatGPT Plus\/Pro\)" /);
+  const methods: string[] = JSON.parse('[' + (await client.form('(%pi-logins)')).value.slice(1, -1).replaceAll('" "', '","') + ']');
+  assert.deepEqual(methods.slice(0, 3), ['ChatGPT', 'OpenAI (key)', 'Amazon Bedrock']);
+  assert.deepEqual(methods.filter(m => /openai|gpt|xai/i.test(m)), ['ChatGPT', 'OpenAI (key)', 'xAI (account)', 'xAI (key)'], 'one name for each, and ChatGPT once');
+  assert.equal(new Set(methods).size, methods.length);
   for (const p of builtinProviders()) {
     const models = p.getModels().map((m: { id: string }) => m.id);
     if (!models.length) continue;
-    assert.ok(methods.includes('"' + p.id + ' / '), p.id);
+    assert.ok(methods.some(m => m === piCatalog[p.id].name || m.startsWith(piCatalog[p.id].name + ' (')), p.id);
     assert.deepEqual(piCatalog[p.id].groups.flatMap(g => g.models).sort(), models.sort(), p.id);
     accounts[p.id] = p.auth.apiKey ? { type: 'api_key', key: 'dummy', env: { AZURE_OPENAI_RESOURCE_NAME: 'fixture' } }
       : { type: 'oauth', access: 'synthetic', expires: Date.now() + 1e7 };
@@ -212,14 +215,14 @@ test('every Pi chat provider and model can be chosen, without a restart', async 
   }
   fs.writeFileSync(file, JSON.stringify(accounts), { mode: 0o600 });
   assert.equal((await models(client)).flatMap(b => b.models).length, count);
-  assert.equal((await client.form('(begin (ai-login "deepseek / DeepSeek API key") ai-chat-backend)')).value, '"pi-deepseek"');
-  assert.equal((await models(client))[0].name, 'pi-deepseek');
+  assert.equal((await client.form('(begin (ai-login "DeepSeek") ai-chat-backend)')).value, '"DeepSeek"');
+  assert.equal((await models(client))[0].name, 'DeepSeek');
 });
 
 test('Pi key login and a DeepSeek chat round use the provider URL, authorization and decoder', async t => {
   const dir = makeDir(), file = path.join(dir.root, 'auth.json');
   t.after(() => fs.rmSync(dir.root, { recursive: true, force: true }));
-  await loginPi(file, 'deepseek / DeepSeek API key', {
+  await loginPi(file, 'DeepSeek', {
     signal: AbortSignal.timeout(6000),
     prompt: async p => { assert.equal(p.type, 'secret'); return 'credential-fixture'; },
     notify() {},
@@ -238,7 +241,7 @@ test('Pi key login and a DeepSeek chat round use the provider URL, authorization
     const chunk = { id: 'm', choices: [{ index: 0, delta: { role: 'assistant', content: 'Done' }, finish_reason: 'stop' }] };
     return new Response('data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
   });
-  const round = piRound({ profile: 'deepseek', file, endpoint, adapter: 'openai-chat',
+  const round = piRound({ name: 'fixture', profile: 'deepseek', file, endpoint, adapter: 'openai-chat',
     req: { tier: 'default', model: models[0], messages: [{ role: 'user', content: 'text' }], tools: [] } });
   const start = await round.next();
   assert.deepEqual(start.value, { ready: true });

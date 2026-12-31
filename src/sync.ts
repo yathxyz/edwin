@@ -2088,7 +2088,7 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
         value = { receipt, approved };
         break;
       }
-      case 'completing': value = await Ed.readMini(a.prompt, a.init as string || '', () => a.table || [], { kind: 'ask', cancel }); break;
+      case 'completing': value = await Ed.readMini(a.prompt, a.init as string || '', () => a.table || [], { kind: 'ask', keepOrder: true, cancel }); break;
       case 'y-or-n': {
         for (;;) { const ch = L.chr(await Ed.readChar(a.prompt + '(y or n) ', cancel)); if (ch === 'y' || ch === 'Y') { value = true; break; } if (ch === 'n' || ch === 'N') { value = false; break; } Ed.ding(); }
         break;
@@ -2172,7 +2172,7 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
     await H.piLogin(choice => {
       void call({ cmd: name, args: [choice], buf: null, ctx: {}, frame }).then(r => {
         if (!r.error) Ed.ai.signedIn();
-        Ed.message(r.error?.report || r.msg || 'Connected to Pi');
+        Ed.message(r.error?.report || r.msg || '');
         Ed.scheduleRender();
       });
     });

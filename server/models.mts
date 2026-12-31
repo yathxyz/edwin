@@ -41,7 +41,7 @@ import type { WireMessage } from './proto.mts';
 import { installAi } from './ai-daemon.mts';
 import { piCatalog } from './pi-catalog.mts';
 import { ambientAccounts } from './pi-store.mts';
-import { Credential, piLoginChoices, Gate, INFILL_DEADLINE_MS, isChatBackend,
+import { Credential, piLogins, Gate, INFILL_DEADLINE_MS, isChatBackend,
   isLoopbackHost, MAX_CONCURRENT, MAX_PROMPT_BYTES, MAX_TOOL_ROUNDS, ProviderModels,
   readCredentialSecret } from './ai-models.mts';
 import type { Backend, ChatBackend, ChatMessage, InfillBackend, InfillRequest, ModelHttpRequest, ModelHttpResponse,
@@ -201,8 +201,8 @@ export class Models {
   }
   infillBackend(x: SchemeValue): InfillBackend { return this.provider.infillBackend(x instanceof this.S.Sym ? x.name : x); }
   currentBackend(): ChatBackend | null {
-    let nm: string | null = null;
-    try { const v = this.L.get('ai-chat-backend'); nm = v instanceof this.S.Sym ? v.name : typeof v === 'string' ? v : null; } catch (e) { /* unbound */ }
+    const v = this.server.Ed.defaultValue('ai-chat-backend');
+    let nm = v instanceof this.S.Sym ? v.name : typeof v === 'string' ? v : null;
     if (nm === null) { // He chose none: an account made since the start counts too.
       this.provider.discoverPi();
       nm = this.provider.preferred() || '';
@@ -413,6 +413,8 @@ export class Models {
     server.defineCommand('sample-limits', () => ({ value: this.limits() }));
     this.definePrimitives();
     installAi(server, this);
+    for (const setting of ['ai-chat-backend', 'ai-chat-model'])
+      server.Ed.localize(setting).changed = () => server.image.broadcast({ t: 'ai.event', kind: 'models' });
     L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));
     L.evalText("(require 'microagent)"); // the commands, which frames load as well
     L.set('ai-chat-backend', this.currentBackend()?.name ?? this.provider.preferred());
@@ -428,9 +430,9 @@ export class Models {
     }, 'server');
 
     D('%pi-refresh', '', 'Read newly connected Pi accounts.', () => { this.provider.discoverPi(); return false; });
-    D('%pi-logins', '', 'Pi sign-in methods.', () => S.listOf(piLoginChoices(piCatalog)));
+    D('%pi-logins', '', 'Pi sign-in methods.', () => S.listOf(piLogins(piCatalog).map(l => l.label)));
     D('%ai-login', 'choice', 'Select a Pi login on this owner.', ([choice]) => {
-      const name = this.provider.discoverPi(S.str(choice, 'ai-login').split(' / ')[0]);
+      const name = this.provider.discoverPi(S.str(choice, 'ai-login'));
       if (!name) throw new S.SchemeError('user-error', 'No account for this provider here. On the machine of the daemon, run edwin -nw -f ai-login.', []);
       return name;
     });

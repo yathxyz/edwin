@@ -9,7 +9,8 @@
           (ready . "no answer is being written") (waiting . "the model has not answered yet") (writing . "the model is writing")
           (tool . "the model is using a tool") (error . "the last request failed"))
     (menu "Model" "m" "Model" model model
-          (unknown . "not known now") (none . "no account yet: i signs in") (no-account . "no account for ~a: i signs in"))
+          (unknown . "not known now") (none . "no account yet: i signs in") (not-chosen . "none chosen: m chooses one")
+          (no-account . "no account for ~a: i signs in"))
     (menu "Model" "i" "Sign in to a provider" #f ai-login)
     (menu "Model" "t" "Temperature" temperature temperature (#f . "the model's own"))
     (menu "Model" "l" "Most tokens in an answer" max-tokens max-tokens (#f . "no limit"))
@@ -45,7 +46,7 @@
 
     ;; The line above a microagent page, from left to right: (header SHOW WORDS) or (header SHOW (VALUE . WORDS) ...)
     (header microagent-model "~a")
-    (header microagent-state (no-account . "No account for a model: M-x ai-login")
+    (header microagent-state (no-account . "No account for a model: M-x ai-login") (no-model . "No model chosen: C-c a, then m")
             (ready . "Ready") (waiting . "Waiting for the model") (writing . "Writing") (tool . "Using a tool") (error . "Error"))
     (header microagent-preset "Preset: ~a")
     (header microagent-context "Context: ~a")

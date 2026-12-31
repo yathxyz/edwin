@@ -125,14 +125,23 @@ export interface ModelHttpResponse {
   cancel(): void;
 }
 export type PiCatalog = Record<string, {
+  /** What the provider is called wherever it is named. */
+  name: string;
   /** Pi's words for the account and the key that the provider takes, or null. */
   oauth: string | null; key: string | null; env: string[];
   groups: { endpoint: string; models: string[] }[];
 }>;
-/** What ai-login offers, ChatGPT first. */
-export function piLoginChoices(catalog: PiCatalog) {
-  return Object.entries(catalog).sort(([a], [b]) => Number(b === 'openai-codex') - Number(a === 'openai-codex'))
-    .flatMap(([id, p]) => [p.oauth, p.key].filter(name => name !== null).map(name => id + ' / ' + name));
+/** ChatGPT, then OpenAI, then the others. */
+const piRank = (id: string) => id === 'openai-codex' ? 0 : id === 'openai' ? 1 : 2;
+/** What ai-login offers: the words for it, the provider and the kind of account. */
+export function piLogins(catalog: PiCatalog): { label: string; id: string; type: 'oauth' | 'api_key' }[] {
+  return Object.entries(catalog).sort(([a], [b]) => piRank(a) - piRank(b)).flatMap(([id, { name, oauth, key }]) => {
+    const label = (kind: string) => oauth && key ? `${name} (${kind})` : name;
+    return [
+      ...oauth && id !== 'openai' ? [{ label: label('account'), id, type: 'oauth' as const }] : [], // a ChatGPT account has its own line
+      ...key ? [{ label: label('key'), id, type: 'api_key' as const }] : [],
+    ];
+  });
 }
 /** Whether an entry of Pi's auth.json is an account for this provider. Whether it still works is known only at the send. */
 function piAccount(id: string, entry: unknown, catalog: PiCatalog): boolean {
@@ -156,6 +165,8 @@ export function piOrigin(id: string, endpoint: string, env: (name: string) => st
   return endpoint;
 }
 export interface PiInput {
+  /** What the backend is called in messages. */
+  name: string;
   profile?: string; file?: string; endpoint: string; adapter: EdAIHttpAdapter; req: ModelRequest;
 }
 type PiEnd = { result: RoundResult } | { error: string; refused?: Setting };
@@ -306,16 +317,16 @@ export class ProviderModels {
     const env = (this.piEntries()[id] as { env?: Record<string, string> } | undefined)?.env;
     return (name: string) => env?.[name] || this.platform.env(name);
   }
-  /** Registers a backend for each account. Returns the one of provider SELECT. */
-  discoverPi(select?: string): string | false {
-    const stored = this.piEntries(), catalog = this.platform.piCatalog;
+  /** Registers a backend for each account. Returns the one that LOGIN, a label of piLogins, signs in to. */
+  discoverPi(login?: string): string | false {
+    const stored = this.piEntries(), catalog = this.platform.piCatalog, select = piLogins(catalog).find(l => l.label === login)?.id;
     let selected: string | false = false;
     for (const id of Object.keys(catalog)) {
       const entry = stored[id];
       if (!piAccount(id, entry, catalog) && !this.ambient.includes(id)) continue;
       const available = (entry as { availableModelIds?: string[] } | undefined)?.availableModelIds;
       for (const [index, group] of catalog[id].groups.entries()) {
-        const name = 'pi-' + id + (index ? '-' + (index + 1) : '');
+        const name = catalog[id].name + (index ? ' ' + (index + 1) : '');
         const endpoint = piOrigin(id, group.endpoint, this.piEnv(id));
         const names = Array.isArray(available) ? group.models.filter(m => available.includes(m)) : group.models;
         if (!endpoint || !names.length) continue;
@@ -331,12 +342,12 @@ export class ProviderModels {
     }
     return selected;
   }
-  /** The backend to use when he chose none: ChatGPT, another stored account, one from the environment, one of his own.
-      Never Pi's Anthropic by itself. */
+  /** The backend to use when he chose none: that of a stored account, one from the environment, one of his own; of several
+      in the order of piRank. Never Pi's Anthropic by itself. */
   preferred(): string | false {
     const stored = this.piEntries(), rank = (b: ChatBackend) => {
       const id = this.profiles.get(b);
-      return !id ? 4 : id === 'openai-codex' ? 0 : !stored[id] ? 3 : id === 'openai' ? 1 : 2;
+      return !id ? 6 : piRank(id) + (stored[id] ? 0 : 3);
     };
     const usable = [...this.chatBackends()].filter(b => this.profiles.get(b) !== 'anthropic' && this.usable(b));
     return usable.sort((a, b) => rank(a) - rank(b))[0]?.name ?? false;
@@ -509,7 +520,7 @@ export class ProviderModels {
     const messages = req.messages.map(({ role, content, images, toolHistory: h }) => ({
       role, content, images, toolHistory: h && { ...h, replay: this.replays.get(this.replayKey(b, req, h.blocks)) },
     }));
-    const pi = this.platform.piRound({ profile, file: profile && this.platform.piFile, endpoint: b.endpoint,
+    const pi = this.platform.piRound({ name: b.name, profile, file: profile && this.platform.piFile, endpoint: b.endpoint,
       adapter: b.adapter, req: { ...req, messages } }, options.signal);
     let received = false;
     let response: ModelHttpResponse | undefined, chunk: string | null = null, bytes = 0;

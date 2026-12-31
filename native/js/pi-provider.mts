@@ -1,4 +1,4 @@
-import { piLoginChoices } from '../../server/ai-models.mts';
+import { piLogins } from '../../server/ai-models.mts';
 import type { PiCatalog, PiInput, PiStep, PiStream, ModelSignal } from '../../server/ai-models.mts';
 
 // One private, short-lived Node child for each request, with pinned paths and no shell. It has this process's
@@ -30,10 +30,10 @@ export async function ambientAccounts(): Promise<string[]> {
 
 export async function connectPi(connected: (choice: string) => void, selected?: string) {
   if (Ed.hooks.cancelPiLogin) return Ed.message('Sign-in already running. M-x ai-chat-abort cancels.');
-  const choices = piLoginChoices(piCatalog);
-  const choice = selected ?? await Ed.readMini('Connect provider: ', '', () => choices);
-  if (!choices.includes(choice)) return Ed.message('Choose a listed Pi provider and method.');
-  let pending = '', saved = false, cancelled = false, problem = 'Pi sign-in did not finish. Try again with M-x ai-login.';
+  const choices = piLogins(piCatalog).map(l => l.label);
+  const choice = selected ?? await Ed.readMini('Sign in to: ', '', () => choices, { require: true, keepOrder: true });
+  if (!choices.includes(choice)) return Ed.message('Choose a provider from the list.');
+  let pending = '', saved = false, cancelled = false, problem = 'The sign-in did not finish. Try again with M-x ai-login.';
   const handoff = Promise.withResolvers<void>();
   const child = worker({
     maxBytes: 65536, timeout: 310000,

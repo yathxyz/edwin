@@ -5,7 +5,7 @@ import type { BrainConfig } from '../../server/ai-brain-memory.mts';
 import { piRound, piCatalog, piFileName, connectPi, ambientAccounts } from './pi-provider.mts';
 import { byteLength } from '../../server/ai-owner.mts';
 import type { AiBuffer, AiClient, AiModels, AiOwner, AiThread, AiThreadOptions } from '../../server/ai-owner.mts';
-import { piLoginChoices, Gate, INFILL_DEADLINE_MS, isChatBackend, isLoopbackHost, MAX_CONCURRENT, ProviderModels } from '../../server/ai-models.mts';
+import { piLogins, Gate, INFILL_DEADLINE_MS, isChatBackend, isLoopbackHost, MAX_CONCURRENT, ProviderModels } from '../../server/ai-models.mts';
 import type { ModelHttpResponse, ModelURL } from '../../server/ai-models.mts';
 import { driveModelRoundG, modelSlotG } from '../../server/ai-model-slot.mts';
 import { installSchemeHttp } from '../../server/scheme-http.mts';
@@ -431,7 +431,7 @@ function install() {
   };
   installAi(owner, sharedModels);
   const currentBackend = () => {
-    const chosen = normalized(L.get('ai-chat-backend'));
+    const chosen = normalized(Ed.defaultValue('ai-chat-backend'));
     if (!chosen) models.discoverPi(); // He chose none: an account made since the start counts too.
     const value = models.backends.get(String(chosen || models.preferred()));
     if (value && isChatBackend(value)) return value;
@@ -446,25 +446,23 @@ function install() {
     },
   });
   L.D('%pi-refresh', '', 'Read newly connected Pi accounts.', () => { models.discoverPi(); return false; });
-  L.D('%pi-logins', '', 'Pi sign-in methods.', () => S.listOf(piLoginChoices(piCatalog)));
+  L.D('%pi-logins', '', 'Pi sign-in methods.', () => S.listOf(piLogins(piCatalog).map(l => l.label)));
   const login = L.D('%ai-login', 'choice', 'Connect to Pi.', () => { throw fail('Use M-x ai-login'); });
   login.gen = function* ([choice]: SchemeValue[]) {
     if (configError) throw fail(configError);
     yield new S.Block(connectPi(selected => {
-      const name = models.discoverPi(selected.split(' / ')[0]);
+      const name = models.discoverPi(selected);
       if (!name) return Ed.message('This account offers no chat models. Choose another provider with M-x ai-login.');
-      Ed.setDefault('ai-chat-backend', name);
-      Ed.setDefault('ai-chat-model', false);
-      Ed.message('Connected to ' + name + ' · ' + models.backends.get(name)!.model + ' · C-c i to send');
-    }, S.str(choice, 'ai-login')), 'Pi sign-in');
+      L.call('ai-login--done', [name]);
+    }, S.str(choice, 'ai-login')), 'a sign-in');
     return false;
   };
   L.D('%current-backend', '', 'The backend ai-chat-backend names, or #f.', currentBackend);
-  L.set('ai-chat-backend', models.preferred());
+  Ed.setDefault('ai-chat-backend', models.preferred());
   void ambientAccounts().then(ids => {
     models.ambient = ids;
     models.discoverPi();
-    if (!L.get('ai-chat-backend')) L.set('ai-chat-backend', models.preferred());
+    if (!Ed.defaultValue('ai-chat-backend')) Ed.setDefault('ai-chat-backend', models.preferred());
   });
   Ed.hooks.localAi = {
     async call(cmd, args, buffer) {

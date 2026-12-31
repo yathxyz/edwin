@@ -9,8 +9,9 @@ choose in a menu or say in `init.scm`.
 `M-x ai-login`, then choose a provider: ChatGPT is the first, and all others that Pi knows are
 there. Finish in the browser, or type the key that is asked for. An account made with the
 `pi` command works at once, and so does a key in a variable such as `DEEPSEEK_API_KEY`. In a
-window of edwind it is the account of edwind that counts. See [providers](ai-backends.md) for
-more.
+window of edwind it is the account of edwind that counts. Anthropic is asked only when you
+choose it: with no other account the menu says that no model is chosen, and `m` chooses one.
+See [providers](ai-backends.md) for more.
 
 ## Send in any buffer
 
@@ -82,15 +83,14 @@ Each piece below can be pasted as it is. The file is the same for an Edwin of it
 for windows of edwind; edwind reads the one on its machine.
 
 Every [setting](ai-requests.md#settings) is a variable. `set!` it for all buffers,
-`setq-local` it for one. To try something without a restart, type it at `M-:`; what is for
-one buffer, or asks a model, at `M-x eval-in-frame`.
+`setq-local` it for one. To try something without a restart, type it at `M-:`.
 
 ### A model for one mode
 
 ```scheme
 (add-hook! 'markdown-mode-hook
   (lambda ()
-    (setq-local ai-chat-backend "pi-openai-codex")
+    (setq-local ai-chat-backend "ChatGPT")
     (setq-local ai-chat-model "gpt-6.1-sol")
     (setq-local ai-chat-system 'writing)))
 ```

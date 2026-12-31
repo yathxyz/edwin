@@ -225,6 +225,7 @@ function queue(r: AiRequest, event: AiEvent) {
   if (E.mini) Ed.runCallback(tell); else Ed.deferCommand(() => { Ed.runTimer(tell); });
 }
 function onEvent(event: AiEvent) {
+  if (event.kind === 'models') { modelsStale = true; return Ed.scheduleRender(); } // edwind has another default
   const r = requests.get(event.ticket);
   if (!r) return;
   if (event.kind === 'ask') {
@@ -292,13 +293,13 @@ D('%ai-read-files', 'BACKEND FILES PROCEDURE', 'Read FILES for BACKEND, #f for t
 });
 /* What ai-models gave last, and whether that may have changed since. */
 let knownModels: SchemeValue = false, modelsStale = true;
-Ed.localize('ai-chat-backend').changed = () => { modelsStale = true; };
+for (const setting of ['ai-chat-backend', 'ai-chat-model']) Ed.localize(setting).changed = () => { modelsStale = true; };
 async function askModels(): Promise<SchemeValue> {
   modelsStale = false;
-  return knownModels = listOf((await askOwner('ai-models') as { name: string; models: string[] }[]).map(({ name, models }) =>
-    listOf([L.cons(intern('name'), name), L.cons(intern('models'), listOf(models))])));
+  return knownModels = listOf((await askOwner('ai-models') as { [field: string]: SchemeValue; models: string[] }[]).map(row =>
+    listOf(Object.entries(row).map(([key, value]) => L.cons(intern(key), key === 'models' ? listOf(row.models) : value)))));
 }
-Ed.blockingEditorPrimitive('ai-models', '', 'What can be asked now: a list of alists, each with the name of a backend and its models. The first of them is the default.', askModels);
+Ed.blockingEditorPrimitive('ai-models', '', 'What can be asked now: a list of alists, each with the name of a backend, its models, model, the one it takes when a request names none, and default: the model of a request that names neither, #f where that is not this backend.', askModels);
 D('ai-known-models', '', 'What ai-models gave last, for what is drawn and cannot wait: #f before the first. When that may have changed, as after a request or a sign-in, it is asked for again, and the screen is drawn when the answer has come.', () => {
   if (modelsStale) {
     modelsStale = false;

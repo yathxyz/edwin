@@ -387,11 +387,12 @@ this buffer, by the topic, and for all buffers. CONVERSATION is what ai-chat-con
     (ai-chat--merge (map cdr (ai-chat--layers given conversation)))))
 
 (define (ai-chat-asked-model settings models)
-  "The provider and the model that SETTINGS ask, as a pair. Where they name none it is the first of MODELS, a list as ai-models
-gives it, and #f when that is empty."
-  (let* ((backend (or (assq-ref settings 'backend) (and (pair? models) (assq-ref (car models) 'name))))
-         (row (find (lambda (row) (equal? (assq-ref row 'name) backend)) models)) (offered (if row (assq-ref row 'models) '())))
-    (cons backend (or (assq-ref settings 'model) (and (pair? offered) (car offered))))))
+  "The provider and the model that SETTINGS ask, as a pair. MODELS, a list as ai-models gives it, says what they are where
+SETTINGS name none. The provider is #f when none is chosen."
+  (let* ((backend (assq-ref settings 'backend))
+         (row (find (lambda (row) (if backend (equal? (assq-ref row 'name) backend) (assq-ref row 'default))) models)))
+    (cons (or backend (and row (assq-ref row 'name)))
+          (or (assq-ref settings 'model) (and row (assq-ref row (if backend 'model 'default)))))))
 (define (ai-chat-model-label asked)
   "The words for ASKED, a provider and a model as a pair."
   (if (cdr asked) (string-append (car asked) " / " (cdr asked)) (car asked)))

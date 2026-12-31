@@ -32,7 +32,7 @@
 (define (ai-chat-menu--model settings words)
   (let* ((models (or ai-chat-menu--models '())) (asked (ai-chat-asked-model settings models)))
     (cond ((not ai-chat-menu--models) (assq-ref words 'unknown))
-          ((not (car asked)) (assq-ref words 'none))
+          ((not (car asked)) (assq-ref words (if (null? models) 'none 'not-chosen)))
           ((not (any (lambda (row) (equal? (assq-ref row 'name) (car asked))) models)) (format #f (assq-ref words 'no-account) (car asked)))
           (else (ai-chat-model-label asked)))))
 
@@ -120,7 +120,7 @@ comment for example, give a text that says so."
 
 (define (ai-chat-menu--change-model label settings)
   (set! ai-chat-menu--models (ai-models))
-  (let* ((now (ai-chat-menu--model settings '((none . "") (no-account . ""))))
+  (let* ((now (ai-chat-menu--model settings '((none . "") (not-chosen . "") (no-account . ""))))
          (rows (append-map (lambda (backend)
                              (map (lambda (model)
                                     (let* ((one (cons (assq-ref backend 'name) model)) (words (ai-chat-model-label one)))

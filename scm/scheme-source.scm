@@ -81,8 +81,12 @@
 (define (scheme-source--eval-expression form local?)
   (%scheme-evaluate-text! (call-with-output-string (lambda (port) (write form port))) local? scheme-source--echo))
 
+;; In a window of edwind these are for the buffer shown there.
+(for-each (lambda (name) (put name 'in-frame #t)) '(setq-local make-local-variable kill-local-variable))
+
 (define-command (eval-expression form)
-  "Evaluate FORM and show its value."
+  "Evaluate FORM and show its value. In a window of edwind it is evaluated there, but for a form about this buffer alone: one
+of its own variables, setq-local, or a call of a procedure that (put 'NAME 'in-frame #t) names."
   (interactive "xEval: ")
   (scheme-source--eval-expression form #f))
 

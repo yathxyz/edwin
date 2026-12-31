@@ -361,11 +361,12 @@ next turn goes after that. ai-chat-abort stops it. With C-u choose first how to 
 (define-command (ai-login choice)
   "Sign in to a provider of models, or use an account made since."
   (interactive (list (completing-read "Sign in to: " (%pi-logins) #f #t))) (:where 'server)
-  (let ((name (%ai-login choice)))
-    (when name
-      (set! ai-chat-backend name)
-      (set! ai-chat-model #f)
-      (message "~a" (%ai-recipient (%current-backend) #f)))))
+  (let ((name (%ai-login choice))) (when name (ai-login--done name))))
+;; Ask the provider NAME from now on, which you have signed in to.
+(define (ai-login--done name)
+  (set-default 'ai-chat-backend name)
+  (set-default 'ai-chat-model #f)
+  (message "Signed in. C-c i asks ~a" (ai-chat-model-label (cons name (assq-ref (ai-backend-info name) 'model)))))
 
 (for-each set-command-cooperative! '(ai-chat ai-login ai-chat-rewrite ai-review-rewrite))
 

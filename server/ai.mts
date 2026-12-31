@@ -124,8 +124,9 @@ export function installAi(server: AiOwner, models: AiModels): void {
     return system ? [{ role: 'system', content: system }, ...messages] : messages;
   }
   /* The model of BACKEND called NAME, or its own when that is #f. */
+  const nameOf = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;
   function modelOf(backend: ChatBackend, name: SchemeValue): string {
-    const wanted = name instanceof S.Sym ? name.name : name, { model, tier } = models.resolve(backend, undefined, wanted);
+    const wanted = nameOf(name), { model, tier } = models.resolve(backend, undefined, wanted);
     if (wanted && model !== wanted) throw error(`${backend.name} has no model called ${wanted}`);
     return model ?? tier;
   }
@@ -133,7 +134,7 @@ export function installAi(server: AiOwner, models: AiModels): void {
   function send(client: AiClient, ticket: unknown, rawMessages: unknown, rawSettings: unknown, rawTools: unknown) {
     const settings = readSettings(rawSettings), messages = readMessages(rawMessages, settings.system);
     const backend = chosen(settings.backend);
-    const model = modelOf(backend, settings.model ?? (settings.backend ? false : L.get('ai-chat-model')));
+    const model = modelOf(backend, settings.model ?? (settings.backend ? false : Ed.defaultValue('ai-chat-model')));
     const specs = tools.specs(Array.isArray(rawTools) ? rawTools.map(String) : []);
     const req: ModelRequest = { model, tier: 'default', messages, tools: specs, effort: settings.effort,
       maxTokens: settings['max-tokens'], temperature: settings.temperature };
@@ -249,9 +250,10 @@ export function installAi(server: AiOwner, models: AiModels): void {
   };
   const chosen = (name: unknown): ChatBackend => {
     const backend: ChatBackend = name ? models.backendNamed(name as string, 'AI request') : L.call('%current-backend', []);
-    if (!backend) throw error('No model to ask. Sign in with M-x ai-login');
+    if (!backend) throw error(usable().length ? 'No model is chosen. C-c a, then m, chooses one' : 'No account for a model. Sign in with M-x ai-login');
     return backend;
   };
+  const usable = () => [...models.provider.chatBackends()].filter(b => models.provider.usable(b));
   server.defineCommand('ai-files', (_client, [backend, names]) => {
     try {
       const b = chosen(backend) as Backend;
@@ -267,17 +269,12 @@ export function installAi(server: AiOwner, models: AiModels): void {
   server.defineCommand('ai-models', () => {
     try {
       L.call('%pi-refresh', []);
-      const own = L.call('%current-backend', []) as ChatBackend | false, first = own && own.name;
-      const rows = (S.arr(L.call('ai-backends', [])) as string[]).map(name => S.arr(L.call('ai-backend-info', [name])) as { car: { name: string }; cdr: SchemeValue }[])
-        .map(info => Object.fromEntries(info.map(p => [p.car.name, p.cdr])))
-        .filter(info => info.usable !== false).map(info => ({ name: String(info.name), models: S.arr(info.models) as string[] }));
-      return { value: rows.sort((a, b) => Number(b.name === first) - Number(a.name === first)) };
+      const own = L.call('%current-backend', []), chosen = Ed.defaultValue('ai-chat-model');
+      return { value: usable().map(b => ({ name: b.name, model: modelOf(b, false), models: b.models, default: b === own && (chosen ? nameOf(chosen) : modelOf(b, false)) }))
+        .sort((a, b) => Number(!!b.default) - Number(!!a.default)) };
     } catch (e) { return { error: server.conditionOf(e) }; }
   });
   server.defineCommand('ai-tools', () => ({ value: tools.list() }));
-  D('%ai-recipient', 'backend model', 'The model and recipient of a request, without credentials or URL query.', ([backend, model]) => {
-    const b = models.backendNamed(backend, 'AI');
-    return `${b.name} · ${modelOf(b, model)} · ${server.recipient(b.endpoint) ?? 'unknown endpoint'}`;
-  });
+
   installAiInline(server, models, { D, start, read, checkFile: context.checkFile });
 }

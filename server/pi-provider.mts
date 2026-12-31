@@ -61,8 +61,8 @@ function result(msg: AssistantMessage, requireStop: boolean, who: string): Extra
 // URL, headers, request encoding and streaming format. Only text and tool calls cross the pipe.
 async function* accountRound(input: PiInput, signal?: ModelSignal): PiStream {
   const { profile: id, file, req, endpoint } = input;
-  if (!id || !file) return { error: 'Missing Pi account' };
-  const who = id + ' / ' + req.model + ' — ';
+  if (!id || !file) return { error: 'No account. Sign in with M-x ai-login' };
+  const asked = input.name + ' / ' + req.model, who = asked + ' — ';
   const cancel = new AbortController();
   const stop = () => cancel.abort();
   signal?.addEventListener('abort', stop, { once: true });
@@ -106,9 +106,9 @@ async function* accountRound(input: PiInput, signal?: ModelSignal): PiStream {
     if (message.stopReason === 'error') {
       const text = message.errorMessage ?? '';
       status ||= Number(text.match(/\b[45]\d\d\b/)?.[0] ?? 0);
-      return { error: modelProblem(id + ' / ' + model.id, status, text), refused: refusedSetting(status, text, req) };
+      return { error: modelProblem(asked, status, text), refused: refusedSetting(status, text, req) };
     }
-    return result(message, false, id + ' / ' + model.id);
+    return result(message, false, asked);
   } catch (e) {
     const cause = e instanceof ModelsError ? e.cause : e;
     return { error: who + (cause instanceof PiStoreError ? cause.message
@@ -122,7 +122,7 @@ async function* accountRound(input: PiInput, signal?: ModelSignal): PiStream {
 // has checked the actual send, accepted the response and run its receive hook.
 export async function* piRound(input: PiInput, signal?: ModelSignal): PiStream {
   if (input.profile) return yield* accountRound(input, signal);
-  const { endpoint, adapter, req } = input;
+  const { endpoint, adapter, req } = input, asked = input.name + ' / ' + req.model;
   let ready = Promise.withResolvers<void>();
   let pending: ((chunk: string | null) => void) | undefined;
   const queue: { step: PiStep; resume(chunk: string | null): void }[] = [];
@@ -166,9 +166,9 @@ export async function* piRound(input: PiInput, signal?: ModelSignal): PiStream {
   // Serialize SDK input requests and output deltas even when the SDK reads ahead.
   const task = run().then(async events => {
     for await (const event of events) if (event.type === 'text_delta') void push({ text: event.delta });
-    return result(await events.result(), true, req.model ?? '');
+    return result(await events.result(), true, asked);
   });
-  void task.then(push, () => push({ error: modelProblem(req.model ?? '', 0) }));
+  void task.then(push, () => push({ error: modelProblem(asked, 0) }));
   try {
     for (;;) {
       if (!queue.length) await ready.promise;

@@ -77,6 +77,11 @@ or #f), string, (number LOW HIGH), (integer LOW), (choice VALUE ...), functions,
   "The kind of value the setting NAME has. See ai-chat-settings."
   (cadr (ai-chat--setting-row name)))
 
+;; What changes a buffer or asks from it is evaluated in its window, see eval-expression.
+(for-each (lambda (name) (put name 'in-frame #t))
+          '(ai-chat-set-setting! ai-chat-unset-setting! ai-chat-apply-preset ai-chat-remove-preset ai-chat-setting ai-chat-effective-settings
+                                 ai-chat-context-add ai-chat-context-remove ai-chat-add-context ai-chat-request ai-chat ai-chat-info ai-chat-state))
+
 ;;;; One setting at a time
 
 ;; What is set for the next request from this buffer, an alist.

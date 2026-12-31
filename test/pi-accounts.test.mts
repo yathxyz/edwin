@@ -80,7 +80,7 @@ function worker(env: NodeJS.ProcessEnv, request: object) {
   child.stdin.write(JSON.stringify(request) + '\n');
   return { child, done: new Promise<string>(resolve => child.once('close', () => resolve(out))) };
 }
-const round = (file: string, profile: string, more: object = {}) => ({ profile, file, endpoint: piCatalog[profile].groups[0].endpoint, adapter: 'openai-chat',
+const round = (file: string, profile: string, more: object = {}) => ({ name: piCatalog[profile].name, profile, file, endpoint: piCatalog[profile].groups[0].endpoint, adapter: 'openai-chat',
   req: { tier: 'default', model: piCatalog[profile].groups[0].models[0], messages: [{ role: 'user', content: 'text' }], tools: [], ...more } });
 
 test('an expired token is renewed once for two editors, stored, and used', async t => {
@@ -154,17 +154,37 @@ test('keys and cloud files of the environment work without a stored account; a C
     assert.doesNotMatch(out, SECRETS);
     assert.equal(f.trace().at(-1).authorization, 'Bearer ' + key);
   }
-  assert.match(await worker(env, round(f.file, 'anthropic')).done, /anthropic \/ .*No account\. Sign in with M-x ai-login/);
-  assert.match(await worker(env, round(f.file, 'groq')).done, /groq \/ .*No account/);
+  assert.match(await worker(env, round(f.file, 'anthropic')).done, /Anthropic \/ .*No account\. Sign in with M-x ai-login/);
+  assert.match(await worker(env, round(f.file, 'groq')).done, /Groq \/ .*No account/);
   assert.equal(f.trace().length, 2);
 
   const daemon = await startEdwind(f.dir, { env: { ...Object.fromEntries(Object.keys(process.env).map(k => [k, undefined])), ...env } });
   const frame = new EditClient(f.dir.cfg.socket, { kind: 'cli' });
   t.after(async () => { frame.close(); await stopEdwind(daemon); });
   await frame.connect(); await frame.hello();
-  assert.equal((await frame.form('ai-chat-backend')).value, '"pi-openai"', 'a stored account comes before the environment');
-  assert.equal((await frame.form(`(map (lambda (name) (assq-ref (ai-backend-info name) 'usable)) '("pi-xai" "pi-google-vertex"))`)).value, '(#t #t)');
-  assert.doesNotMatch((await frame.form('(ai-backends)')).value, /anthropic|deepseek/);
+  assert.equal((await frame.form('ai-chat-backend')).value, '"OpenAI"', 'a stored account comes before the environment');
+  assert.equal((await frame.form(`(map (lambda (name) (assq-ref (ai-backend-info name) 'usable)) '("xAI" "Google Vertex AI"))`)).value, '(#t #t)');
+  assert.doesNotMatch((await frame.form('(ai-backends)')).value, /Anthropic|DeepSeek/);
+});
+
+test('of several keys in the environment OpenAI is asked first, and Anthropic only when it is chosen', async t => {
+  const f = fixture(t, {});
+  const ask = async (keys: object) => {
+    const daemon = await startEdwind(f.dir, { env: { ...Object.fromEntries(Object.keys(process.env).map(k => [k, undefined])), ...f.env, ...keys } });
+    const frame = new EditClient(f.dir.cfg.socket, { kind: 'frame' });
+    await frame.connect(); await frame.hello();
+    try {
+      const rows = (await frame.request({ t: 'call', cmd: 'ai-models', args: [], ctx: {}, buf: null })).value as Msg[];
+      return { rows: rows.map(r => [r.name, r.default]), sent: await askRaw(frame, 'text') };
+    } finally { frame.close(); await stopEdwind(daemon); }
+  };
+  const model = piCatalog.openai.groups[0].models[0];
+  const both = await ask({ GROQ_API_KEY: 'env-key-secret', OPENAI_API_KEY: 'env-key-secret' });
+  assert.deepEqual(both.rows, [['OpenAI', model], ['Groq', false]]);
+  assert.deepEqual([both.sent.events[0].backend, both.sent.events[0].model], ['OpenAI', model]);
+  const anthropic = await ask({ ANTHROPIC_API_KEY: 'env-key-secret' });
+  assert.deepEqual(anthropic.rows, [['Anthropic', false]]);
+  assert.match(anthropic.sent.error!.report, /No model is chosen\. C-c a, then m, chooses one/);
 });
 
 test('a tool round goes back to the provider as it came, with effort, through an account that is not local', async t => {
@@ -203,8 +223,8 @@ test('a refused model, a refused key and a refused setting', async t => {
   t.after(async () => { frame.close(); await stopEdwind(daemon); });
   await frame.connect(); await frame.hello();
   const model = piCatalog.openai.groups[0].models[0];
-  assert.equal(await ask(frame, 'model'), `openai / ${model} (HTTP 400) — The provider does not offer this model to this account. Choose another model with M-x ai-chat-menu`);
-  assert.match(await ask(frame, 'key'), /^openai \/ .* \(HTTP 401\) — .*M-x ai-login/);
+  assert.equal(await ask(frame, 'model'), `OpenAI / ${model} (HTTP 400) — The provider does not offer this model to this account. Choose another model with M-x ai-chat-menu`);
+  assert.match(await ask(frame, 'key'), /^OpenAI \/ .* \(HTTP 401\) — .*M-x ai-login/);
   const told = frame.next(m => m.t === 'msg' && /does not accept temperature/.test(m.text));
   assert.equal(await ask(frame, 'text', { temperature: 0.5 }), 'Here');
   assert.equal(f.trace()[2].body.temperature, 0.5);

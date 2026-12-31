@@ -6,14 +6,18 @@
 
 ;;;; The line above the text
 
+(define (microagent--asked settings)
+  (ai-chat-asked-model (append (if (memq (ai-chat-state) '(waiting writing tool)) (filter cdr (ai-chat-info)) '()) settings)
+                       (or (ai-known-models) '())))
 (define (microagent-model settings)
   "The provider and the model of the next turn, or of the answer that comes now."
-  (let ((asked (ai-chat-asked-model (append (if (memq (ai-chat-state) '(waiting writing tool)) (filter cdr (ai-chat-info)) '()) settings)
-                                    (or (ai-known-models) '()))))
-    (and (car asked) (ai-chat-model-label asked))))
+  (let ((asked (microagent--asked settings))) (and (car asked) (ai-chat-model-label asked))))
 (define (microagent-state settings)
-  "What ai-chat-state gives, or no-account when there is no model to ask."
-  (if (null? (ai-known-models)) 'no-account (ai-chat-state)))
+  "What ai-chat-state gives, no-account when there is no model to ask, or no-model when none is chosen."
+  (let ((models (ai-known-models)))
+    (cond ((null? models) 'no-account)
+          ((and models (not (car (microagent--asked settings)))) 'no-model)
+          (else (ai-chat-state)))))
 (define (microagent-preset settings) (assq-ref settings 'preset))
 (define (microagent--count entries) (and (pair? entries) (length entries)))
 (define (microagent-context settings)
