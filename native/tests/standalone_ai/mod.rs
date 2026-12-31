@@ -1,4 +1,4 @@
-use super::{contains, read, workdir, Pty};
+use super::{client, contains, have_node, read, workdir, EdwindUp, Pty};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -24,6 +24,10 @@ struct Provider {
 
 impl Provider {
     fn start(name: &str, gate_chat: bool) -> Self {
+        Self::start_with(name, if gate_chat { &["--gate-chat"] } else { &[] })
+    }
+
+    fn start_with(name: &str, options: &[&str]) -> Self {
         let home = workdir(name);
         let mut command = Command::new("python3");
         command
@@ -32,10 +36,8 @@ impl Provider {
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-ai-provider.py"),
             ])
             .arg(&home)
+            .args(options)
             .stdout(Stdio::piped());
-        if gate_chat {
-            command.arg("--gate-chat");
-        }
         let mut fixture = Self {
             home,
             child: command.spawn().unwrap(),
@@ -386,6 +388,32 @@ fn standalone_ai_menu_shows_and_changes_what_is_sent() {
     t.esc().keys_until(" gl", b"s sends, q closes");
     t.keys("q:qa!\r");
     assert_eq!(t.exit(), 0);
+}
+
+/// The same menu in a terminal attached to edwind, which asks the model there.
+#[test]
+fn attached_ai_menu_shows_and_changes_what_is_sent() {
+    if !have_node() {
+        return;
+    }
+    let provider = Provider::start_with("attached-ai-menu", &["--no-key"]);
+    let up = EdwindUp::start_with_init(Some(&r#"
+(ai-make-backend "Mine" 'openai-chat :url "@origin@" :models '("fixture-chat" "fixture-large"))
+(set! ai-chat-backend "Mine")
+"#.replace("@origin@", provider.origin.trim())));
+    let d = workdir("attached-ai-menu-client");
+    let mut t = Pty::spawn_program(&d, &client(&d), &["--socket", &up.socket, "-nw", "ask.txt"], &[]);
+    t.ready().keys("iAsk here").esc().keys_until(" gl", b"s sends, q closes");
+    t.wait_for(0, b"Mine / fixture-chat");
+    t.keys_until("q\x03a", b"s sends, q closes");
+    t.keys_until("t", b"Temperature, from 0 to 2");
+    t.keys_until("0.5\r", b"s sends, q closes");
+    t.keys_until("s", b"chat-tail-marker");
+    let requests = provider.requests();
+    assert_eq!((requests.len(), &requests[0]["body"]["temperature"]), (1, &json!(0.5)));
+    t.keys(":q!\r");
+    assert_eq!(t.exit(), 0);
+    up.finish();
 }
 
 #[test]
