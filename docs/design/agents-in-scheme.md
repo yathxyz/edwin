@@ -1,4 +1,4 @@
-# AI chat and agent sessions in Scheme
+# Agent sessions in Scheme
 
 Design for [row 21](../scheme-moves.md). Move command policy and transcript
 presentation. Do not move the hub transport, credentials, the event stream,
@@ -41,17 +41,6 @@ sessions and mock agents only. The interfaces below are proposals.
   `possiblySent` and `intents`, each with a `submissionId`. Before sending,
   `synced` waits for edwind's ack, and `sending` blocks a second concurrent
   send. Each tab keeps the window configuration it restores (`windows`).
-- **Plain chat and gptel.** [`ai.ts`](../../src/ai.ts) defines `ai-chat`,
-  `ai-chat-open`, `ai-chat-export` and `ai-chat-import-pi` over
-  `ai-chat-*-view` in [`server/ai-chat.mts`](../../server/ai-chat.mts). It also
-  defines the browser gptel backends, keys and preset/backend/model commands.
-  `ai-chat-send`, `gptel-send`, `ai-agent`, external drivers and
-  `ai-chat-close-session` are already Scheme `(:where 'server)` commands in
-  [`gptel.scm`](../../scm/gptel.scm) and [`ai-agent.scm`](../../scm/ai-agent.scm),
-  over the host session log ([`ai-session.mts`](../../server/ai-session.mts)).
-  pi ([`pi.scm`](../../scm/pi.scm), [`server/agent.mts`](../../server/agent.mts))
-  and external ACP peers ([`ai-acp-pipe.mts`](../../server/ai-acp-pipe.mts))
-  keep their frame-owned reviews (`threads.askReview`) and are out of scope.
 - **Credentials.** The hub accepts only `agentHub.tokenFile`, a bearer token
   of 64 hex digits (`AgentSessionOwner.token`). It is protected from editor
   reads (`AgentAuthority`, `protectAgentCredential`) and redacted from
@@ -66,8 +55,6 @@ transcript fold and prompt navigation, location and diff pickers, the diff
 report layout, the draft workflow (compose, open, abandon, preview layout,
 named prompts, restoring the window configuration), mode and config pickers,
 key bindings, and the choice of which displayed session a command addresses.
-For chat, `ai-chat*` and the browser gptel commands become Scheme definitions
-over the existing session primitives.
 
 **The host** keeps HTTP/SSE, the token and redaction, journal reads, Markdown
 rendering and span computation (bounded and cached in `Transcript`), shared
@@ -99,7 +86,7 @@ receives sids as authority, request options, URLs to open, or credentials.
 | Neither transcript text nor Scheme answers a permission or elicitation | `agent-session-answer` is Scheme-callable and picks the option with `Ed.readMini`, which has no fresh-input mode, so macro replay can drive it. `requestKey` is a content hash that `agent-session-request` hands back, not authority. The server checks neither the client nor how the answer was entered. | Reuse the `lifecycle-review` shape (`threads.mts:lifecycleReview`, `sync.ts` ask handler). The host mints a receipt for one (writer, frame, sid, epoch, req, requestKey) and renders the request itself. Options are read with `readChar` digit choices and `freshInputOnly`. The server accepts an outcome only with that receipt and from that connection. Transcript text stays structural and never yields a target. |
 | End, restart or steer only what is displayed | `targetOrRead` takes a Scheme-supplied SID that nothing displays and uses the current epoch from `agent-session-list`. So `(agent-session-quick-prompt TEXT SID)`, `-mode`, `-config` and `-revive` can address a session and incarnation that no one saw. The server command `agent-session-prompt` delivers text to any raw sid and epoch. | Scheme actions take a VIEW or ROW handle only, and the host refuses a raw sid from Scheme. Remove and revive confirmations use fresh input. The raw-sid server commands stay a host-page API (trusted page JS, never bound into Scheme), owner-checked per writer. |
 | A replaced session (same sid, new `createdAt`) receives nothing meant for the old one | Guarded hub routes carry `epoch` and fail with 409 `stale`. `revive` is unguarded (comment in `installAgentSessionCommands`). Legacy delivery on edwind has no receipt route. | Every handle carries the epoch. The host rechecks it against the registry before dispatch and the hub rechecks it at dispatch. Revive needs an epoch-guarded hub route; until the hub has one, revive is refused. Delivery is idempotent only (`deliverIdempotent`). |
-| One client neither reads nor steers another client's session | Server commands ignore the client (`install` passes `_c`). `*Agent: SID*` buffers, drafts, `ai-chat-view-list` and `ai-chat-reopen-view` are daemon-wide, and `notify` sends pending-request titles to every frame. `editor-job-cancel` cancels any listed job. | The owner is the daemon-issued writer (`Client.cid`). It survives a resume, and `writer_replaced` retires the old connection. Sessions started through Edwin, their drafts, transcript buffers (named per owner) and chat views record that owner. Other writers get `not-owner` and are not notified. CLI connections never steer. |
+| One client neither reads nor steers another client's session | Server commands ignore the client (`install` passes `_c`). `*Agent: SID*` buffers and drafts are daemon-wide, and `notify` sends pending-request titles to every frame. `editor-job-cancel` cancels any listed job. | The owner is the daemon-issued writer (`Client.cid`). It survives a resume, and `writer_replaced` retires the old connection. Sessions started through Edwin, their drafts, transcript buffers (named per owner) record that owner. Other writers get `not-owner` and are not notified. CLI connections never steer. |
 | Cancel works while Scheme runs or is redefined | Cancel is a TS command bound in the transcript map. | Cancel dispatch stays host code (`agent-act` → `epochs/E/cancel`, `editor-job-cancel` scoped to its owner). `list-jobs c` and `C-g` reach it without calling user Scheme. The Scheme command is only a wrapper. A direct-mode loop that monopolises the frame thread cannot be interrupted mid-allocation (row 23), so the frame cannot dispatch while it spins. When attached, the owner can still cancel from another connection, and the hub's own timeout still applies. Standalone has one process: `C-g` between generator steps works, but a spinning direct-mode loop blocks cancel until it returns. |
 
 Credentials follow the notes design. A second-brain or model client signs in by
@@ -166,9 +153,9 @@ select or see either credential.
 
 | Runtime | Routing and lifecycle |
 |---|---|
-| Standalone desktop | `installStandaloneAgentHub` runs both owners in process. The owner is the local editor; one writer. Plain chat and gptel use `H.localAi`. Same Scheme commands; handles never leave the process. |
-| Attached desktop | Edwind owns the hub connection, the store and the chat logs. `caps.agentHub.steer` gates steering. Handles are per connection; a reconnect re-issues them, and `writer_replaced` retires the old ones. second-brain sign-in or the token is the daemon's own. |
-| Browser and Workbench | Workbench cards are browser frames attached to edwind (`console/index.html`, `Ed.bootServed`) and follow the attached rules. Each card is its own frame, so it gets its own handles and drafts view. Closing a card disposes its watches, not the draft. A browser without edwind has no hub. Its gptel backends (`window.claude`, `mcp`, stored keys) stay page-host code, and only command definitions move. |
+| Standalone desktop | `installStandaloneAgentHub` runs both owners in process. The owner is the local editor; one writer. Same Scheme commands; handles never leave the process. |
+| Attached desktop | Edwind owns the hub connection and the store. `caps.agentHub.steer` gates steering. Handles are per connection; a reconnect re-issues them, and `writer_replaced` retires the old ones. second-brain sign-in or the token is the daemon's own. |
+| Browser and Workbench | Workbench cards are browser frames attached to edwind (`console/index.html`, `Ed.bootServed`) and follow the attached rules. Each card is its own frame, so it gets its own handles and drafts view. Closing a card disposes its watches, not the draft. A browser without edwind has no hub. |
 
 ## Delivery
 
@@ -188,7 +175,6 @@ synthetic sessions and mock ACP agents only.
 | 4. Session list | `agent-list-records` and the list commands and keys move to Scheme; delete those parts of `agent-sessions.ts`. Exited toggle and waiting-first order. RET on an observed row opens it read-only. A row whose session was replaced opens only the new epoch after an explicit refresh. A redefined `RET` that passes another row's handle, or a sid string, is refused. |
 | 5. Drafts and send | Compose, open, abandon, preview, targets, attach and named prompts move to Scheme. Two frames of one owner edit one draft. Send from one; the other's concurrent edit is refused or stays dirty. A lost reply after dispatch leaves the target possibly-sent, and a restart resolves it by receipt with no resend. A Scheme `(agent-prompt-send ID)` without fresh input does not deliver. Rebinding `R` to recall into a draft targeting another view, or a Scheme sid in `agent-prompt-targets`, is refused. Delivered without rows 0 and 1, so no two-owner case: `scm/agent-prompts.scm` over `agent-draft`, `agent-draft-send` and their kin; a device key that starts the send command in the draft (or a device RET ending a quick prompt) sends at once, any other start asks a fresh y naming the destinations, and the owner refuses the send when the text or destinations differ from what was confirmed. |
 | 6. Steering and cancel | Quick prompt, mode, config, remove, revive and cancel commands. Redefine `agent-session-cancel` and rebind `c` to a looping procedure: cancel from `list-jobs`, and from a second connection of the same writer, still reaches the hub. A late journal event after cancel or frame close publishes nothing into the closed view. Delivered without rows 0 and 1: `scm/agent-sessions.scm` over `agent-offers`, `agent-act` and `agent-quick-prompt`, taking view or row handles and offer indices only; a device key on the view or row acts at once, any other start asks a fresh y naming the session and choice, remove always asks, and revive stays refused. A running turn is an `Ed.jobs` job (`Agent turn SID`) the owner ends with the turn, the view or itself; its cancel, from any frame's `list-jobs`, posts the guarded cancel, and shutting jobs down cancels nothing. "Same writer" waits for row 1. |
-| 7. Plain chat and browser gptel commands | Move the `ai-chat*` and gptel command definitions from `ai.ts` into Scheme over the existing `ai-chat-*-view` commands and page adapters. B cannot list, reopen or export A's chat. Close a frame mid-stream: the turn continues for its owner and no other frame receives it. No API key passes through Scheme (browser `gptel-set-api-key` remains host UI). Delivered without rows 0 and 1, so no two-owner case: `scm/ai-commands.scm` (after the native snapshot) holds the commands over `%ai-chat-listing` (one listing of at most 1024, paged 64 at a time by `%ai-chat-views`), `%ai-chat-show`, `%ai-chat-export`, `%gptel-page-send`, `%gptel-page-abort`, `%gptel-page-rewrite` and their kin; a chat is reopened only by a view handle the frame listed, never by an id string, and a view opens only in the window its command started from while that window is still selected; a chat started or an export made after another window was chosen says where it is. A frame that closes mid-turn leaves the turn to its owner's session, which no other frame receives unless it opens the view. Pickers choose only names the host lists; `gptel-set-api-key`, the review and the request stay host. |
 
 ## Open questions
 

@@ -139,7 +139,7 @@ function open(b: EdBuffer, auto: boolean, min?: number) {
   if (display) return openList(display, auto, min ?? 1);
   const r = completionAt(b, min || 1);
   if (!r) { close(); return false; }
-  const popup = show(r.p.start, r.p.text, r.cs, auto, b);
+  const popup = show(r.p.start, r.p.text, r.cs, auto, b, auto && Ed.modeChain(b.mode).includes('markdown-mode'));
   if (H.loadPrimitiveDocs && !r.p.file && Ed.isLisp(b)) {
     for (const c of r.cs) {
       if (!c.ann.startsWith('proc ')) continue;
@@ -193,8 +193,8 @@ function openList(display: EdBuffer, auto: boolean, min: number) {
 }
 /* The popup over CANDS, completing the text from START (PREFIX) to point. */
 const bodyCompletions = new WeakMap<object, { b: EdBuffer; ver: number; sourceVer: number; pt: number; window: EdWindow | null }>();
-function show(start: number, prefix: string, cands: EdCompletion[], auto: boolean, b = cur()) {
-  const popup = E.corfu = { start, prefix, cands, index: 0, scroll: 0, auto };
+function show(start: number, prefix: string, cands: EdCompletion[], auto: boolean, b = cur(), prose = false) {
+  const popup = E.corfu = { start, prefix, cands, index: 0, scroll: 0, auto, prose };
   if (b.excerpt?.source) bodyCompletions.set(popup, { b, ver: b.ver, sourceVer: b.excerpt.source.ver, pt: b.pt, window: E.sel });
   return popup;
 }
@@ -254,8 +254,9 @@ CMD('completion-at-point', '', '', "Complete the word before point from this buf
   if (!await atPoint(cur())) signal('user-error', 'No completions');
   return false;
 });
-CMD('corfu-next', '', '', 'Highlight the next completion.', () => { const c = E.corfu; if (c) c.index = (c.index + 1) % c.cands.length; return false; });
-CMD('corfu-previous', '', '', 'Highlight the previous completion.', () => { const c = E.corfu; if (c) c.index = (c.index - 1 + c.cands.length) % c.cands.length; return false; });
+const move = (by: number) => { const c = E.corfu; if (c) { c.index = (c.index + by + c.cands.length) % c.cands.length; c.chosen = true; } return false; };
+CMD('corfu-next', '', '', 'Highlight the next completion.', () => move(1));
+CMD('corfu-previous', '', '', 'Highlight the previous completion.', () => move(-1));
 CMD('corfu-insert', '', '', 'Insert the highlighted completion.', async () => { await accept(); return false; });
 CMD('corfu-quit', '', '', 'Close the completion popup.', () => { close(); return false; });
 
@@ -266,7 +267,7 @@ H.beforeKey = async k => {
   if (E.corfu && !E.mini) {
     if (k === 'C-n' || k === '<down>') { await Ed.runCommand(intern('corfu-next'), k); return true; }
     if (k === 'C-p' || k === '<up>') { await Ed.runCommand(intern('corfu-previous'), k); return true; }
-    if (k === 'TAB' || k === 'RET') { await Ed.runCommand(intern('corfu-insert'), k); return true; }
+    if (k === 'TAB' || k === 'RET' && (E.corfu.chosen || !E.corfu.prose)) { await Ed.runCommand(intern('corfu-insert'), k); return true; }
     close();
   }
   return prevBeforeKey ? prevBeforeKey(k) : false;

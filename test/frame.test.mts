@@ -241,8 +241,8 @@ test('feature activation: no agentHub leaves the agent UI and key bindings absen
   assert.deepEqual(L.commandNames().filter((name: string) => agentName.test(name)), []);
   assert.deepEqual(L.variableNames().filter((name: string) => agentName.test(name) && name.endsWith('-map')), []);
   assert.deepEqual([...E.aux.keys()].filter((name: string) => agentName.test(name)), []);
-  assert.equal(L.evalText('(lookup-key global-map "C-c a !")'), false);
-  assert.equal(L.evalText('(lookup-key global-map "C-c a p")'), false);
+  assert.equal(L.evalText('(lookup-key global-map "C-c A !")'), false);
+  assert.equal(L.evalText('(lookup-key global-map "C-c A p")'), false);
 });
 
 test('served replica receives encoding metadata and dispatches the file coding commands', async t => {
@@ -612,8 +612,8 @@ test('served boot binds the palette without enabling Agent Hub commands or keys'
   for (const name of ['agent-sessions', 'agent-prompt-compose', 'agent-session-answer']) {
     assert.equal(L.isCommand(L.intern(name)), false, name);
   }
-  assert.equal(Ed.lookupKey('C-c a p', E.win), undefined);
-  assert.equal(Ed.lookupKey('C-c a !', E.win), undefined);
+  assert.equal(Ed.lookupKey('C-c A p', E.win), undefined);
+  assert.equal(Ed.lookupKey('C-c A !', E.win), undefined);
 });
 
 test('served M-x and buffer completion reuse a narrowed read-only replica', async () => {
@@ -749,7 +749,7 @@ test('E3 H3 gap 4: served boot evaluates the shipped Scheme without buffers; the
   assert.deepEqual(E.buffers.map((b: EdwinCore) => b.name).sort(), ['*Messages*', '*scratch*']);
   assert.equal(Number(L.evalText('(length (buffer-list))')), 2);
   /* The shipped Scheme and init.scm were evaluated without visiting them. */
-  for (const f of ['emacs', 'evil', 'markdown', 'notes-syntax', 'address', 'ai', 'init']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
+  for (const f of ['emacs', 'evil', 'markdown', 'notes-syntax', 'address', 'init']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
   assert.ok(L.isCommand(L.intern('markdown-todo-cycle')) && L.isCommand(L.intern('evil-normal-state')));
   assert.equal(Ed.getBuffer('emacs.scm'), null); assert.equal(Ed.getBuffer('init.scm'), null);
 });
@@ -2008,7 +2008,7 @@ test('R9.12 anchors arrive in meta, move with local and remote edits, and anchor
   assert.equal(b.meta.anchors[0].pos, 6);
   const ack = await c.edit(id, b.sver, [[0, '', 'Y']]); assert.equal(ack.t, 'ack');
   await until(() => b.meta.anchors[0].pos === 7, 'moved by the remote insert');
-  const myId = await sync.anchorAdd(id, 1, 'mine', 'mine-1');
+  const myId = await sync.anchorAdd(sync.buffers.get(id), 1, 'mine', 'mine-1');
   assert.equal(myId, 'mine-1');
   await until(() => b.meta.anchors.length === 2, 'the second anchor');
   assert.equal(await sync.anchorRemove(id, 'mine-1'), true);
@@ -2046,7 +2046,7 @@ test('presence: another writer\'s sel is recorded per buffer with a colour and l
 });
 
 test('writer labels: an agent is named by the agent field edwind attributes it with', () => {
-  assert.equal(sync.writerLabel({ kind: 'agent', agent: 'gptel:notes.md' }), 'gptel:notes.md');
+  assert.equal(sync.writerLabel({ kind: 'agent', agent: 'reviewer:notes.md' }), 'reviewer:notes.md');
   assert.equal(sync.writerLabel({ kind: 'agent' }), 'agent');
 });
 

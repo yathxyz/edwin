@@ -3,9 +3,14 @@
 
 import argparse
 import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import ssl
+import subprocess
+from base64 import urlsafe_b64encode
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from time import monotonic, sleep
+from select import select
+from threading import Lock
+from time import monotonic, time
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -14,7 +19,7 @@ def sse(value):
     return f"data: {data}\n\n".encode()
 
 
-def reply(body, call_id, gate):
+def reply(body, call_id, wait):
     def event(delta, reason=None):
         return sse(
             {
@@ -28,10 +33,9 @@ def reply(body, call_id, gate):
 
     last = body["messages"][-1]
     names = {tool["function"]["name"] for tool in (body.get("tools") or [])}
-    has_pi_fixture = "pi_fixture" in names
-    if last["role"] == "tool" or (has_pi_fixture and last["content"] != "\nRun the legacy Pi fixture"):
+    if last["role"] == "tool":
         yield event({"role": "assistant", "content": "Tool round completed."})
-    elif body.get("tools"):
+    elif names & {"edit_buffer", "second-brain-search"}:
         yield event({"role": "assistant"})
         if "second-brain-search" in names:
             prompt = last["content"]
@@ -44,8 +48,6 @@ def reply(body, call_id, gate):
                     "Cancel reviewed Brain": "wait-fixture",
                     "Redirect reviewed Brain": "redirect-fixture",
                 }.get(prompt, "--literal fixture search")}
-        elif has_pi_fixture:
-            name, args = "pi_fixture", {"literal": "reviewed Pi argument"}
         else:
             name = "edit_buffer"
             args = {"name": "tool.txt", "old": "before-fixture", "new": "after-fixture"}
@@ -66,13 +68,8 @@ def reply(body, call_id, gate):
         return
     else:
         yield event({"role": "assistant", "content": "chat-head-marker"})
-        if gate is not None:
-            deadline = monotonic() + 30
-            while not gate.exists():
-                if monotonic() >= deadline:
-                    raise TimeoutError(f"waiting for {gate}")
-                sleep(0.01)
-        yield event({"content": " chat-tail-marker"})
+        wait()
+        yield event({"content": " second-answer-marker" if sum(m["role"] == "user" for m in body["messages"]) > 1 else " chat-tail-marker"})
     yield event({}, "stop")
     yield sse("[DONE]")
 
@@ -82,11 +79,38 @@ def infill():
     yield sse({"content": "", "stop": True, "stop_type": "eos"})
 
 
+def account(name, expires):
+    """A ChatGPT account as Pi stores it."""
+    claims = {"name": name, "https://api.openai.com/auth": {"chatgpt_account_id": "fixture"}}
+    access = "e30." + urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".x"
+    return {"type": "oauth", "access": access, "refresh": name + "-refresh", "expires": int(expires * 1000)}
+
+
+def account_reply():
+    """The answer of ChatGPT to an account."""
+    item = {"type": "message", "id": "m", "role": "assistant", "content": [{"type": "output_text", "annotations": [], "text": "account-answer-marker"}]}
+    response = {"id": "r", "status": "completed", "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4}}
+    for event in (
+        {"type": "response.created", "response": response},
+        {"type": "response.output_item.added", "item": item | {"content": []}},
+        {"type": "response.content_part.added", "part": {"type": "output_text", "annotations": [], "text": ""}},
+        {"type": "response.output_text.delta", "delta": "account-answer-marker"},
+        {"type": "response.output_item.done", "item": item},
+        {"type": "response.completed", "response": response},
+    ):
+        yield sse(event)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("home", type=Path, help="fresh HOME to populate with fixture inputs")
     parser.add_argument(
         "--gate-chat", action="store_true", help="wait for HOME/chat-continue between chat chunks"
+    )
+    parser.add_argument("--no-key", action="store_true", help="answer chat requests without a key")
+    parser.add_argument(
+        "--account", action="store_true",
+        help="store a ChatGPT account whose token has run out, and be its provider: an HTTPS proxy that HOME/account.pem vouches for",
     )
     opts = parser.parse_args()
     home = opts.home.resolve()
@@ -96,9 +120,33 @@ def main():
     brain_credential = "synthetic-brain-fixture"
     brain_trace = home / "brain-requests.jsonl"
     count = 0
+    lock = Lock()
+    if opts.account:
+        auth, certificate = home / ".pi" / "agent" / "auth.json", home / "account.pem"
+        auth.parent.mkdir(parents=True, mode=0o700)
+        auth.touch(mode=0o600)
+        auth.write_text(json.dumps({"openai-codex": account("old", time() - 1)}), encoding="utf-8")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
+             "-subj", "/CN=Edwin fixture", "-addext", "subjectAltName=DNS:auth.openai.com,DNS:chatgpt.com",
+             "-keyout", home / "account.key", "-out", certificate],
+            check=True, capture_output=True,
+        )
+        tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        tls.load_cert_chain(certificate, home / "account.key")
 
     class Provider(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def wait(self):
+            """Hold the answer until the gate opens; an editor that hangs up meanwhile leaves HOME/chat-closed-N."""
+            deadline = monotonic() + 30
+            while gate is not None and not gate.exists():
+                if monotonic() >= deadline:
+                    raise TimeoutError(f"waiting for {gate}")
+                if select([self.connection], [], [], 0.01)[0]:
+                    (home / f"chat-closed-{self.number}").touch()
+                    raise ConnectionResetError
 
         def brain(self, path, body=None, query=None):
             if self.headers.get("Authorization") != "Bearer " + brain_credential:
@@ -146,14 +194,44 @@ def main():
                 return self.brain(url.path, query=parse_qs(url.query))
             self.send_error(404)
 
+        def do_CONNECT(self):
+            if not opts.account:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.connection = tls.wrap_socket(self.connection, server_side=True)
+            self.rfile, self.wfile = self.connection.makefile("rb"), self.connection.makefile("wb")
+            self.close_connection = False
+
+        def account_post(self):
+            """Renew the token of the account, or answer it. The body of a question is compressed, so only who asks is recorded."""
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            renew = self.path == "/oauth/token"
+            with lock, trace.open("a", encoding="utf-8") as log:
+                log.write(json.dumps({"path": self.path, "renewed": parse_qs(body.decode())["refresh_token"][0]} if renew
+                                     else {"path": self.path, "authorization": self.headers.get("Authorization")}) + "\n")
+            new = account("new", 0)
+            answer = (json.dumps({"access_token": new["access"], "refresh_token": new["refresh"], "expires_in": 3600}).encode() if renew
+                      else b"".join(account_reply()))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json" if renew else "text/event-stream")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+            self.wfile.flush()
+
         def do_POST(self):
             nonlocal count
+            if opts.account:
+                self.account_post()
+                return
             if self.path == "/v1/save":
                 return self.brain(self.path, body=json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             if self.path not in ("/v1/chat/completions", "/infill"):
                 self.send_error(404)
                 return
-            if self.path == "/v1/chat/completions" and self.headers.get("Authorization") != "Bearer " + credential:
+            if self.path == "/v1/chat/completions" and not opts.no_key and self.headers.get("Authorization") != "Bearer " + credential:
                 self.send_error(401, "Missing fixture authorization")
                 return
             self.connection.settimeout(10)
@@ -162,11 +240,15 @@ def main():
                 self.send_error(400, "Expected a bounded JSON request")
                 return
             body = json.loads(self.rfile.read(length))
-            count += 1
-            with trace.open("a", encoding="utf-8") as log:
+            with lock, trace.open("a", encoding="utf-8") as log:
+                count += 1
+                self.number = count
                 log.write(json.dumps({"path": self.path, "body": body}) + "\n")
+            if self.path == "/v1/chat/completions" and body["messages"][-1]["content"] == "Fail here":
+                self.send_error(503)
+                return
             chunks = (
-                reply(body, f"call_fixture_{count}", gate)
+                reply(body, f"call_fixture_{self.number}", self.wait)
                 if self.path == "/v1/chat/completions"
                 else infill()
             )
@@ -186,7 +268,7 @@ def main():
         def log_message(self, *_args):
             pass  # The JSONL trace records requests for the assertions.
 
-    with HTTPServer(("127.0.0.1", 0), Provider) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         origin = f"http://127.0.0.1:{server.server_port}"
         config = home / "config" / "edwin"
         config.mkdir(parents=True, exist_ok=True)
@@ -204,11 +286,11 @@ def main():
             init.write(
                 f'''(set! edwin-start-screen #f)
 (set! corfu-auto #f)
-(set! gptel-backend "openai")
+(set! ai-chat-backend "openai")
+(define-command (fixture-state) (message "state ~a" (ai-chat-state)))
 (set! ai-inline-controller
   (ai-inline
-    (ai-register-backend!
-      (ai-backend "Fixture fill" 'llama-infill "{origin}/infill" "fixture-fill" #f '()))
+    (ai-make-backend "Fixture fill" 'llama-infill :url "{origin}/infill" :models '("fixture-fill"))
     '() '()))
 '''
             )

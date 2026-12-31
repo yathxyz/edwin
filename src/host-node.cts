@@ -30,15 +30,15 @@ interface NodeHostPage {
 }
 /* What a pool thread starts with (core.d.ts EdPoolWorkerData). */
 interface NodeHostWorkerData { k: number; withScheme: boolean; lexSource: string; limits: { SCHEME_TIMEOUT: number; MIRROR_BUDGET: number } }
-/* The named jobs: their functions by name, and the names kept on the main thread. */
-interface NodeHostJobs { fns: Map<string, Function>; localOnly: Set<string> }
+/* The named jobs: their functions by name. */
+interface NodeHostJobs { fns: Map<string, Function> }
 interface NodeHostOpts { scmDir?: string; configDir?: string | null; storage?: NodeHostStorage; workers?: boolean }
 interface NodeHost {
   kind: 'node'; headless: true; storage: NodeHostStorage;
   config(name: string): string | null; userConfig(name: string): string | null; readFile(p: string): string | null;
   loadPath: string[]; page: NodeHostPage;
   onSuspend(f: () => void): void; suspend(): void; whenLoaded(f: () => void): void;
-  clipboard: string; setClipboard(s: string): void; openUrl(target: string, confirmed: boolean): string | null; onCspViolation(f?: unknown): void;
+  clipboard: string; setClipboard(s: string): void; openUrl(target: string, confirmed: boolean): string | null;
   idle(f: () => void): unknown; nextFrame(f: () => void): unknown;
   workers: boolean; workersUnavailable: string | null; workerCount: number; jobs: NodeHostJobs | null;
   makeWorker(data: NodeHostWorkerData): PoolThread;
@@ -105,14 +105,14 @@ class PoolThread {
   unref() { this.thread.unref(); }
 }
 /* The named jobs of server/jobs.mts, for the main thread: the functions by name (the fallback when the
-   pool is off, and what EdPool.define may name) and the names jobs.mts keeps on the main thread. The
+   pool is off, and what EdPool.define may name). The
    module is loaded synchronously (require of an ES module, Node 22.12 and later); where that is not
    possible the pool runs with no threads, as before. */
 function loadJobs(): NodeHostJobs {
   const ns = require(JOBS_FILE) as Record<string, unknown>;
   const fns = new Map<string, Function>();
   for (const k of Object.keys(ns)) if (typeof ns[k] === 'function') fns.set(k, ns[k]);
-  return { fns, localOnly: new Set(Array.isArray(ns.LOCAL_ONLY) ? ns.LOCAL_ONLY : []) };
+  return { fns };
 }
 
 function createHost(opts: NodeHostOpts = {}): NodeHost {
@@ -148,7 +148,6 @@ function createHost(opts: NodeHostOpts = {}): NodeHost {
     clipboard: '',
     setClipboard(s) { this.clipboard = s; },
     openUrl: () => 'Nothing opens here: the desktop program (edwin, edwinclient) opens files and URLs',
-    onCspViolation() {},
     idle: f => setTimeout(f, 0),
     nextFrame: f => setTimeout(f, 0),
     /* The worker pool (R4.47): threads from server/worker.mts, min(6, CPUs - 1) of them, the named jobs of

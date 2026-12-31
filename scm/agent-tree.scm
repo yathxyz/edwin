@@ -790,7 +790,7 @@
         (let ((problems (if (null? (cdr sent)) "" (string-append "; not as before: " (string-join (cdr sent) ", ")))) (from (current-buffer)))
           (guard (e (#t (message "The new session started and is in the list of agents, but its history did not open: ~a~a" (condition/report-string e) problems)))
             (agent-history-open (car sent) from)
-            (message "The new session started. It asks before it acts; C-c a ! answers it~a" problems))))
+            (message "The new session started. It asks before it acts; C-c A ! answers it~a" problems))))
        (else
         (let* ((agent (vector-ref sent 0)) (r (vector-ref sent 1)) (here agent-tree--state)
                (own (find (lambda (t) (agent-same? (agent-tree--agent t) agent)) (agent-tree--trees))))

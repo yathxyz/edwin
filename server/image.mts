@@ -35,7 +35,7 @@ import { fileURLToPath } from 'node:url';
 import { writeAtomic, sha256 } from './files.mts';
 import { ProtoError } from './proto.mts';
 import { ProtectedFileError, type AgentAuthority } from './agent-files.mts';
-import type { By, ImageMsg, VarMsg, EchoMsg } from './proto.mts';
+import type { AiModelsMsg, By, ImageMsg, VarMsg, EchoMsg } from './proto.mts';
 import type { Server, Lisp, SchemeValue } from './main.mts';
 import type { Client } from './session.mts';
 import type { SBuf } from './buffers.mts';
@@ -264,8 +264,8 @@ export class ImageLog extends ImageStore {
     }
     return notes.length ? notes.join('\n') : null;
   }
-  /* To every frame and web client (never cli): image, var and msg (R4.15, R4.18). */
-  broadcast(obj: ImageMsg | VarMsg | EchoMsg, bulkish = false) {
+  /* To every frame and web client (never cli): image, var and msg (R4.15, R4.18), and that another model is the default. */
+  broadcast(obj: ImageMsg | VarMsg | EchoMsg | AiModelsMsg, bulkish = false) {
     for (const c of this.server!.clients) if (c.hello && !c.closed && (c.kind === 'frame' || c.kind === 'web')) { if (bulkish) c.sendBulkish(obj); else c.sendBulk(obj); }
   }
   /* image?{from} (§7.4): the entries after FROM as image messages of at most 100 forms, then the current

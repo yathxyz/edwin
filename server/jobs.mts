@@ -4,9 +4,8 @@
    fn.toString() into the blob each worker is built from. edwind runs with code generation from strings
    disabled, so a worker is a file (worker.mts) that imports this module, and a job runs on a thread only
    when it is exported here under the name EdPool.run and EdPool.map use. EdPool.define(name, fn) in edwind
-   accepts an exported name (FN is then the main-thread version, used when the pool is off), accepts a
-   name in LOCAL_ONLY as a main-thread job, and refuses any other name: no function's source crosses to a
-   thread. Every export here is registered with the pool when pool.ts loads, so a job needs no define call.
+   accepts an exported name (FN is then the main-thread version, used when the pool is off) and refuses any
+   other name: no function's source crosses to a thread. Every export here is registered with the pool when pool.ts loads, so a job needs no define call.
 
    A job is (args, ctx) => value and must be pure: nothing from the editor, the process or the file system.
    ctx.buffer(id) is the text of a buffer the caller passed (opts.buffers, or a buffer in ARGS), ctx.rope(id)
@@ -117,9 +116,6 @@ export function grep(it: { text?: string; id?: string; from?: number; to?: numbe
   }
   return { hits: Int32Array.from(hits), truncated: n >= ctx.args.max };
 }
-
-/* Jobs defined only by the core run on the editor thread in edwind. */
-export const LOCAL_ONLY = ['gptel-grep'];
 
 /* Jobs of other server modules, one line each, added by their owners:
    export * from './notes-job.mts'; */

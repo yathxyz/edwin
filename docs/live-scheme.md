@@ -43,7 +43,10 @@ inspector, `n` and `p` page through large objects. The transcript and prompts ar
 
 The REPL and source evaluation use the same global environment: the local image in standalone
 Edwin, or the daemon image in `edwinclient`. `M-x eval-in-frame` and Evil `:(…)` deliberately
-address the frame itself. A form sent from a source buffer retains its source location and leaves
+address the frame itself. So do `M-:` and `C-x C-e` with a form about the buffer you are in: a
+variable that has a value of its own there, `setq-local`, or a call of a procedure whose name has
+the property `in-frame`, as in `(put 'my-procedure 'in-frame #t)`. A `begin` of such forms is one
+too. A form sent from a source buffer retains its source location and leaves
 any draft REPL input intact. Output from the current output port is added during evaluation, before
 the result. Attached output has a per-evaluation limit; the transcript marks truncation.
 `C-c C-c` in the REPL or `C-g` interrupts the running evaluation.
@@ -122,6 +125,21 @@ The initial Scheme view took 20.85 and 26.67 ms respectively. The general table 
 format repeated metadata once, broadcast uniform columns and install text and face ranges in one
 edit. Slow local metadata scans give the event loop a turn between batches. These measurements
 are not a bound on a cold or remote filesystem.
+
+## A line above the text
+
+`header-line-format` is the line above the text of a window: a text, a procedure that gives one, or
+`#f` for no such line. `set!` it for one buffer, `set-default` for all of them.
+
+```scheme
+(add-hook! 'text-mode-hook
+  (lambda ()
+    (set! header-line-format
+      (lambda () (string-append (buffer-name) "  line " (number->string (line-number-at-pos)))))))
+```
+
+The procedure is called in the buffer, at the window's point, each time the window is drawn, so it has
+to be quick and cannot wait for anything. An error in it is shown in the line.
 
 ## Reading and editing text without moving point
 

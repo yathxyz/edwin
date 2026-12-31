@@ -33,8 +33,6 @@ mod standalone_image;
 mod standalone_merge;
 #[path = "standalone_scheme_http/mod.rs"]
 mod standalone_scheme_http;
-#[path = "standalone_usage/mod.rs"]
-mod standalone_usage;
 
 mod common;
 #[path = "common/remote_files.rs"]
@@ -1557,11 +1555,11 @@ fn command_catalog_keeps_editor_commands_visible_in_standalone() {
     let d = workdir("commands-standalone");
     let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
     for name in [
-        "find-file", "ai-agent", "ai-chat-use-external", "ai-chat-export-to-agent", "ai-chat-import-pi",
-        "pi-send", "pi-steer", "pi-abort", "pi-model", "pi-forget", "second-brain-status",
+        "find-file", "ai-chat", "ai-chat-rewrite", "ai-review",
+        "microagent", "ai-chat-menu", "ai-chat-abort", "ai-chat-add-context", "ai-chat-set-topic", "second-brain-status",
         "notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild",
         "markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes",
-        "recover-unsaved-edits", "buffer-history", "undo-writer", "model-usage",
+        "recover-unsaved-edits", "buffer-history", "undo-writer", "ai-login",
         "image-checkpoint", "image-generations", "image-rollback", "image-restart",
         "agent-sessions", "agent-session-open", "agent-session-answer", "agent-session-cancel",
         "agent-session-remove", "agent-prompt-compose", "agent-prompt-open", "agent-prompt-send",
@@ -1577,7 +1575,7 @@ fn command_catalog_keeps_editor_commands_visible_in_standalone() {
         let c = client(&d);
         let attached = catalog(&mut Pty::spawn_program(&d, &c, &["--socket", &up.socket], &[]), &d);
         up.finish();
-        assert!(attached.contains("find-file") && attached.contains("ai-agent"));
+        assert!(attached.contains("find-file") && attached.contains("ai-chat"));
         assert_eq!(attached.contains("agent-session-start"), hub_enabled);
         let missing: Vec<_> = attached.difference(&standalone)
             .filter(|name| !ATTACHMENT_ONLY.contains(&name.as_str()))
@@ -3598,52 +3596,13 @@ fn standalone_backend_registration_selects_a_local_model() {
     t.wait_for(0, b"scheme>");
     let from = t.out.len();
     t.keys(concat!(
-        "(begin (ai-register-backend! (ai-backend \"Fixture\" 'openai-chat ",
-        "\"http://127.0.0.1:8080/v1/chat/completions\" \"m\" #f '())) ",
-        "(set! gptel-backend \"Fixture\") ",
-        "(let ((info (gptel-backend-info))) ",
+        "(begin (set! ai-chat-backend (ai-make-backend \"Fixture\" 'openai-chat ",
+        ":url \"http://127.0.0.1:8080/v1\" :models '(\"m\"))) ",
+        "(let ((info (ai-backend-info ai-chat-backend))) ",
         "  (and (assq-ref info 'usable) (equal? (assq-ref info 'models) '(\"m\")) (+ 1234 4567))))\r"
     ));
     // An evaluated number is a single syntax-colored segment, unlike a printed list.
     t.wait_for(from, b"5801");
-    t.keys("\x18\x03");
-    assert_eq!(t.exit(), 0);
-}
-
-#[test]
-fn standalone_gptel_creates_saved_notes_in_a_fresh_workspace() {
-    let d = workdir("gptel-saved-notes");
-    let root = d.join("roam/chats");
-    assert!(!root.exists());
-
-    let mut t = Pty::spawn(&d, &["-nw", "-f", "gptel-chat"], &[]);
-    t.wait_for(0, b"Chat topic:");
-    let from = t.out.len();
-    t.keys("Offline fixture\r");
-    t.wait_for(from, b"gptel-preset");
-
-    let chat = std::fs::read_dir(&root)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.to_string_lossy().ends_with("-offline_fixture.md"))
-        .unwrap();
-    assert!(read(chat).contains("# Offline fixture\n"));
-    assert!(read(root.join("memory.md")).contains("# Assistant memory\n"));
-    t.keys("\x18\x03");
-    assert_eq!(t.exit(), 0);
-}
-
-#[test]
-fn standalone_pi_note_can_be_saved_without_a_daemon() {
-    let d = workdir("pi-local-note");
-    let note = d.join("pi/chat.md");
-    assert!(!note.exists());
-
-    let mut t = Pty::spawn(&d, &["-nw", "-f", "pi"], &[]);
-    t.wait_for(0, b"chat.md");
-    t.keys("\x18\x13");
-    let text = t.wait_until("saved local pi note", |_| std::fs::read_to_string(&note).ok());
-    assert_eq!(text, "## You\n\n");
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }

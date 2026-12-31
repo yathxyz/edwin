@@ -65,7 +65,7 @@ export async function clientSurface(socket: string, files: string[], kind: 'brow
     ctx.EdHost.nextFrame = schedule('frame'); ctx.EdHost.idle = schedule('idle');
   }
   // These registrations are private or no-ops on some hosts; observe the boundary as well as the DOM.
-  observe(ctx.EdHost, 'host', ['onSuspend', 'whenLoaded', 'onCspViolation']);
+  observe(ctx.EdHost, 'host', ['onSuspend', 'whenLoaded']);
   observe(ctx.EdHost.page, 'page', ['onResize', 'onMedia', 'onFontsLoaded']);
   for (const name of files) {
     const s = coreSource(name); vm.runInContext(s.text, ctx, { filename: s.filename });

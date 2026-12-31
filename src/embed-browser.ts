@@ -71,7 +71,7 @@ function embedHost(box: HTMLElement): EdHost {
     },
     onSuspend() {}, whenLoaded(f) { f(); },
     clipboard: '', setClipboard(text) { this.clipboard = text; },
-    openUrl: () => 'Opening links is disabled in Edwin embeds', onCspViolation() {},
+    openUrl: () => 'Opening links is disabled in Edwin embeds',
     idle: f => win.setTimeout(f, 0), nextFrame: f => win.requestAnimationFrame(f),
   };
 }
@@ -417,7 +417,7 @@ function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain',
     for (const map of ['vc-conflict-mode-map', 'grep-mode-map', 'xref-mode-map', 'flymake-diagnostics-buffer-mode-map', 'excerpt-list-mode-map'])
       L.set(map, new Ed.Keymap(map));
     // markdown.scm requires these; the embed has no second-brain and runs fences only in runScheme's sealed environment.
-    for (const feature of ['brain', 'babel', 'pi']) L.call('provide', [L.intern(feature)]);
+    for (const feature of ['brain', 'babel']) L.call('provide', [L.intern(feature)]);
     Ed.boot({ served: true, deferScratchMode: true }); // Reuse local boot without exposing the shipped settings as editable buffers.
     Ed.resetBuffers([buffer, Ed.getBuffer('*Messages*')!]);
     Ed.setWindowBuffer(buffer, Ed.E.sel);

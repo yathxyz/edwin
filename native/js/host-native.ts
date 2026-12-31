@@ -533,7 +533,6 @@ const deliver: EdNativeProcHandler = (id, kind, data) => {
   on(kind, data);
 };
 const proc: EdHostProc = {
-  pinnedLaunches: N.procPinsAvailable?.() === true,
   supportsStartGate: N.procStartGateAvailable?.() === true,
   vcProgram: N.vcProgram,
   ...(N.gitViewOpen && N.gitViewClose ? { gitView(common: string, object: string, refs: string, data: string) {
@@ -787,7 +786,6 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     clipboard: '', onClipboard: null,
     setClipboard(s) { this.clipboard = String(s); if (this.onClipboard) this.onClipboard(this.clipboard); },
     openUrl: (target, confirmed) => N.openExternal ? N.openExternal(target, confirmed) : 'Opening external files and URLs is not supported on this platform',
-    onCspViolation() {},
     idle: f => setTimeout(f, 0),
     nextFrame: f => setTimeout(f, 0),
     workers: true, makeWorkerSource,
@@ -923,7 +921,6 @@ function remoteFrameHost(): Decided<EdHost> {
       return this.onClipboard?.(target, ': the address, as links do not open from this frame')
         ? 'Links do not open from this frame; the address is on the clipboard' : 'Links do not open from this frame';
     },
-    onCspViolation() {},
     idle: f => setTimeout(f, 0),
     nextFrame: f => setTimeout(f, 0),
     syntax: N.synParse ? syntax : undefined,

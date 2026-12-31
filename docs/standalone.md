@@ -49,7 +49,7 @@ To serve Edwin to other machines, use `services.edwind.front` behind an authenti
 
 ## Native coverage
 
-Local file editing, Dired, disk diff and revert, undo, project search, SSH files, compilation, language servers, native modules, editor jobs, Markdown editing and reviewed Babel, second-brain CLI commands, model chat, inline completion, and reviewed `ai-agent` turns do not need edwind. `room` reports local buffer sizes, `list-threads` reports the local evaluator and worker pool, the inspector pages through large values, and a cooperative Scheme evaluation can use `future-wait`.
+Local file editing, Dired, disk diff and revert, undo, project search, SSH files, compilation, language servers, native modules, editor jobs, Markdown editing and reviewed Babel, second-brain CLI commands, model chat and inline completion do not need edwind. `room` reports local buffer sizes, `list-threads` reports the local evaluator and worker pool, the inspector pages through large values, and a cooperative Scheme evaluation can use `future-wait`.
 
 SSH visits, disk checks, and reverts work on hosts whose Python lacks extended-attribute APIs. SSH saves, exports, and recovery writes need those APIs to verify permissions; Edwin refuses to write when it cannot verify them.
 
@@ -127,10 +127,6 @@ relocate when the file changes on disk.
 Scheme `http-request` runs directly from standalone Edwin. It streams chunks
 to `:on-chunk`, accepts origin-bound `(credential NAME)` handles, and refuses
 credentialed redirects to another origin. Plain HTTP is limited to loopback.
-`model-usage` reads a persistent `usage.jsonl` in the configured state directory
-and groups chat, GPTel and infill usage by model, caller and backend.
-`model-requests` shows current requests.
-
 Standalone has its own Scheme image journal and checkpoints under
 `$XDG_STATE_HOME/edwin/scheme-image`. Definitions evaluated interactively
 replay after `init.scm`, except those run from a file in the configuration
@@ -141,18 +137,10 @@ has a value of is recorded. `image-log`, `image-problems`, `image-compact`,
 Rollback and restart relaunch Edwin after you save or discard any modified
 buffers. Set `EDWIN_IMAGE_SAFE=1` to skip init and replay for recovery.
 
-On Linux, [reviewed external ACP agents](ai-external.md) connect directly to
-standalone Edwin over the approved child's stdio. The initiating frame reviews
-the pinned executable, directory and literal arguments, plus stdin for
-`ai-program`. ACP permissions are once-only and chat export is typed-only.
-Platforms without executable pinning cannot launch these reviewed children.
-
-Markdown `pi` runs in the local AI owner. `pi-send`, `pi-steer`, `pi-abort`,
-`pi-model`, `pi-forget`, and non-GPTel Markdown chat bindings use the local
-session. `define-pi-tool` registers reviewed tools for loopback models.
-Finished session text is saved in `pi/` under the configured state directory
-or `$XDG_STATE_HOME/edwin`. `ai-chat-import-pi` reads that local saved text;
-it does not import tool traffic or grant typed provenance.
+Use `M-x ai-login` to connect a Pi provider, and `C-c a` to choose a model. Ask in any
+buffer with [`C-c i`](ai-chat.md), or open [`M-x microagent`](ai-chat.md#the-microagent-page) for a Markdown page.
+The native package starts a private Node helper for Pi AI, one per model
+round. Pi handles each built-in provider connection. Edwin owns request policy and the live buffer.
 
 ### Agent hub sessions
 
@@ -206,10 +194,10 @@ agenda is shown, Edwin asks about every five seconds whether something changed. 
 agenda that could not be read again keeps its lines; a change made from one goes on top of what the line showed, so one
 that somebody else made meanwhile is never overwritten unseen.
 
-The opt-in [`ai-brain-tools`](ai-tools.md#enable-second-brain-explicitly) don't use that client. They ask the service
+The [`second-brain-search` and `second-brain-add`](ai-tools.md#tools-that-come-with-edwin) tools don't use that client. They ask the service
 directly, without following redirects, with a key of their own from `brain` in `edit.json`: `brain.url` (HTTPS, or
 HTTP on loopback), `brain.credential` (a file name under `CREDENTIALS_DIRECTORY`) and optional `brain.noteTags`.
-Each query or note is reviewed separately; reads return at most five titles and keep their second-brain-memory provenance.
+Each query or note is reviewed separately; reads return at most five titles.
 
 ## Remaining gaps
 

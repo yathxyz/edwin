@@ -2,28 +2,24 @@
 import { installAi } from '../../server/ai.mts';
 import { brainConfig, brainMemoryPlan } from '../../server/ai-brain-memory.mts';
 import type { BrainConfig } from '../../server/ai-brain-memory.mts';
-import { installAiExternal } from '../../server/ai-external.mts';
+import { piRound, piCatalog, piFileName, connectPi, ambientAccounts } from './pi-provider.mts';
 import { byteLength } from '../../server/ai-owner.mts';
-import type { AiBuffer, AiClient, AiFrame, AiModels, AiOwner, AiThread, AiThreadOptions } from '../../server/ai-owner.mts';
-import { DEFAULT_BACKEND, DEFAULT_TIERS, Gate, INFILL_DEADLINE_MS, isChatBackend, isLoopbackHost, MAX_CONCURRENT, ProviderModels, RoundDelta } from '../../server/ai-models.mts';
+import type { AiBuffer, AiClient, AiModels, AiOwner, AiThread, AiThreadOptions } from '../../server/ai-owner.mts';
+import { piLogins, Gate, INFILL_DEADLINE_MS, isChatBackend, isLoopbackHost, MAX_CONCURRENT, ProviderModels } from '../../server/ai-models.mts';
 import type { ModelHttpResponse, ModelURL } from '../../server/ai-models.mts';
-import type { Backend, RoundResult } from '../../server/ai-models.mts';
-import { defineModelAccounting, driveModelRoundG, legacyModelCaller, ModelAccounting } from '../../server/ai-model-accounting.mts';
+import { driveModelRoundG, modelSlotG } from '../../server/ai-model-slot.mts';
 import { installSchemeHttp } from '../../server/scheme-http.mts';
 import type { SchemeHttpHop } from '../../server/scheme-http.mts';
-import { Aborted, jsonToScheme } from '../../server/scheme-values.mts';
+import { Aborted } from '../../server/scheme-values.mts';
 import type { WireMessage } from '../../server/proto.mts';
 import type { SchemeGen } from '../../server/threads.mts';
 import { merge3 } from '../../src/disk-merge.mts';
 import { installStandaloneAnchors } from './anchors-runtime.mts';
 import { installStandaloneAgentHub } from './agent-hub-runtime.mts';
-import { standaloneExternal } from './ai-external-runtime.mts';
 import { installStandaloneBoard } from './board-runtime.mts';
 import { installStandaloneHistory } from './history-runtime.mts';
 import { installStandaloneImage } from './image-runtime.mts';
 import { installStandaloneNotes } from './notes-runtime.mts';
-import { standaloneUsageStorage } from './model-usage-storage.mts';
-import { installStandalonePi, standalonePiStorage } from './pi-runtime.mts';
 import { installStandaloneProcesses } from './process-runtime.mts';
 
 type NativeUrl = { url: string; protocol: string; hostname: string; port: string; origin: string; pathname: string; search: string };
@@ -193,7 +189,8 @@ function install() {
   const brainKeys = [envPath('SECOND_BRAIN_KEY_FILE'), envPath('SECOND_BRAIN_OWNER_KEY_FILE')].filter((p): p is string => !!p);
   const resolvedRoots = (paths: (string | null | undefined)[]) => paths
     .filter((p): p is string => !!p).flatMap(p => [H.resolve(p), H.truename(p)]);
-  const privateRoots = resolvedRoots([credentialDir, ...brainKeys, '~/.ssh', '~/.config/systemd',
+  const piFile = piFileName();
+  const privateRoots = resolvedRoots([piFile, credentialDir, ...brainKeys, '~/.ssh', '~/.config/systemd',
     '~/.local/share/systemd', ...(config.refusePaths ?? [])]);
   const protectedRoots = [...privateRoots, ...resolvedRoots([H.STATE_DIR, config.stateDir])];
   const underProtected = (file: string, roots: string[]) => roots.some(root => file === root || relative(file, root) !== null);
@@ -250,6 +247,10 @@ function install() {
   const brainCredential = (config.brain as { credential?: unknown } | null | undefined)?.credential;
   const readModelCredential = (name: string) => name === brainCredential ? null : readCredential(name);
   const models = new ProviderModels({
+    piCatalog, piFile, piMetadata: () => {
+      const entry = N.lstat(piFile);
+      return entry?.kind === 'file' && !(entry.mode & 0o077) ? readText(piFile, 1024 * 1024) : null;
+    }, env: name => N.env(name) || undefined, piRound,
     byteLength, readCredential: readModelCredential, open,
     parseUrl: parseNativeHttpUrl,
     async sleep(ms, signal) {
@@ -271,34 +272,32 @@ function install() {
   const commands = new Map<string, Parameters<AiOwner['defineCommand']>[1]>();
   const handlers = new Map<string, Parameters<AiOwner['onMessage']>[1]>();
   const disconnects: Array<Parameters<AiOwner['onDisconnect']>[0]> = [];
-  const fileBuffers = new WeakMap<EdBuffer, AiBuffer>(), byId = new Map<string, EdBuffer>();
+  const fileBuffers = new WeakMap<EdBuffer, AiBuffer>();
   const clients = new WeakMap<EdFrame, AiClient>();
-  const frames = new WeakMap<AiClient, AiFrame>();
+  const closing = new WeakMap<AiClient, Set<() => void>>();
   const fileBuffer = (b: EdBuffer) => !!b.file && absolute(b.file) && !Ed.hooks.remoteFiles?.isPath(b.file) && !b.shared;
   function ofEd(b: EdBuffer): AiBuffer | null {
-    if (!fileBuffer(b) && byId.get(`name:${b.name}`) !== b) return null;
+    if (!fileBuffer(b)) return null;
     let ref = fileBuffers.get(b);
     if (!ref) {
       ref = { id: String(b.id), ed: b, get file() { return b.file; }, get ver() { return b.ver; }, get readOnly() { return b.readOnly; } };
-      fileBuffers.set(b, ref); byId.set(ref.id, b);
+      fileBuffers.set(b, ref);
     }
     return ref;
   }
-  const live = (id: string) => {
-    const b = byId.get(id);
-    return b && E.buffers.includes(b) ? b : null;
-  };
+  const live = (id: string) => E.buffers.find(b => String(b.id) === id) ?? null;
   function clientFor(frame: EdFrame | null): AiClient | null {
     if (!frame || !E.frames.includes(frame)) return null;
     const existing = clients.get(frame);
     if (existing) return existing;
     const listeners = new Set<() => void>();
     const client: AiClient = {
-      kind: 'frame', device: 'standalone', get closed() { return !E.frames.includes(frame); },
+      kind: 'frame', get closed() { return !E.frames.includes(frame); },
       buffers: { has: ref => live(ref.id) === ref.ed && ofEd(ref.ed) === ref },
       send(message: WireMessage) {
         if (client.closed) return;
-        if (message.t === 'ai.inline') globalThis.EdInline?.localMessage(message, frame);
+        if (message.t === 'ai.event') Ed.ai.onEvent(message as WireMessage & { ticket: number; kind: string });
+        else if (message.t === 'ai.inline') globalThis.EdInline?.localMessage(message, frame);
         else if (message.t === 'msg' && typeof message.text === 'string') {
           if (E.frame === frame) Ed.message(message.text);
           else frame.echo = message.text;
@@ -307,8 +306,7 @@ function install() {
       },
     };
     clients.set(frame, client);
-    frames.set(client, { id: frame.id, get closed() { return client.closed; }, client,
-      onClose(fn) { listeners.add(fn); return () => { listeners.delete(fn); }; } });
+    closing.set(client, listeners);
     const off = Ed.onFrameEvent(ev => {
       if (ev.frame !== frame || !client.closed) return;
       off();
@@ -320,29 +318,26 @@ function install() {
   }
 
   let current: AiThread | null = null;
-  function spawn(body: (thread: AiThread) => SchemeGen, opts: AiThreadOptions, command = false, typed: string | null = null): AiThread {
-    const client = opts.client ?? null, frame = client ? frames.get(client)! : null;
+  function spawn(body: (thread: AiThread) => SchemeGen, opts: AiThreadOptions, command = false): AiThread {
+    const client = opts.client ?? null, listeners = client && closing.get(client);
     const writer = opts.by?.kind === 'agent' ? `agent:${opts.by.agent}` : null;
     const ts = new S.ThreadState(opts.name ?? 'AI');
     ts.canSuspend = true;
     let buffer = opts.buffer ?? E.current, done = false, pending: { error: SchemeValue } | undefined;
     let cancelWait: ((value: { error: SchemeValue }) => void) | undefined;
     const result = Promise.withResolvers<SchemeValue>();
-    const thread: AiThread = {
-      client, frame, rid: null, ts, done: result.promise, ask: null,
-      takePromptedText(text) {
-        if (!frame || frame.closed || typed !== text) return false;
-        typed = null; return true;
-      },
-      kill() { return thread.interrupt(new Aborted()); },
-      interrupt(error) {
-        if (done || ts.unwinding) return false;
-        Ed.cancelLifecycleTask(ts);
-        if (cancelWait) cancelWait({ error }); else pending = { error };
-        return true;
-      },
+    const interrupt = (error: SchemeValue) => {
+      if (done || ts.unwinding) return false;
+      Ed.cancelLifecycleTask(ts);
+      if (cancelWait) cancelWait({ error }); else pending = { error };
+      return true;
     };
-    const retire = frame?.onClose(() => thread.interrupt(new S.SchemeError('quit', 'The calling editor frame closed', [])));
+    const thread: AiThread = {
+      client, rid: null, done: result.promise,
+      kill: () => interrupt(new Aborted()),
+    };
+    const closed = () => { interrupt(new S.SchemeError('quit', 'The calling editor frame closed', [])); };
+    listeners?.add(closed);
     void result.promise.catch(() => {});
     void (async () => {
       await Promise.resolve();
@@ -384,7 +379,7 @@ function install() {
           cancelWait = undefined;
         }
       } catch (e) { result.reject(e); }
-      finally { done = true; Ed.finishLifecycleTask(ts); retire?.(); }
+      finally { done = true; Ed.finishLifecycleTask(ts); listeners?.delete(closed); }
     })();
     return thread;
   }
@@ -393,32 +388,16 @@ function install() {
     get current() { return current; },
     spawn: (body, opts) => spawn(body, opts),
   });
-  const external = standaloneExternal();
 
   const owner: AiOwner = {
-    Ed, L, log, sha256: N.aiSha256, randomUUID: () => crypto.randomUUID(),
-    isLoopback: url => models.isLoopback(url),
+    Ed, L, log,
     recipient(endpoint) { const u = N.aiHttpUrl(endpoint); return u ? u.origin + u.pathname : null; },
     brainMemory,
-    installExternal: api => installAiExternal(owner, api, external),
     threads: {
       get current() { return current; }, spawn,
-      *askReview(thread, kind, prompt, preview, launch) {
-        const frame = E.frame;
-        if (!frame || thread.frame?.id !== frame.id || thread.frame.closed) return { review: true, approved: false };
-        const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
-        thread.ask = cancel;
-        try {
-          const review = kind === 'ai-launch' && launch
-            ? external.review(launch, preview, cancel)
-            : Ed.hooks.aiReview!(kind, prompt, preview, cancel);
-          return yield new S.Block(review, 'AI review');
-        }
-        finally { thread.ask = null; cancel.cancelled = true; cancel.onCancel?.(); }
-      },
     },
     files: {
-      identity, relative, absolute, config: configFile, resolve: H.resolve, canonical: H.truename,
+      identity, relative, absolute, config: configFile, resolve: H.resolve, read: readText,
       protected: protectedFile,
       checkNamed(file) {
         // Credential files can be hard-linked out of their directory. Match by identity too.
@@ -427,73 +406,37 @@ function install() {
           if (N.sameFile(file, H.join(credentialDir, name))) throw fail('Protected AI source');
       },
     },
-    buffers: {
-      ofEd, live: id => { const b = live(id); return b ? ofEd(b) : null; },
-      createChat(id, name, text) {
-        const b = Ed.getBufferCreate(name);
-        b.mode = 'special-mode'; b.text = text; b.modified = false; b.readOnly = true;
-        byId.set(id, b);
-        return b;
-      },
-      editChat(b, at, remove, text) {
-        Ed.applyOps(b, [[at, b.rope.slice(at, at + remove), text]], 'ai-chat');
-        b.modified = false;
-        Ed.scheduleRender();
-      },
-      mayExport: (_client, b) => E.current === b,
-      onKilled(fn) {
-        const prev = Ed.hooks.bufferKilled;
-        Ed.hooks.bufferKilled = b => {
-          prev?.(b);
-          byId.delete(`name:${b.name}`); byId.delete(String(b.id));
-          fn(b);
-        };
-      },
-      flush: () => null, // A standalone view has no shared journal to flush.
-    },
+    buffers: { ofEd, live: id => { const b = live(id); return b ? ofEd(b) : null; } },
     defineCommand: (name, fn) => { commands.set(name, fn); },
     onMessage: (name, fn) => { handlers.set(name, fn); },
     onDisconnect: fn => { disconnects.push(fn); }, conditionOf,
   };
   const gate = new Gate(MAX_CONCURRENT);
-  const stateRoot = H.resolve(config.stateDir || H.STATE_DIR);
-  const piStorage = standalonePiStorage(owner, stateRoot, file => underProtected(file, privateRoots));
-  owner.readPiChat = name => {
-    try { return piStorage.importChat(name); }
-    // The shared importer reports only public validation errors, never reader details.
-    catch (e) { throw fail(e instanceof Error ? e.message : 'Cannot import that saved pi log'); }
-  };
-  const usageKeyPaths = new Set(brainKeys.map(key => H.resolve(key)));
-  const accounting = new ModelAccounting(S, standaloneUsageStorage(stateRoot, file => {
-    // A configured token must not become the usage ledger even if it does not exist yet.
-    if (usageKeyPaths.has(file)) throw fail('Protected AI source');
-    owner.files.checkNamed(file);
-  }), log);
   const normalized = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;
   const sharedModels: AiModels = {
+    provider: models,
     backendNamed: (b, who) => models.backendNamed(normalized(b), who),
     infillBackend: b => models.infillBackend(normalized(b)),
     resolve: (b, tier, model) => models.resolve(b, tier, model),
     *singleRoundG(b, req, checkSend, receive) {
       const signal = new AbortRound();
-      return yield* accounting.trackG(gate, b, req, error => signal.abort(error), (deadline, usage) =>
-        driveModelRoundG(S, models.singleRound(b, req, { signal, deadline, checkSend, usage }), signal, receive), true);
+      return yield* modelSlotG(S, gate, error => signal.abort(error), deadline =>
+        driveModelRoundG(S, models.singleRound(b, req, { signal, deadline, checkSend }), signal, receive));
     },
     *infillG(b, req, checkSend, receive) {
       const signal = new AbortRound();
-      return yield* accounting.trackG(gate, b, req, error => signal.abort(error), deadline =>
-        driveModelRoundG(S, models.infill(b, req, { signal, deadline, checkSend }), signal, receive), true, INFILL_DEADLINE_MS);
+      return yield* modelSlotG(S, gate, error => signal.abort(error), deadline =>
+        driveModelRoundG(S, models.infill(b, req, { signal, deadline, checkSend }), signal, receive), INFILL_DEADLINE_MS);
     },
   };
-  const boundary = installAi(owner, sharedModels);
+  installAi(owner, sharedModels);
   const currentBackend = () => {
-    const value = models.backends.get(String(normalized(L.get('gptel-backend'))));
+    const chosen = normalized(Ed.defaultValue('ai-chat-backend'));
+    if (!chosen) models.discoverPi(); // He chose none: an account made since the start counts too.
+    const value = models.backends.get(String(chosen || models.preferred()));
     if (value && isChatBackend(value)) return value;
-    const fallback = models.backends.get(DEFAULT_BACKEND);
-    if (fallback && isChatBackend(fallback)) return fallback;
-    const first = models.chatBackends().next().value;
-    if (first) return first;
-    throw fail(configError || 'No chat backend configured. See docs/ai-backends.md.');
+    if (configError) throw fail(configError);
+    return false;
   };
   installSchemeHttp(L, models, {
     parseUrl: url => parseNativeHttpUrl(url, true), byteLength, readCredential: readModelCredential, open: openHttp(S, true),
@@ -502,19 +445,25 @@ function install() {
       return { signal, abort: reason => signal.abort(reason) };
     },
   });
-  L.D('%current-backend', '', 'The backend gptel-backend names, or a configured default.', currentBackend);
-  L.D('%backend', 'name-or-backend', 'Resolve a named chat backend.', ([b]: SchemeValue[]) => sharedModels.backendNamed(b));
-  L.D('%backend-info', 'name-or-backend', 'Describe a configured model backend.', ([b]: SchemeValue[]) => jsonToScheme(S, models.backendInfo(sharedModels.backendNamed(b))));
-  L.D('%backend-usable?', 'name-or-backend', 'Whether a configured model backend can be used.', ([b]: SchemeValue[]) => models.usable(sharedModels.backendNamed(b)));
-  L.D('%gptel-note-buffer?', 'buffer', 'Whether BUFFER is a GPTel chat under the notes directory.', ([b]: SchemeValue[]) =>
-    L.call('gptel-chat-buffer?', [b, H.truename(H.env('EDWIN_NOTES_DIR') || H.join(H.HOME, 'notes'))]));
-  const first = models.chatBackends().next().value;
-  if (first) L.set('gptel-backend', first.name);
-  L.defvar('gptel-tiers', jsonToScheme(S, models.backends.get(DEFAULT_BACKEND)?.tiers || DEFAULT_TIERS), 'Alist of tier name to model for the default backend (R12.6).');
-  defineModelAccounting(S, accounting, (name, args, doc, fn) => L.D(name, args, doc, fn));
-  installGptel(owner, sharedModels, boundary);
-  installStandalonePi(owner, sharedModels, boundary, piStorage, notes);
-  for (const name of ['models.scm', 'gptel.scm', 'ai-agent.scm']) L.evalText(N.shippedConfig(name)!);
+  L.D('%pi-refresh', '', 'Read newly connected Pi accounts.', () => { models.discoverPi(); return false; });
+  L.D('%pi-logins', '', 'Pi sign-in methods.', () => S.listOf(piLogins(piCatalog).map(l => l.label)));
+  const login = L.D('%ai-login', 'choice', 'Connect to Pi.', () => { throw fail('Use M-x ai-login'); });
+  login.gen = function* ([choice]: SchemeValue[]) {
+    if (configError) throw fail(configError);
+    yield new S.Block(connectPi(selected => {
+      const name = models.discoverPi(selected);
+      if (!name) return Ed.message('This account offers no chat models. Choose another provider with M-x ai-login.');
+      L.call('ai-login--done', [name]);
+    }, S.str(choice, 'ai-login')), 'a sign-in');
+    return false;
+  };
+  L.D('%current-backend', '', 'The backend ai-chat-backend names, or #f.', currentBackend);
+  Ed.setDefault('ai-chat-backend', models.preferred());
+  void ambientAccounts().then(ids => {
+    models.ambient = ids;
+    models.discoverPi();
+    if (!Ed.defaultValue('ai-chat-backend')) Ed.setDefault('ai-chat-backend', models.preferred());
+  });
   Ed.hooks.localAi = {
     async call(cmd, args, buffer) {
       try {
@@ -524,87 +473,16 @@ function install() {
       } catch (e) { return { error: conditionOf(e) }; }
     },
     buffer: live, fileBuffer,
-    cancel(ticket, frame) {
+    tell(message, frame) {
       const client = clients.get(frame);
-      if (client) handlers.get('ai-inline-cancel')?.(client, { t: 'ai-inline-cancel', ticket });
+      if (client) handlers.get(message.t)?.(client, message);
     },
-    run(proc, args, typed) {
+    run(proc, args) {
       const client = clientFor(E.frame) ?? undefined;
-      return spawn(() => S.applyG(proc, args), { client, name: L.cmdName(proc), buffer: E.current }, true, typed).done;
+      return spawn(() => S.applyG(proc, args), { client, name: L.cmdName(proc), buffer: E.current }, true).done;
     },
   };
   return configDir;
 }
 
-// Use the same legacy source policy and provider as ai-request; the Scheme wrapper owns UI callbacks and markers.
-function installGptel(owner: AiOwner, models: AiModels, boundary: ReturnType<typeof installAi>) {
-  const { Ed, L, threads } = owner, { S } = L;
-  const fields = (value: SchemeValue) => Object.fromEntries(S.arr(value).map((p: SchemeValue) => [p.car.name, p.cdr]));
-  const running = new WeakMap<EdBuffer, EdJob<SchemeValue>>();
-  function start(backend: Backend, options: SchemeValue, onText: SchemeValue, finish: SchemeValue, fail: SchemeValue, marker?: EdMarker) {
-    const b = models.backendNamed(backend, 'gptel'), request = fields(options), principal = threads.current;
-    const messages = typeof request.prompt === 'string' ? [{ role: 'user', content: request.prompt, source: request.source }]
-      : S.arr(request.messages ?? S.NIL).map((m: SchemeValue) => fields(m));
-    if (request.system) messages.push({ role: 'system', content: request.system });
-    const name = (value: SchemeValue) => value instanceof S.Sym ? value.name : value;
-    const { model, tier } = models.resolve(b, name(request.tier), name(request.model));
-    const caller = legacyModelCaller(S, request.caller, 'gptel');
-    const target = marker?.buffer ?? Ed.E.current;
-    const job = Ed.jobs.start({ name: `gptel ${b.name}`, kind: 'ai', owner: target }, async (ctx: EdJobContext) => {
-      const thread = threads.spawn(function* () {
-        const check = () => ctx.throwIfCancelled();
-        try {
-          const prepared = yield* boundary.prepareLegacy(principal, b, messages, {
-            project: request.project, check, progress: message => ctx.progress({ message }),
-          });
-          const stream = models.singleRoundG(b, { model, tier, caller, tools: [], messages: prepared.messages,
-            maxTokens: request['max-tokens'], temperature: request.temperature, effort: request.effort }, prepared.recheck,
-            function* () { yield* boundary.finishLegacy(prepared, 'sent', check); });
-          let text = '', result: RoundResult;
-          try {
-            let value: SchemeValue;
-            for (;;) {
-              const step = stream.next(value);
-              if (step.done) { result = step.value; break; }
-              try {
-                if (step.value instanceof RoundDelta) {
-                  text += step.value.text; ctx.write(step.value.text);
-                  if (onText) yield* S.applyG(onText, [text]);
-                  value = undefined;
-                } else value = yield step.value;
-              } catch (e) { stream.throw(e); throw e; }
-            }
-          } finally { stream.return(undefined!); }
-          const usage = result.usage ?? { input: 0, output: 0 };
-          const answer = jsonToScheme(S, { text, model, tier, truncated: result.reason === 'length', 'input-tokens': usage.input, 'output-tokens': usage.output, rounds: 1 });
-          if (finish) yield* S.applyG(finish, [answer]);
-          return answer;
-        } catch (e) {
-          if (fail && !(e instanceof Aborted || e instanceof S.Interrupt || e instanceof S.Unwind)) yield* S.applyG(fail, [e]);
-          throw e;
-        }
-      }, { name: `gptel ${b.name}`, buffer: target });
-      ctx.onCancel(() => { thread.kill(); return thread.done.then(() => {}, () => {}); });
-      return await thread.done;
-    });
-    running.set(target, job);
-    const release = () => { if (running.get(target) === job) running.delete(target); marker?.release(); };
-    void job.promise.then(release, release);
-    return job;
-  }
-  L.D('%gptel-running?', 'buffer', 'Whether GPTel is running in BUFFER.', ([b]: SchemeValue[]) => running.has(b));
-  L.D('%gptel-abort', 'buffer', 'Cancel the GPTel request running in BUFFER.', ([b]: SchemeValue[]) => {
-    const job = running.get(b); if (!job) return false;
-    job.cancel(); return true;
-  });
-  L.D('%model-stream', 'backend request on-text on-done on-error [marker]', 'Start a guarded GPTel job.',
-    ([b, req, delta, done, fail, marker]: SchemeValue[]) => start(b, req, delta, done, fail, marker || undefined));
-  const wait = L.D('%model-request', 'backend request [on-text]', 'Run a guarded GPTel job and return its result.', () => {
-    throw new S.SchemeError('cannot-block', 'GPTel cannot wait here', []);
-  });
-  wait.gen = function* ([b, req, delta]: SchemeValue[]) {
-    return yield new S.Block(start(b, req, delta, false, false).promise, 'GPTel reply');
-  };
-}
-
-Object.assign(globalThis, { EdNativeAi: { install, installImage: installStandaloneImage } });
+Object.assign(globalThis, { EdNativeAi: { install, connectPi, installImage: installStandaloneImage } });

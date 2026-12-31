@@ -135,6 +135,97 @@ test('server save-as publishes accepted bytes to the author and peers only once 
   assert.equal(readFileSync(f.file, 'utf8'), replacement);
 });
 
+/* The author's SOURCE saved as NAME, with a mode made from Markdown's, a value of its own, a mark on its first letter and a second
+   window. */
+async function own(t: TestContext) {
+  const f = await fixture(t), { Ed, L } = f.author, { source } = f;
+  L.evalText(`(begin (define-derived-mode own-mode markdown-mode "Own") (defvar own-value 1) (define own-killed '())
+    (add-hook! 'kill-buffer-hook (lambda () (set! own-killed (cons (buffer-name) own-killed)))))`);
+  L.evalText('(begin (own-mode) (setq-local own-value 2) (put-text-property 1 2 (quote whose) (quote model)))');
+  const marker = source.marker(3);
+  const same = () => {
+    assert.deepEqual([source.mode, L.evalText('own-value'), marker.pos, marker.buffer === source], ['own-mode', 2, 3, true]);
+    assert.equal(L.evalText("(format #f \"~s\" (text-property-ranges 'whose 1 3))"), '((1 2 model))');
+    assert.deepEqual([f.a.sel.buffer === source, f.b.sel.buffer === source], [true, true]);
+  };
+  const as = async (name: string) => {
+    f.author.show(source);
+    Ed.hooks.readFileName = () => Promise.resolve(join(f.file, '..', name));
+    await f.author.command('write-file');
+    await Ed.whenIdle();
+  };
+  return { ...f, as, same };
+}
+
+test('a buffer saved on the server goes on as the buffer of its file, with all it had', async t => {
+  const f = await own(t), { source, author } = f, { Ed, L } = author, before = Ed.E.buffers.length;
+  await f.as('page.md');
+  const file = join(f.file, '../page.md');
+  assert.equal(readFileSync(file, 'utf8'), replacement);
+  f.same();
+  assert.deepEqual([source.shared, source.file, source.name, source.modified, Ed.E.buffers.length], [true, file, 'page.md', false, before]);
+  assert.equal(L.evalText('(format #f "~s" own-killed)'), '("page.md")', 'only the buffer the file was opened in for a moment went');
+
+  Ed.insertText(source, 'mine ');
+  const there = await f.oracle.open('page.md');
+  await until(() => !source.inflight, 'the edit at edwind');
+  assert.equal((await f.oracle.edit('page.md', source.sver, [[0, '', 'theirs ']])).t, 'ack');
+  await until(() => source.text.startsWith('theirs '), 'the edit of the other');
+  assert.equal(source.text, 'theirs mine ' + replacement);
+  assert.ok(there);
+  await author.command('save-buffer');
+  await until(() => readFileSync(file, 'utf8') === source.text && !source.modified, 'the save');
+  assert.equal(source.mode, 'own-mode', 'edwind says its own mode with each save');
+  await author.command('undo');
+  assert.equal(source.text, 'theirs ' + replacement);
+});
+
+test('what is typed while a new file is saved on the server is an edit of that file', async t => {
+  const f = await own(t), { source } = f, commit = Promise.withResolvers<() => void>();
+  f.author.wire.outgoing = (msg, send) => { if (msg.t === 'save-as' && typeof msg.text === 'string') commit.resolve(send); else send(); };
+  const saving = f.as('late.md'), send = await commit.promise;
+  f.author.Ed.insertText(source, 'later ');
+  send(); await saving;
+  assert.deepEqual([source.shared, source.text, source.modified], [true, 'later ' + replacement, true]);
+  assert.equal(readFileSync(join(f.file, '../late.md'), 'utf8'), replacement);
+  await until(() => !source.inflight && !source.queue.length, 'the edit at edwind');
+  assert.equal((await f.oracle.open('late.md')).text, 'later ' + replacement);
+});
+
+for (const when of ['before it is sent', 'while it is sent'] as const) test(`what is typed in a server file ${when} under another name is an edit of the old file alone`, async t => {
+  const f = await own(t), { source, author } = f, { Ed } = author, commit = Promise.withResolvers<() => void>(), held: (() => void)[] = [];
+  await f.as('one.md');
+  let hold = when === 'before it is sent';
+  author.wire.incoming = (msg, deliver) => { if (hold && msg.t === 'ack' && msg.buf === 'one.md') held.push(deliver); else deliver(); };
+  author.wire.outgoing = (msg, send) => { if (msg.t === 'save-as' && typeof msg.text === 'string') commit.resolve(send); else send(); };
+  if (hold) Ed.insertText(source, 'later ');
+  const saving = f.as('two.md'), send = await commit.promise;
+  if (!hold) { Ed.insertText(source, 'later '); await until(() => !source.inflight && !source.queue.length, 'the edit at edwind'); }
+  send(); await saving;
+  hold = false; for (const deliver of held) deliver();
+  const two = author.sync.buffers.get('two.md');
+  await until(() => !source.inflight && !source.queue.length && !two.inflight, 'the edits at edwind');
+  const written = when === 'before it is sent' ? 'later ' + replacement : replacement;
+  assert.equal(readFileSync(join(f.file, '../two.md'), 'utf8'), written);
+  assert.deepEqual([(await f.oracle.open('one.md')).text, (await f.oracle.open('two.md')).text], ['later ' + replacement, written]);
+  assert.deepEqual([source.name, source.text, source.modified], ['one.md', 'later ' + replacement, true]);
+  assert.deepEqual([two.text, two.modified, f.a.sel.buffer === two], [written, false, true]);
+});
+
+test('a server file saved under another name leaves its old name to the old file', async t => {
+  const f = await own(t), { source, author } = f;
+  await f.as('one.md');
+  await f.as('two.md');
+  f.same();
+  assert.deepEqual([source.name, source.file], ['two.md', join(f.file, '../two.md')]);
+  const one = author.sync.buffers.get('one.md');
+  assert.deepEqual([one.name, one.file, one.text, one.modified, one.mode], ['one.md', join(f.file, '../one.md'), replacement, false, 'markdown-mode']);
+  author.Ed.insertText(source, 'two ');
+  author.Ed.insertText(one, 'one ');
+  await until(() => !source.inflight && !one.inflight, 'both edits at edwind');
+  assert.deepEqual([(await f.oracle.open('one.md')).text, (await f.oracle.open('two.md')).text], ['one ' + replacement, 'two ' + replacement]);
+});
+
 test('writing the same visited server file waits for its existing edit and adds the requested newline', async t => {
   const f = await fixture(t), { Ed, L } = f.author;
   f.author.show(f.target);

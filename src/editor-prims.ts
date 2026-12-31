@@ -69,7 +69,7 @@ const getter = L.magic;
 getter('kill-ring', () => listOf(Ed.yankState().killRing.slice()), v => { Ed.yankState().killRing = arr(v).filter((s): s is string => typeof s === 'string'); });
 getter('this-command', () => E.thisCommand, v => { E.thisCommand = v; });
 getter('last-command', () => E.lastCommand, v => { E.lastCommand = v; });
-getter('current-prefix-arg', () => E.prefixArg ?? false, null, 'The raw prefix argument of this command.');
+getter('current-prefix-arg', () => E.prefixArg ?? false, v => { E.prefixArg = v === false ? null : v; }, 'The raw prefix argument of this command.');
 getter('deactivate-mark', () => bool(!E.keepMark), v => { E.keepMark = !truthy(v); });
 L.defvar('post-command-hook', NIL, 'Procedures called after each command.');
 L.set('inhibit-read-only', new L.S.Param(false, null, 'inhibit-read-only')); L.S.gdoc.set('inhibit-read-only', 'Parameter: non-#f lets read-only buffers be changed. (parameterize ((inhibit-read-only #t)) ...)');
@@ -583,8 +583,13 @@ defEdit('%insert-line-break', '&optional COUNT STAY', 'Insert COUNT line breaks 
 defEdit('insert', '&rest ARGS', 'Insert strings or characters at point.', a => { const b = cur(); Ed.insertText(b, a.map(asText).join('')); return false; });
 defEdit('insert-char', 'CHAR &optional COUNT', 'Insert COUNT copies of CHAR.', ([c, n]) => { Ed.insertText(cur(), L.chr(c)!.repeat(optNum(n, 1))); return false; });
 defEdit('delete-region', 'START END', 'Delete the text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); Ed.deleteText(b, a, z); return false; });
-defEdit('replace-region', 'START END TEXT', 'Replace the accessible region between START and END with TEXT. Point after the region follows the text.', ([s, e, text]) => {
-  const b = cur(), [a, z] = region(b, s, e, positionNumber); Ed.replaceText(b, a, z, str(text)); return false;
+defEdit('replace-region', 'START END TEXT [STAY]', 'Replace the accessible region between START and END with TEXT. Point after the region follows the text. With STAY true, point at START stays before the text, in every window that shows the buffer.', ([s, e, text, stay]) => {
+  const b = cur(), [a, z] = region(b, s, e, positionNumber);
+  const here = truthy(stay ?? false) && b.pt === a, windows = truthy(stay ?? false) ? Ed.allWindows().filter(w => w.buffer === b && w.pt === a) : [];
+  Ed.replaceText(b, a, z, str(text));
+  if (here) b.pt = a;
+  for (const w of windows) w.pt = a;
+  return false;
 });
 defEdit('delete-and-extract-region', 'START END', 'Delete the text and return it.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return Ed.deleteText(b, a, z); });
 function splitsEditingUnit(t: EdText, p: number) {
@@ -621,6 +626,11 @@ D('put-text-property', 'START END PROPERTY VALUE &optional BUFFER', 'Set PROPERT
 D('get-text-property', 'POSITION PROPERTY &optional BUFFER', 'Return the value of PROPERTY on the character at POSITION in BUFFER, or #f if absent.', ([p, key, bb]) => {
   const b = Ed.toBuffer(bb), at = pos(b, p), name = propertyName(key);
   return at === (b.restriction?.e ?? b.rope.length) ? false : Ed.getTextProperty(b, at, name);
+});
+D('text-property-ranges', 'PROPERTY START END', 'The parts of [START, END) that have PROPERTY, in order, each as (START END VALUE).', ([key, s, e]) => {
+  const b = cur(), [a, z] = region(b, s, e);
+  return listOf((b.textProperties?.get(propertyName(key)) ?? []).filter(r => r.s < z && r.e > a)
+    .map(r => listOf([Math.max(r.s, a) + 1, Math.min(r.e, z) + 1, r.value])));
 });
 D('remove-text-property', 'START END PROPERTY &optional BUFFER', 'Remove PROPERTY only within [START, END) in BUFFER. Return #t if a value was removed.', ([s, e, key, bb]) => {
   const b = Ed.toBuffer(bb), [a, z] = region(b, s, e);
@@ -1381,6 +1391,8 @@ D('%with-current-buffer', 'buffer thunk', 'Call THUNK with BUFFER current.', ([b
   E.current = Ed.toBuffer(bufArg);
   try { return L.apply(f, []); } finally { E.current = saved; }
 });
+D('undo-together', 'STEP THUNK', 'Call THUNK. What it changes in the current buffer joins the undo step of the last call with the same STEP, any object, unless the buffer has changed otherwise since. THUNK cannot wait.', ([step, thunk]) =>
+  Ed.undoTogether(cur(), step, () => L.callProc(L.toFn(thunk), [])));
 /* The called Scheme thunk must share its caller's timeslices and dynamic extent. */
 const saveExcursion = L.S.gref('%save-excursion') as SchemeProcedure;
 saveExcursion.slicesCalls = true;
@@ -1397,6 +1409,16 @@ withCurrentBuffer.gen = function* ([bufArg, f]) {
   try { return yield* L.S.applyG(f, []); } finally { E.current = saved; }
 };
 
+const catchQuit = D<SchemeProcedure>('catch-quit', 'THUNK', 'Call THUNK and give a list of its value, or #f when C-g ended it.', ([thunk]) => {
+  try { return listOf([L.callProc(L.toFn(thunk), [])]); } catch (e) { return pressedQuit(e); }
+});
+catchQuit.slicesCalls = true;
+catchQuit.gen = function* ([thunk]) {
+  try { return listOf([yield* L.S.applyG(L.toFn(thunk), [])]); } catch (e) { return pressedQuit(e); }
+};
+/* A quiet quit is no key: the frame or window of the command went away. */
+function pressedQuit(e: unknown): false { if (L.isQuit(e) && !L.isQuietQuit(e)) return false; throw e; }
+
 /* ---------- windows ---------- */
 D('selected-window', '', 'The selected window.', () => E.sel);
 D('quit-leaves-window?', '', 'Whether quitting the selected window leaves another to go on in; one aside does not count.', () => Ed.quitLeavesWindow(E.sel!));
@@ -1407,6 +1429,7 @@ D('window-row-count', '[WINDOW]', 'Number of displayed text rows in WINDOW.', ([
   const win = w instanceof Ed.Window ? w : E.sel!;
   return win.rows || Ed.windowRows(win);
 });
+D('window-column-count', '[WINDOW]', 'Number of text columns that WINDOW has room for.', ([w]) => Ed.display.textRoom(w instanceof Ed.Window ? w : E.sel!).cols || 80);
 D('window?', 'x', '#t if X is a window.', ([x]) => x instanceof Ed.Window);
 D('get-buffer-window', 'buffer', 'A window showing BUFFER, or #f.', ([b]) => Ed.windowFor(Ed.toBuffer(b)) || false);
 D('select-window', 'window', 'Make WINDOW the selected window.', ([w]) => { if (!(w instanceof Ed.Window)) signal('wrong-type-argument', 'expected a window, got', w); Ed.selectWindow(w as EdWindow); return w; });
@@ -1430,6 +1453,9 @@ D('display-buffer', 'buffer', 'Show BUFFER in another window without selecting i
 CMD('split-window-below', 'P', '[size]', 'Split the selected window in two, one above the other (C-x 2).', () => { Ed.splitWindow(E.sel, 'below'); return E.sel; });
 CMD('split-window-right', 'P', '[size]', 'Split the selected window in two, side by side (C-x 3).', () => { Ed.splitWindow(E.sel, 'right'); return E.sel; });
 CMD('delete-window', '', '', 'Close the selected window (C-x 0).', () => { Ed.deleteWindow(E.sel!); return false; });
+D('open-bottom-window', 'BUFFER', 'Show BUFFER in a window across the bottom of the frame and give the window. It is not selected, and not a step for winner-undo.', ([b]) => Ed.openBottomWindow(Ed.toBuffer(b)));
+D('close-bottom-window', 'WINDOW', 'Close a window that open-bottom-window gave, and its buffer without a question.', ([w]) => { Ed.closeBottomWindow(windowArg(w)); return false; });
+D('fit-window-to-buffer', 'WINDOW', 'Make WINDOW as tall as its text, as far as the other windows can spare the room.', ([w]) => { Ed.display.fitWindow(windowArg(w)); return false; });
 CMD('delete-other-windows', '', '', 'Make the selected window the only one (C-x 1).', () => { Ed.deleteOtherWindows(E.sel!); return false; });
 const windowArg = (w: SchemeValue): EdWindow => w instanceof Ed.Window ? w : signal('wrong-type-argument', 'expected a window, got', w);
 D('window-geometry', '', 'Visible windows as a list of #(WINDOW LEFT TOP RIGHT BOTTOM) in frame coordinates.', () => {
@@ -2731,7 +2757,7 @@ async function prepareServerWrite(source: EdBuffer, name: string, origin: () => 
   const atOrigin = (check: () => void) => Ed.withCommandFrame(owner, check);
   const reply = await sync.call({ cmd: 'fs-stat', args: [{ path: name }], frame });
   if (reply.error) return Ed.userErrorInFrame(owner, reply.error.report, 'file-error');
-  const { id, entry } = reply.value as { id: string | null; entry: unknown };
+  const { id, entry } = reply.value as { id: string | null; entry: unknown }, openHere = !!id && sync.buffers.has(id);
   if (!id && entry) return Ed.userErrorInFrame(owner, `Cannot resolve a writable server file for ${name}`, 'file-error');
   atOrigin(origin);
   const target = id ? await sync.open(id, { create: true }) : await sync.openInNewDirectory(name);
@@ -2751,16 +2777,21 @@ async function prepareServerWrite(source: EdBuffer, name: string, origin: () => 
       atOrigin(check);
       if (!live() || browserFilePath(name, source) !== null || Ed.sync !== sync)
         return Ed.userErrorInFrame(owner, `${name}: server save target changed`, 'file-error');
-      const sourceVer = source.ver, dirty = source.dirtyGeneration;
-      const saved = await receipt.commit(replace ? region ?? source.text : undefined, newline);
+      const sourceVer = source.ver, dirty = source.dirtyGeneration, text = region ?? source.text;
+      const saved = await receipt.commit(replace ? text : undefined, newline);
       if (saved.error) return Ed.userErrorInFrame(owner, saved.error.report, 'file-error');
       if (visit && Ed.bufferLive(source) && !source.shared && !source.file && source.ver === sourceVer && source.dirtyGeneration === dirty) {
         Ed.markSaved(source);
         await globalThis.EdBrowserRecovery?.discard(source);
       }
+      /* The text he works on becomes the file. A display does not, nor a text without a file that others share. With other text in it
+         since, a file that was open here as well stays apart, and so does the file it was: what was typed is an edit of that one. */
+      const becomes = visit && replace && live() && Ed.bufferLive(source) && !source.readOnly && (!source.shared || !!source.meta?.file) &&
+        (!openHere && !source.shared || source.ver === sourceVer) && sync.takeFile(source, target, text);
+      if (becomes) turnOnModeOf(source, file);
       if (frame && !Ed.frameLive(frame)) return false;
       Ed.withCommandFrame(owner, () => {
-        if (live() && destination.current()) Ed.setWindowBuffer(target);
+        if (!becomes && live() && destination.current()) Ed.setWindowBuffer(target);
         Ed.message(`Wrote ${name} [Server]`);
       });
       return false;
@@ -3268,7 +3299,7 @@ function withSaveUndo<T>(b: EdBuffer, action: (checkpoint?: () => void) => T): T
   Ed.flushPendingUndo(b);
   let base = Ed.snap(b);
   const checkpoint = () => {
-    if (b.ver === base.ver || !Ed.bufferLive(b)) return;
+    if (b.ver === base.ver || b.shared || !Ed.bufferLive(b)) return;
     Ed.recordUndo(b, base, false);
     base = Ed.snap(b);
   };
@@ -3630,11 +3661,10 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
         } finally { if (E.current === b) E.current = previous; }
       });
       const finish = () => {
-        if (saveAs && given && destination !== null && b.file === destination && Ed.bufferLive(b)) {
+        if (saveAs && given && destination !== null && b.file === destination && !b.shared && Ed.bufferLive(b)) {
           const label = browser ? fileLabel(b.file) : given;
           if (!Ed.getBuffer(label) && !b.name.startsWith('*')) b.name = label;
-          const mode = Ed.modeFor(given);
-          if (mode !== 'fundamental-mode' && mode !== b.mode) { b.mode = mode; turnOnVisitedMode(b); }
+          turnOnModeOf(b, given);
         }
         runAfterSave(b); return false;
       };
@@ -4492,13 +4522,16 @@ function switchMajorMode(b: EdBuffer, mode: string) {
   return false;
 }
 Ed.switchMajorMode = switchMajorMode;
-/* File visits load the mode's definitions. For programming modes, also run the mode as Emacs's
-   set-auto-mode does, so its indent width and hooks apply before find-file-hook. */
+/* A visited file gets its mode as Emacs's set-auto-mode gives it: run, with its hooks, before find-file-hook. */
 function turnOnVisitedMode(b: EdBuffer) {
-  ensureMarkdown(b.mode);
-  if (Ed.modeChain(b.mode).includes('prog-mode')) switchMajorMode(b, b.mode);
+  if (b.mode !== 'fundamental-mode') switchMajorMode(b, b.mode);
 }
 Ed.turnOnVisitedMode = turnOnVisitedMode;
+/* A buffer saved as FILE gets the mode that name asks for, unless its own is made from it. */
+function turnOnModeOf(b: EdBuffer, file: string) {
+  const mode = Ed.modeFor(file);
+  if (mode !== 'fundamental-mode' && !Ed.modeChain(b.mode).includes(mode)) { b.mode = mode; turnOnVisitedMode(b); }
+}
 D('%define-derived-mode', 'child parent name body', 'define-derived-mode: CHILD is a major mode built on PARENT (#f for none), shown as NAME; BODY is a thunk run when it is turned on.', ([c, p, nm, body]) => {
   const child = symName(c, 'define-derived-mode'), parent = p instanceof Sym && p.name !== 'nil' ? p.name : null;
   if (parent) Ed.modeParents.set(child, parent); else Ed.modeParents.delete(child);
@@ -4617,7 +4650,7 @@ D('frame-text-size', '[PIXELS]', 'Read #(CURRENT BASELINE) logical pixels in the
 CMD('ignore', '', '', 'Do nothing.', () => false);
 D('frame-released-key', '', 'Key the frame releases to the containing application.', () => E.leaderKey);
 
-/* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
+/* ---------- configuration files: emacs.scm, evil.scm and init.scm ---------- */
 /* "lazy" keeps shipped config out of the buffer list. "after-snapshot" too, and a host that defers the
    user's init loads it with Ed.loadDeferredConfig, once its own part is in place. Markdown loads its main
    mode on first use. */
@@ -4631,12 +4664,12 @@ const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance
   ['worktree-status.scm', 'after-snapshot'], ['worktree-jj.scm', 'after-snapshot'], ['worktree-history.scm', 'after-snapshot'], ['vc-write.scm', 'after-snapshot'], ['worktree-git.scm', 'after-snapshot'], ['vc-conflict.scm', 'after-snapshot'],
   ['buffer-lifecycle.scm', 'after-snapshot'], ['lifecycle-buffers.scm', 'after-snapshot'],
   ['lifecycle-save.scm', 'after-snapshot'], ['lifecycle-revert.scm', 'after-snapshot'], ['save-place.scm', 'lazy'],
-  ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['ai-commands.scm', 'after-snapshot'], ['debug.scm', 'after-snapshot'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
+  ['lispy.scm', 'after-snapshot'], ['debug.scm', 'after-snapshot'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const bootErrors: string[] = Ed.bootErrors = [];
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');
-const markdownLibraries = ['notes-syntax', 'address', 'outline-headings', 'outline-folds', 'outline-edit', 'brain', 'babel', 'pi'];
+const markdownLibraries = ['notes-syntax', 'address', 'outline-headings', 'outline-folds', 'outline-edit', 'brain', 'babel'];
 let markdownLoadStarted = false;
 function ensureMarkdown(mode: string) {
   if (markdownLoadStarted) return;

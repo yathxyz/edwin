@@ -1,37 +1,24 @@
 // AI jobs run on the editor owner. Frame I/O and file identity belong to that host.
 import type { Ed, EdBuffer, Lisp, Log, SchemeValue } from './main.mts';
+import { Aborted } from './scheme-values.mts';
 import type { CallCtx, CallResult, WireMessage } from './proto.mts';
 import type { SchemeGen, ThreadOptions } from './threads.mts';
 import type { Models } from './models.mts';
-import type { ExternalReview, installAiExternal } from './ai-external.mts';
-import type { LegacyChat } from './ai-import.mts';
 import type { BrainMemoryAdapter } from './ai-brain-memory.mts';
 
-export type AiModels = Pick<Models, 'backendNamed' | 'infillBackend' | 'resolve' | 'singleRoundG' | 'infillG'>;
+export type AiModels = Pick<Models, 'provider' | 'backendNamed' | 'infillBackend' | 'resolve' | 'singleRoundG' | 'infillG'>;
 export type AiBuffer = { id: string; ed: EdBuffer; file: string | null; ver: number; readOnly: unknown };
 export interface AiClient {
   kind: string | null;
   closed: boolean;
-  device: string | null;
   buffers: { has(buffer: AiBuffer): boolean };
   send(message: WireMessage): unknown;
 }
-export interface AiFrame {
-  id: number;
-  closed: boolean;
-  client: AiClient;
-  onClose(fn: () => void): () => void;
-}
 export interface AiThread {
   client: AiClient | null;
-  frame: AiFrame | null;
   rid: string | null;
-  ts: { unwinding: boolean };
   done: Promise<SchemeValue>;
-  ask: unknown;
   kill(): unknown;
-  interrupt(condition: SchemeValue): unknown;
-  takePromptedText(text: string): boolean;
 }
 export type AiThreadOptions = Pick<ThreadOptions, 'name' | 'buffer' | 'by' | 'debugOnError'> & { client?: AiClient };
 export type FileIdentity = { file: string; key: string };
@@ -42,40 +29,34 @@ export interface AiOwner {
   threads: {
     readonly current: AiThread | null;
     spawn(body: (thread: AiThread) => SchemeGen, options: AiThreadOptions): AiThread;
-    askReview(thread: AiThread, kind: string, prompt: string, preview: string, launch?: Extract<ExternalReview, { kind: 'ai-launch' }>['launch']): SchemeGen;
   };
   files: {
     identity(path: string, directory: boolean): FileIdentity | null;
     config: string | undefined;
     protected(path: string): boolean;
     checkNamed(path: string): void;
-    canonical(path: string): string;
     absolute(path: string): boolean;
+    /** An absolute path, with a leading ~/ made the home directory. */
     resolve(path: string): string;
+    /** The text of a regular file of at most LIMIT bytes. */
+    read(path: string, limit: number): string | null;
     /** Slash-separated path under root, or null for the root itself or an outside path. */
     relative(path: string, root: string): string | null;
   };
   recipient(endpoint: string): string | null;
-  isLoopback(endpoint: string): boolean;
-  sha256(text: string): string;
-  randomUUID(): string;
   buffers: {
     ofEd(buffer: EdBuffer): AiBuffer | undefined | null;
     live(id: string): AiBuffer | undefined | null;
-    createChat(id: string, name: string, text: string): EdBuffer;
-    editChat(buffer: EdBuffer, start: number, remove: number, text: string): void;
-    mayExport(client: AiClient, buffer: EdBuffer): boolean;
-    onKilled(listener: (buffer: EdBuffer) => void): void;
-    flush(buffer: EdBuffer): Promise<unknown> | null;
   };
   defineCommand(name: string, call: (client: AiClient, args: unknown[], ctx: CallCtx, buffer: string | undefined) => CallResult | Promise<CallResult>): void;
   onMessage(name: string, handle: (client: AiClient, message: WireMessage) => void): void;
   onDisconnect(fn: (client: AiClient) => void): void;
   conditionOf(error: unknown): NonNullable<CallResult['error']>;
-  readPiChat?(name: string): LegacyChat;
   brainMemory?: BrainMemoryAdapter;
-  installExternal?(api: Parameters<typeof installAiExternal>[1]): ReturnType<typeof installAiExternal>;
 }
+
+/* Whether E ends the thread it is thrown in, rather than telling of a failure. */
+export const control = (S: Lisp['S'], e: unknown): boolean => e instanceof Aborted || e instanceof S.Unwind || e instanceof S.Interrupt;
 
 export function byteLength(text: string): number {
   let bytes = text.length;

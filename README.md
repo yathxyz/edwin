@@ -78,13 +78,16 @@ reused when available; cold syntax that would exceed the viewport's context budg
 
 ## AI in native Edwin
 
-Standalone `edwin` and `edwin -g` host [AI chat and scoped agent turns](docs/ai-sessions.md)
-and [inline completion](docs/ai-completion.md) in process. Configure the local
-[model backends and origin-bound credentials](docs/ai-backends.md). Attached
-frames use edwind's settings and run AI there, with the same disclosure and
-approval rules. The [standalone audit](docs/standalone.md) lists separate
-legacy and hub features that still lack a native backend. Organising in
-standalone Edwin goes through the local `second-brain` command.
+`M-x ai-login` signs in to any provider that Pi knows. In any buffer you can write in, type and
+press `C-c i`: the answer is written behind your text. Type below it to go on, or select a
+passage to send just that. `C-c a` chooses the model and more. `M-x microagent` opens a
+Markdown page for a conversation. Settings, presets, tools, hooks and commands of your own are
+Scheme in `init.scm`. [The guide](docs/ai-chat.md) shows all of it.
+
+Edwin alone asks Pi in a private Node child, with the accounts of the `pi` command; a window of
+edwind asks through edwind. See [providers](docs/ai-backends.md),
+[settings and hooks](docs/ai-requests.md), [tools](docs/ai-tools.md) and
+[inline completion](docs/ai-completion.md).
 
 Standalone desktop Edwin installs modules by name: `M-x module-install RET edwin-example RET` or
 `edwin --module-install edwin-example`. Review the URL, version and SHA-256 before approving. Modules run
@@ -596,7 +599,7 @@ See [Buffer history](docs/history.md) for branching undo and the daemon journal 
 | Path | What |
 | --- | --- |
 | `src/*.js` | the editor, in [the page's script order](index.html) |
-| `scm/*.scm` | the shipped Scheme configuration, including `emacs`, `evil`, `ai`, `init`, `notes-syntax`, `address`, `markdown`, `babel`, `brain`, programming modes (`prog`), Lisp structural editing (`lispy`), the shared navigation list (`next-error`), and language server declarations (`lsp`); fetched by `index.html` and the console from `scm/` |
+| `scm/*.scm` | the shipped Scheme configuration, including `emacs`, `evil`, `init`, `notes-syntax`, `address`, `markdown`, `babel`, `brain`, programming modes (`prog`), Lisp structural editing (`lispy`), the shared navigation list (`next-error`), and language server declarations (`lsp`); fetched by `index.html` and the console from `scm/` |
 | `index.html` | the page: styles and the script tags. It loads `src/*.js` and fetches `scm/*.scm` relative to itself, so serving this directory runs it, and a published copy keeps the `src/` and `scm/` paths |
 | `src/host-browser.ts`, `src/host-node.cts` | the host layer (R4.1): storage, the shipped Scheme, page attributes, suspend, clipboard, scheduling. The core reaches the page only through it and through frame objects |
 | `test/headless.mts` | loads and boots the editor in Node on `host-node.cts` (no page objects exist in the process) and drives it with keys |
@@ -648,7 +651,7 @@ See [Buffer history](docs/history.md) for branching undo and the daemon journal 
 | `scm/lsp.scm`, `src/lsp.ts`, `test/lsp-servers.test.mts` | the server table, evaluated by edwin and by each edwinclient frame alike: nixd (its nixpkgs the root's flake's, else `<nixpkgs>`), rust-analyzer, gopls, pyright, terraform-ls, clangd, typescript-language-server and harper-ls (Markdown), each found on PATH (in edwinclient the table as shipped: edwind's init.scm cannot redeclare a server there); `define-language-server`'s `:settings` (JSON as Scheme, or a procedure of the root), answered by section to `workspace/configuration` and sent in `workspace/didChangeConfiguration`; a stand-in server, and the table's nixd, pyright and harper-ls (`edwin-lsp`); stand-in `nixd`s found on PATH by edwin and edwinclient (`tests/terminal.rs`) |
 | `src/lsp.ts`, `src/editor-core.ts`, `src/editor-prims.ts`, `src/file-tree.ts`, `test/lsp-watched-files.test.mts` | watched files: a server's `workspace/didChangeWatchedFiles` registrations (globs as strings or relative to a base, by kind), told of the files Edwin writes or removes through `Ed.Store`, the visited files auto-revert's look finds changed, gone or back, and the names a followed dired listing gains or loses; nothing under the temporary directory or in a --private session; no inotify (`edwin-lsp`) |
 | `src/lsp.ts`, `src/proc.ts`, `test/lsp-direnv.test.mts` | Language server startup and restart use the project tool trust decision: clean environment and an absolute outside executable when untrusted, revalidated direnv environment when trusted. Visits do not wait on background startup (`edwin-lsp`). |
-| `test/models.test.mts` | the model layer against a real edwind and a loopback backend (`edit-security`): credentials, http-request, backends, sample, gptel, usage, and the backends an init.scm declares, which edwind loads after its modules |
+| `test/models.test.mts` | the model layer against a real edwind and a loopback backend (`edit-security`): credentials, http-request, backends, sample, and the backends an init.scm declares, which edwind loads after its modules |
 | `test/term.test.mts`, `test/native.test.mts` | the terminal encoder and decoder (with the colour-scheme reports a terminal frame follows), and the core's seams for the program: files on a disk, exit statuses, input events (`edwin-native`) |
 | `docs/hub-protocol.md` | the protocol edwind speaks to a hub, the process server that runs its PTYs (R4.45) |
 | `console/manifest.json` | what a page that hosts frames loads, in order: `files` (the scripts) and `scm` (the Scheme sources), with `api` 1; `edwin-web` ships it as `manifest.json` |
@@ -687,7 +690,7 @@ edit.sock client.
   so keep `steer` off unless the hub is known to enforce them.
   If the hub refuses a guarded action, Edwin does not retry without the guard.
   Revive is refused: the hub's revive route cannot be bound to a session incarnation.
-  `C-c C-c` then sends a draft and `C-c a !` answers permissions/elicitations. Resource attachments,
+  `C-c C-c` then sends a draft and `C-c A !` answers permissions/elicitations. Resource attachments,
   named reuse and several destinations are `agent-prompt-*` commands. Drafts live under stateDir/agent-prompts.
   Only configured prompt-store writers take the exclusive lock. Without `agentHub`, startup, recovery
   and live export use the ordinary editor paths; nothing reserves `stateDir/agent-prompts/`.
@@ -709,34 +712,20 @@ edit.sock client.
 - **Task rows carry `fields`**: every `key::` field of a task, by its lowercased key, in
   `notes-tasks`, `notes-task` and the reply of `notes-task-set`. The rows no longer single out `session`,
   `dispatched` and `target`, which only Workbench's dispatch gives a meaning.
-- **`sample` takes `caller`**: the label of the request in the usage log (`[a-z0-9-]`, 1 to 32), `web` when the
-  message names none. It was always `board`.
 - **Edwin's own defaults**: `socket` defaults to `$XDG_RUNTIME_DIR/edwin/edit.sock` (where `edwin --daemon`
   listens; required when that is unset) and `stateDir` to `~/.local/state/edwin/edwind`, no longer Workbench's
-  paths. The default backend is named `anthropic`, like the `models.anthropic` it comes from (it was
-  `workbench`). The build id comes from `EDWIND_BUILD`. A CLI writer is labelled by its session alone. The
+  paths. The build id comes from `EDWIND_BUILD`. A CLI writer is labelled by its session alone. The
   desktop client (`edwinclient` since 2026-11-13) no longer falls back to Workbench's socket, and `--remote` must
   name the socket (`HOST:/PATH`).
 - **`edwin-web` ships `manifest.json`**: the runtime's scripts and Scheme sources in load order, with `api` 1,
   so a page that hosts frames reads the list from the runtime it serves instead of keeping its own copy.
   `api` changes only when a page has to load the runtime differently.
-- **The model layer speaks through pi-ai** (`@earendil-works/pi-ai`, pinned in `server/package.json`, packaged as
-  `nix/edwind-deps.nix`): the `anthropic` kind is its `anthropic-messages` API and `openai` its
-  `openai-completions`. Edwin keeps backends, tiers, the gate, the deadline, the retry, the tool loop, usage and
-  the credential rules (R14.4–R14.7): pi-ai gets a placeholder for the key and Edwin's own `fetch`, which posts
-  to the backend's URL only and puts the key in on the credential's origin. Requests now carry pi-ai's shape
-  (prompt-cache marks, adaptive thinking when an effort is given). `:stream nil` no longer changes anything:
-  pi-ai always streams. Iterator and generator prototypes keep only `next` read-only under the lockdown, since
-  the openai SDK assigns `return` on an async generator.
-- **pi agents in chat notes** (`server/agent.mts`, `scm/pi.scm`, `scm/pi-tools.scm`): `M-x pi` visits
-  `pi/chat.md`; any markdown note is a chat, its session named after the buffer. C-c RET (`pi-send`) sends the text
-  after the last `## You`; a pi-agent-core agent runs the loop on edwind's model layer and its text, tool calls and
-  questions stream into the note as the writer `pi:<session>`. Tools are Scheme (`define-pi-tool`): `list_buffers`,
-  `read_buffer`, `edit_buffer` and `eval_scheme` (both ask first: C-c RET allows, C-c C-k denies), `grep_notes`.
-  `pi-steer` adds to a running agent, `pi-abort` stops it, `pi-model` changes backend and tier mid-session (pi-ai
-  converts the conversation, tool calls included), `pi-forget` drops it. Sessions are saved in
-  `stateDir/pi/NAME.json` (0600). gptel's commands stay as they were, one-shot, on the same model layer; they are
-  in `scm/gptel.scm`, which a served frame loads, so `SPC g j` and `C-c i` run them in edwind.
+- **`ai-chat`** is Scheme in the frame: `scm/ai-chat-settings.scm`, `scm/ai-chat-conversation.scm` (what a buffer says),
+  `scm/ai-chat-menu.scm` (the menu) and `scm/ai-chat.scm` (requests, writing, commands), on `ai-send` (`src/ai.ts`), which the editor
+  owner answers (`server/ai.mts`). `scm/microagent.scm` is the Markdown page. All that the menu and the line at the top of the page say
+  is the list in `scm/ai-chat-screen.scm`.
+  The two editor owners share `server/pi-provider.mts` for Pi AI authentication
+  and model streams. Pi owns the protocol and transport for its built-in accounts. No credentials enter Scheme.
 - **Image generations and safe mode** (`server/image.mts`): Edwin's image is the shipped Scheme (read-only, in the
   package) plus `init.scm` plus the image log replayed on top, so a snapshot is a copy of `image.jsonl`, not a heap
   dump. `stateDir/generations/` holds the copies (`<id>.jsonl`, `index.jsonl`); one is made at every start that
@@ -747,11 +736,6 @@ edit.sock client.
   text. Two starts in a row that end before settling (30 s up, or a clean stop) make the next start safe mode: no
   `init.scm`, no replay, frames get a `safe-` epoch and a message; `EDWIND_SAFE=1` forces it. The epoch line keeps a
   generation floor, so entry numbers never repeat after a rollback. Entries record the build they were made in.
-- **pi agents on the image** (`scm/pi-tools.scm`): `apropos`, `describe` (documentation, location, image entries,
-  shipped source), `read_source` (the shipped tree only, `%edwin-source`), `image_log`, `image_define` (asks; evaluates
-  definitional forms and logs them as `pi:<session>` through `%image-record`, so they persist and reach frames),
-  `image_checkpoint`, `image_generations` and `image_rollback` (asks; no restart, which stays the user's).
-  `eval_scheme` stays the exploratory tool: what it defines is the server's only and gone at the next start.
 
 ## Build steps
 

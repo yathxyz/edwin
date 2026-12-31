@@ -1,5 +1,5 @@
 use super::*;
-use crate::proc::{close_cwd, configure_cwd, open_cwd, tests::{test_shell, PinTestDir}};
+use crate::proc::{close_cwd, configure_cwd, open_cwd, tests::{test_shell, TestDir}};
 use std::fs;
 use std::process::Child;
 
@@ -21,7 +21,7 @@ fn start(cmd: &mut Command) -> (Child, UnixStream) {
 
 #[test]
 fn darwin_gate_executes_the_prepared_bytes_only_after_approval() {
-    let dir = PinTestDir::new();
+    let dir = TestDir::new();
     let name = dir.0.canonicalize().unwrap().join("work");
     fs::create_dir(&name).unwrap();
     fs::create_dir(name.join("tools")).unwrap();
@@ -76,7 +76,7 @@ fn frame(bytes: &[u8]) -> Vec<u8> {
 #[test]
 fn darwin_gate_refuses_invalid_frames_and_incomplete_release() {
     let command = frame(b"./sh\0: > ran\0");
-    let dir = PinTestDir::new();
+    let dir = TestDir::new();
     std::os::unix::fs::symlink(test_shell(), dir.0.join("sh")).unwrap();
     for (record, release, ack) in [
         (vec![0, 0], &b""[..], false), ((MAX_RECORD as u32 + 1).to_be_bytes().to_vec(), b"", false),

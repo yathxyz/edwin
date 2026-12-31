@@ -19,7 +19,7 @@ export async function openChromium(t: TestContext, loopback: boolean, {
   const chrome = spawn(process.env.CHROMIUM || 'chromium', [
     ...(headed ? ['--ozone-platform=x11', '--force-device-scale-factor=1'] : ['--headless']),
     '--disable-gpu', '--disable-background-networking', '--disable-dev-shm-usage', '--no-first-run',
-    '--no-proxy-server', `--host-resolver-rules=MAP * ~NOTFOUND${loopback ? ', EXCLUDE 127.0.0.1' : ''}`,
+    '--no-proxy-server', `--host-resolver-rules=MAP * ~NOTFOUND${loopback ? ', EXCLUDE 127.0.0.1, EXCLUDE *.localhost' : ''}`,
     '--remote-debugging-pipe', '--window-size=1100,900',
     `--user-data-dir=${dir}/profile`, ...(process.env.NO_SANDBOX === '1' ? ['--no-sandbox'] : []), 'about:blank',
   ], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: { ...process.env, HOME: dir,

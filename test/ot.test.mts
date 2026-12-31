@@ -277,7 +277,14 @@ test('A’s undo removes only text that A wrote, whatever other writers undo or 
       const ops = OT.toOps(OT.undoOps({ cid: 'A', g }, hist.slice(first), text).op, text);
       for (const [, del, ins] of ops) assert.match(del + '|' + ins, /^A*\|$/, `seed ${seed}`);
     }
-  }), { ...params, examples: [] });
+  }), { ...params, examples: [[651956878]] });
+});
+test('an edit after the undo in its own group stays, and what came before it can still be undone', () => {
+  const hist: UndoBatch[] = [
+    { ver: 1, ops: [[0, '', 'X']], cid: 'A', undo: { g: 1 } }, { ver: 2, ops: [[1, '', 'bc']], cid: 'B', undo: { g: 1 } },
+    { ver: 3, ops: [[3, '', 'bc']], cid: 'B', undo: { g: 2 } }, { ver: 4, ops: [[1, 'b', '']], cid: 'B', undo: { g: 2, of: 1 } },
+    { ver: 5, ops: [[1, 'c', '']], cid: 'B', undo: { g: 2, of: 1 } }, { ver: 6, ops: [[3, '', 'd']], cid: 'B', undo: { g: 2 } }];
+  assert.equal(undoneBy(hist, 'Xbcd'), 'bcd');
 });
 test('batches that falsely claim to undo another are read once, not once for each of the others', () => {
   const hist: UndoBatch[] = [{ ver: 1, ops: [[0, '', 'X']], cid: 'A', undo: { g: 1 } }, { ver: 2, ops: [[1, '', 'Y']], cid: 'B', undo: { g: 1 } }];

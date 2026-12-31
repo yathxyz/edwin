@@ -93,8 +93,9 @@ test('the fragment the module evaluated to is merged into the edwind.json the da
   assert.deepEqual(written.refusePaths, ['~/.ssh', '~/.config/systemd', '~/.local/share/systemd', ...refusePaths], 'the fragment adds refusals and drops none');
   assert.equal(leaks(JSON.stringify(written)).length, 0, 'the config names credentials, never holds one');
   const c = await client();
-  const bs = (await c.call('model-backends')).value;
-  assert.equal(bs[0].name, 'anthropic'); assert.equal(bs[0].credential, FRAGMENT.models.anthropic.credential); assert.equal(bs[0].usable, true, 'edwind reads the credential');
+  const first = await c.form(`(let ((name (car (ai-backends))))
+    (list name (credential-name (assq-ref (ai-backend-info name) 'credential)) (assq-ref (ai-backend-info name) 'usable)))`);
+  assert.equal(first.value, `("anthropic" "${FRAGMENT.models.anthropic.credential}" #t)`, 'edwind reads the credential');
   assert.deepEqual((await c.call('status')).value.models, FRAGMENT.models.tiers);
   c.close();
 });
@@ -111,8 +112,8 @@ test('no form and no frame request gets a credential\'s bytes', async () => {
     `(begin (find-file "leak.md") (buffer-string))`,
     `(credential "anthropic-api-key")`,
     `(credential "brain-key")`,
-    `(gptel-backend-info)`,
-    `(model-backends)`,
+    `(ai-backend-info "anthropic")`,
+    `(map ai-backend-info (ai-backends))`,
   ];
   const out: string[] = [];
   for (const form of forms) { const r = await s.form(form); out.push(form + ' => ' + JSON.stringify(r)); }
@@ -125,7 +126,7 @@ test('no form and no frame request gets a credential\'s bytes', async () => {
     assert.equal(o.error?.code, code, `${id}: ${JSON.stringify(o.error)}`); assert.equal(o.text, null);
     out.push(JSON.stringify(o), JSON.stringify(await f.call('visit-id', [id])));
   }
-  out.push(JSON.stringify((await f.call('status')).value), JSON.stringify((await f.call('model-backends')).value));
+  out.push(JSON.stringify((await f.call('status')).value), JSON.stringify(await f.form('(map ai-backend-info (ai-backends))')));
   assert.deepEqual(out.flatMap(leaks), [], out.join('\n'));
   s.close(); f.close();
 });

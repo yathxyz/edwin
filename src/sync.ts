@@ -40,7 +40,7 @@ type SyncDisplayMsg = { t: 'display'; buf: string; how: string; point?: number; 
   debugger?: 'condition' | 'saved' | 'step' | StepReceipt };
 type SyncImageMsg = { t: 'image'; gen: number; forms: string[] };
 type SyncVarMsg = { t: 'var'; name: string; value: unknown };
-type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown; preview?: unknown };
+type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown };
 type SyncSchemeOutputMsg = { t: 'scheme-output'; rid: string; text: string };
 type SyncSchemeStopMsg = { t: 'scheme-stop'; rid?: string; loc: EdSchemeLocation | null; buf: string; stopped: boolean; stop?: string };
 type SyncSourceMsg = { t: 'scheme-source'; loc: EdSchemeLocation; checked?: true; frame?: number }
@@ -48,11 +48,9 @@ type SyncSourceMsg = { t: 'scheme-source'; loc: EdSchemeLocation; checked?: true
 type SyncInlineMsg = { t: 'ai.inline'; phase: 'open'; ticket: string; buf: string; point: number; ver: number; rid: string | null }
   | { t: 'ai.inline'; phase: 'item'; ticket: string; id: string; text: string; final: boolean }
   | { t: 'ai.inline'; phase: 'clear'; ticket: string };
-type SyncAiProcMsg = { t: 'ai.proc'; id: string; phase: 'launch' | 'close' | 'eof' | 'read' }
-  | { t: 'ai.proc'; id: string; phase: 'write'; text: string };
 type SyncServerMsg = SyncWelcomeMsg | SyncBootstrapInitMsg | SyncBootstrapReadyMsg | SyncPingMsg | SyncErrorMsg | SyncResultMsg | SyncOpenedMsg | SyncSnapMsg | SyncChunkMsg | SyncMetaMsg | SyncMovedMsg
   | SyncKilledMsg | SyncAckMsg | SyncEditsMsg | SyncSelMsg | SyncEchoMsg | SyncDisplayMsg | SyncImageMsg | SyncVarMsg | SyncAskMsg
-  | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSourceMsg | SyncInlineMsg | SyncAiProcMsg
+  | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSourceMsg | SyncInlineMsg | { t: 'ai.event'; ticket: number; kind: string }
   | { t: 'editor-jobs'; rows: EdJobWire[]; retired?: EdJobWire[] };
 /* a message to edwind */
 type SyncOut = { t: string; [k: string]: unknown };
@@ -71,7 +69,7 @@ type SyncHistItem = Pick<SyncHist, 'ops' | 'cid' | 'undo' | 'by'>;
 type SyncSnap = { rid?: string; ver: number; text: string; meta: SyncMeta };
 /* a timer handle: a number, or Node's Timeout */
 type SyncTimer = number & { unref?: () => void };
-type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null; preview?: string; launch?: FrameAiProcess };
+type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null };
 type SyncCtx = { point?: number; mark?: number; buffer?: string | number; ver?: number; prefix?: SchemeValue };
 type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null; rid?: string; tangle?: TangleLease; cancel?: EdPromptCancel };
 type SyncPending = { buf: string; sver: number; incarnation?: string; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[]; begun?: SharedGroup['key'] };
@@ -95,6 +93,7 @@ interface SyncBufState extends EdBufferSync {
   begun?: SharedGroup['key']; // restorePendingGroups
   /* The undo or redo being applied: its edits, how many of them were made, and whether anything was changed. */
   pendingUndo?: { tag: SyncUndo; ops: EdOTOp[]; made: number; parts: { ops: EdOTOp[]; asked: boolean }[] } | null;
+  deleted: Map<SharedGroup['key'], EdLogEntry[]>; // keepDeleted
   /* Acks only move a batch from pending to sequenced; these changes can invalidate a checkout. */
   historyEpoch: number;
   stopped?: { at: UndoNode<SharedEdge>; ver: number; undo: boolean; plain: ReturnType<typeof plainSteps> }; // a walk, by C-g
@@ -129,6 +128,8 @@ interface SyncBufState extends EdBufferSync {
   gSession?: boolean;
   gWasSelf?: boolean;
   gWindow?: number;
+  /* the last step of Ed.undoTogether here, and its group */
+  step?: { of: SchemeValue; g: number };
 }
 /* a buffer edwind shares */
 interface SyncBuffer extends EdBuffer {
@@ -293,7 +294,7 @@ function connect() {
       ...(resumeCredential ? { writer: sync.cid, resume: resumeCredential } : {}),
       caps: { writerIdentity: true, boundedOpen: true, editorJobs: true, guardedEdit: true, reviewedSave: true, reviewedRevert: true, saveAs: true,
       tangleReview: true, lifecycleReview: true, historyReadCancel: true, historyRestoreCancel: true, boundDebugger: true,
-      ...(aiProcessAvailable() ? { aiProcess: true } : {}), ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
+      ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
   };
   s.onmessage = ev => { if (sync.sock === s) onLine(typeof ev === 'string' ? ev : ev.data); };
   s.onclose = () => onClose(s);
@@ -303,9 +304,9 @@ function onClose(s: EdTransport) {
   if (sync.sock !== s) return;
   sync.sock = null; sync.sockOpen = false;
   clearThreadPage();
-  dropAiProcesses();
   setState('offline');
   dropInline(false); clearInlineTimer();
+  Ed.ai.disconnected();
   Ed.jobs.disconnectPeer(jobPeer);
   for (const c of sync.calls.values()) settleCall(c, { error: { condition: 'disconnected', report: 'the connection to edwind closed' } });
   for (const b of sync.buffers.values()) {
@@ -333,7 +334,6 @@ function scheduleReconnect() {
 function close() {
   sync.closing = true; if (sync.reconnectTimer) clearTimeout(sync.reconnectTimer);
   for (const guard of guardedRequests.values()) unknownGuard(guard, 'the connection closed');
-  dropAiProcesses();
   if (sync.sock) { try { sync.sock.close!(); } catch (e) { /* closing */ } }
 }
 function failBootstrap(message: string) {
@@ -389,7 +389,7 @@ function dispatch(msg: SyncServerMsg) {
       return void globalThis.EdSchemeDev?.visitDebugSource(source).catch(e => Ed.withFrame(frame, () => Ed.message(Ed.errorText(e))));
     }
     case 'ai.inline': return onInline(msg);
-    case 'ai.proc': return onAiProc(msg);
+    case 'ai.event': return Ed.ai.onEvent(msg);
     case 'ask': return onAsk(msg);
     case 'msg': {
       if (msg.frame === undefined) Ed.message(String(msg.text));
@@ -430,7 +430,7 @@ function onWelcome(msg: SyncWelcomeMsg) {
   sync.welcome = msg;
   if (sync.epoch && (msg.imageEpoch !== sync.epoch || previousAgent?.steer !== msg.caps.agentHub?.steer)) {
     /* Either the image or the installed command surface changed; start a fresh frame runtime. */
-    sync.epochChanged = true; dropAiProcesses(true); sync.emit('epoch', { epoch: msg.imageEpoch, was: sync.epoch });
+    sync.epochChanged = true; sync.emit('epoch', { epoch: msg.imageEpoch, was: sync.epoch });
     for (const guard of guardedRequests.values()) unknownGuard(guard, 'the frame must reload');
     if (bootstrap) failBootstrap('The edwind image or command surface changed during frame attach. Reopen the frame.');
     return;
@@ -481,7 +481,7 @@ function open(id: string, { create, boundedBytes, register, incarnation }: { cre
   b.id = id; b.shared = true; b.file = id; b.sver = -1; b.inflight = null; b.queue = []; b.hist = []; b.presence = [];
   b.meta = { file: null, mode: b.mode, modified: false, readOnly: false, saved: 0, diskChanged: null, eol: 'lf', anchors: [], locals: {} };
   b.readOnly = true;   // until the snapshot
-  b.sync = { sverText: '', tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), late: [], historyEpoch: 0, create: !!create, boundedBytes, expectedOpen: incarnation, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
+  b.sync = { sverText: '', tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), deleted: new Map(), late: [], historyEpoch: 0, create: !!create, boundedBytes, expectedOpen: incarnation, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
   Ed.registerBuffer(b); sync.buffers.set(id, b);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   const p = openPromise(b, register);
@@ -607,14 +607,17 @@ function installReplicaText(b: SyncBuffer, text: string) {
 }
 /* Replace the differing middle as one remote change so markers track the installation. */
 function replaceText(b: EdBuffer, text: string) {
-  const old = b.rope.toString();
-  if (old === text) return;
+  const ops = textDifference(b.rope.toString(), text);
+  if (ops.length) Ed.applyOps(b, ops, 'remote', text);
+}
+function textDifference(old: string, text: string): EdOTOp[] {
+  if (old === text) return [];
   const n = Math.min(old.length, text.length);
   let pre = 0; while (pre < n && old.charCodeAt(pre) === text.charCodeAt(pre)) pre++;
   let suf = 0; while (suf < n - pre && old.charCodeAt(old.length - 1 - suf) === text.charCodeAt(text.length - 1 - suf)) suf++;
   if (OT.splitsPair(text, pre) || OT.splitsPair(old, pre)) pre--;
   if (OT.splitsPair(text, text.length - suf) || OT.splitsPair(old, old.length - suf)) suf--;
-  Ed.applyOps(b, [[pre, old.slice(pre, old.length - suf), text.slice(pre, text.length - suf)]], 'remote', text);
+  return [[pre, old.slice(pre, old.length - suf), text.slice(pre, text.length - suf)]];
 }
 function onOpened(msg: SyncOpenedMsg) {
   const b = bufOf(msg); if (!b) return;
@@ -652,6 +655,10 @@ function onOpened(msg: SyncOpenedMsg) {
 let groupCount = 0;   // of every shared buffer: one closed and opened again must not use its numbers twice
 function groupFor(b: SyncBuffer) {
   const s = b.sync, self = intern('self-insert-command');
+  if (E.undoStep !== undefined) {
+    if (s.step?.of !== E.undoStep || s.tree.current.data.group?.key !== s.step.g) s.step = { of: E.undoStep, g: ++groupCount };
+    return s.step.g;
+  }
   if (s.gCmd === E.cmdSeq && s.g !== undefined) return s.g;
   const isSelf = Ed.inCommand && E.thisCommand === self;
   const inSession = !Ed.timerActive && !!(H.inSession && H.inSession(b));
@@ -722,6 +729,29 @@ function local(b: SyncBuffer, ops: EdOTOp[], undo: SyncUndo | null | undefined) 
   }
   for (const batch of batchesOf(ops)) enqueue(b, batch, u);
   for (const f of E.frames) if (f.sel && f.sel.buffer === b) Ed.frameEvent('status', f, b);
+  return u.g;
+}
+/* The edits of the latest undo groups that deleted text: an undo gives that text its properties back. The last COUNT edits
+   of B are of the group KEY. */
+const DELETED_GROUPS = 100;
+function keepDeleted(b: SyncBuffer, key: SharedGroup['key'], count: number) {
+  const { deleted } = b.sync, before = deleted.get(key), entries = b.log.slice(Math.max(0, b.log.length - count)).filter(e => e.del);
+  if (!entries.length || !before && !b.textProperties && !entries.some(Ed.hadProperties)) return;
+  if (before) { for (const e of entries) before.push(e); return; }
+  if (deleted.size > DELETED_GROUPS) {   // one more than that, for the group of KEY may delete more
+    const plain = [...deleted].find(([, edits]) => !edits.some(Ed.hadProperties));   // it has nothing to give back
+    deleted.delete(plain ? plain[0] : deleted.keys().next().value!);
+  }
+  deleted.set(key, entries);
+}
+/* The edit of the group that deleted each text; none for a text that it deleted more than once, with other properties. */
+function deletedTexts(b: SyncBuffer, key: SharedGroup['key']) {
+  const texts = new Map<string, { entry: EdLogEntry; undo: true } | null>();
+  for (const entry of b.sync.deleted.get(key) ?? []) {
+    const other = texts.get(entry.del);
+    texts.set(entry.del, other === undefined || other && Ed.hadSameProperties(other.entry, entry) ? { entry, undo: true } : null);
+  }
+  return texts;
 }
 function enqueue(b: SyncBuffer, ops: EdOTOp[], u: SyncUndo) {
   const last = b.queue.at(-1);
@@ -746,7 +776,8 @@ H.applied = (b, ops, origin) => {
   }
   s.replicaVer = b.ver;
   const u = s.pendingUndo;
-  if (!u) { local(replica, ops, null); return; }
+  keepDeleted(replica, u ? u.tag.g : local(replica, ops, null), ops.length);
+  if (!u) return;
   // What a change hook edits is part of the step, but none of the edits asked for.
   const asked = ops.every(([pos, del, ins], i) => { const op = u.ops[u.made + i]; return op && op[0] === pos && op[1] === del && op[2] === ins; });
   if (asked) u.made += ops.length;
@@ -862,6 +893,7 @@ function onEdits(msg: SyncEditsMsg) {
   if (!tracked || !exact || b.ver !== visibleVer + count || b.rope.length !== base.length) {
     divergence(b, 'the replica text does not match the sequenced edit'); return;
   }
+  if (own && undo) keepDeleted(b, undo.g, count);
   s.replicaVer = b.ver;
   if (liveCursors) liveCursors.ver = b.ver;
   if (msg.h !== undefined && OT.hash(s.sverText) !== msg.h) { divergence(b, 'the text hash differs'); return; }
@@ -1163,8 +1195,13 @@ function groupAvailable(b: SyncBuffer, group: SharedGroup | null) {
 }
 function applyUndoBatch(b: SyncBuffer, ops: EdOTOp[], undo: NonNullable<SyncBufState['pendingUndo']>) {
   b.sync.pendingUndo = undo;
-  try { Ed.applyOps(b, ops, 'local'); }
-  finally {
+  try {
+    Ed.applyOps(b, ops, 'local');
+    if (undo.parts.every(part => part.asked)) {
+      const deleted = deletedTexts(b, undo.tag.of ?? undo.tag.re!);
+      Ed.giveBackProperties(b, ops, i => deleted.get(ops[i][2]));
+    }
+  } finally {
     b.sync.pendingUndo = null;
     if (undo.parts.length) b.modified = true;
     // Only all that was asked for counts as the undo of the group.
@@ -1534,7 +1571,7 @@ function acceptFaces(b: SyncBuffer, wire: NonNullable<SyncMeta['textFaces']>, ve
 }
 function applyMeta(b: SyncBuffer, m: Partial<SyncMeta>, ver?: number) {
   const s = b.sync;
-  const meta: EdBufferMeta = b.meta || {};
+  const meta: EdBufferMeta = b.meta || {}, { mode } = meta;
   for (const k of ['file', 'mode', 'modified', 'readOnly', 'saved', 'diskChanged', 'eol', 'fileFormat', 'fileIdentity', 'locals'] as const) if (m[k] !== undefined) (meta as Record<string, unknown>)[k] = m[k];
   b.meta = meta;
   if (Array.isArray(m.textFaces) && Number.isSafeInteger(ver)) acceptFaces(b, m.textFaces, ver!);
@@ -1545,7 +1582,8 @@ function applyMeta(b: SyncBuffer, m: Partial<SyncMeta>, ver?: number) {
     if (at < b.sver) for (const h of b.hist) if (h.ver > at) for (const [pos, del, ins] of h.ops) for (const a of anchors) a.pos = OT.shiftMarker(a.pos, 'after', pos, del.length, ins.length);
     s.anchorsServer = anchors;
   }
-  if (m.mode && m.mode !== b.mode) { b.mode = m.mode; b.evilState = undefined; }
+  // Edwind says its mode with each save. A mode chosen here stays until that one is another.
+  if (m.mode && m.mode !== mode && m.mode !== b.mode) { b.mode = m.mode; b.evilState = undefined; }
   if (m.file) b.file = m.file;
   if (m.fileFormat !== undefined) installFileFormat(b, m.fileFormat);
   if (m.modified !== undefined) b.modified = !!m.modified || !!b.inflight || !!b.queue.length;
@@ -1988,216 +2026,10 @@ function onError(msg: SyncErrorMsg) {
   Ed.scheduleRender();
 }
 
-/* ---------- attached AI process relay ---------- */
-const AI_REVIEW_MS = 120_000, AI_CONSENT_MS = 10_000, AI_ACK_MS = 5_000;
-const AI_RUN_MS = { acp: 30 * 60_000, program: 30_000 };
-const AI_OUTPUT_MAX = 1 << 20, AI_INPUT_MAX = 8 << 20, AI_STDIN_REVIEW_MAX = 1 << 20, AI_CHUNK = 16 << 10;
-const AI_PROC_ID = /^[0-9a-f]{32}$/;
-const AI_UNSAFE_TEXT = /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u;
-type AiProcessExit = { code: number | null; signal: string | null; reason: string | null };
-type FrameAiProcess = {
-  id: string; rid: string; socket: EdTransport; frame: EdFrame | null;
-  mode: keyof typeof AI_RUN_MS; recipient: string; argv: string[]; cwd: string; stdin: string | null;
-  inputAt: number; inputBytes: number; eof: boolean;
-  approved: boolean; started: boolean; cancel?: EdPromptCancel; launch?: EdReviewedAiLaunch;
-  proc?: EdProc; status?: AiProcessExit; timer?: SyncTimer; ack?: SyncTimer; outputBytes: number; output: string[];
-};
-const aiProcesses = new Map<string, FrameAiProcess>();
-const aiProcessAvailable = () => Ed.proc?.reviewedAiLaunchAvailable() === true;
-const awakeAiProcess = (p: FrameAiProcess) => aiProcesses.get(p.id) === p && sync.sock === p.socket && !sync.closing && !sync.epochChanged;
 const aiFramePresent = (frame: EdFrame | null) => frame ? E.frames.includes(frame) : E.frame === null;
-
-function aiByteLength(text: string) {
-  let bytes = 0;
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (c < 0x80) bytes++;
-    else if (c < 0x800) bytes += 2;
-    else if (c >= 0xd800 && c <= 0xdbff && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) { bytes += 4; i++; }
-    else bytes += 3;
-  }
-  return bytes;
-}
-function aiAbsolute(name: unknown): name is string {
-  return typeof name === 'string' && name.startsWith('/') && !name.includes('//') &&
-    !/(?:^|\/)\.{1,2}(?:\/|$)/.test(name) && !AI_UNSAFE_TEXT.test(name) && name.length <= 4096 && aiByteLength(name) <= 4096;
-}
-function setAiTimer(p: FrameAiProcess, ms: number, expire: () => void) {
-  clearTimeout(p.timer);
-  p.timer = setTimeout(expire, ms);
-  p.timer.unref?.();
-}
-function queueAiReview(msg: SyncAskMsg, frame: EdFrame | null): FrameAiProcess | undefined {
-  const socket = sync.sock, x = msg.init;
-  if (!socket || !aiProcessAvailable() || aiProcesses.size >= 8 || !aiFramePresent(frame) ||
-      !x || typeof x !== 'object' || Object.keys(x).length !== 5) return;
-  const { id, mode, argv, cwd, recipient } = x as Record<string, unknown>;
-  if (typeof id !== 'string' || !AI_PROC_ID.test(id) || aiProcesses.has(id) || (mode !== 'acp' && mode !== 'program') ||
-      !Array.isArray(argv) || !argv.length || argv.length > 64 || !aiAbsolute(argv[0]) || argv[0].endsWith('/') ||
-      !aiAbsolute(cwd) || typeof recipient !== 'string' || !recipient.trim() || recipient.length > 512 ||
-      AI_UNSAFE_TEXT.test(recipient) || aiByteLength(recipient) > 512) return;
-  let total = 0;
-  for (const arg of argv) {
-    if (typeof arg !== 'string' || arg.length > 4096 || AI_UNSAFE_TEXT.test(arg)) return;
-    const bytes = aiByteLength(arg);
-    if (bytes > 4096 || (total += bytes) > 16_384) return;
-  }
-  let stdin: string | null = null;
-  if (mode === 'program' && msg.preview !== undefined) {
-    const prefix = 'Stdin (literal): ';
-    if (typeof msg.preview !== 'string' || !msg.preview.startsWith(prefix) || msg.preview.length > 6 * AI_STDIN_REVIEW_MAX + prefix.length + 2) return;
-    const json = msg.preview.slice(prefix.length);
-    try {
-      const text: unknown = JSON.parse(json);
-      if (typeof text !== 'string' || /\p{Cs}/u.test(text) || aiByteLength(text) > AI_STDIN_REVIEW_MAX || JSON.stringify(text) !== json) return;
-      stdin = text;
-    } catch { return; }
-  }
-  const p: FrameAiProcess = { id, rid: msg.rid, socket, frame, mode, argv, cwd, recipient, stdin, inputAt: 0,
-    inputBytes: 0, eof: false, approved: false, started: false, outputBytes: 0, output: [] };
-  aiProcesses.set(id, p);
-  setAiTimer(p, AI_REVIEW_MS, () => stopAiProcess(p, 'timeout'));
-  return p;
-}
-function aiProcSend(p: FrameAiProcess, phase: string, fields?: object) {
-  return sync.sock === p.socket && send({ t: 'ai.proc', id: p.id, phase, ...fields });
-}
-function forgetAiProcess(p: FrameAiProcess) {
-  aiProcesses.delete(p.id);
-  clearTimeout(p.timer);
-  clearTimeout(p.ack);
-}
-function stopAiProcess(p: FrameAiProcess, reason: string, notify = true) {
-  if (aiProcesses.get(p.id) !== p) return;
-  forgetAiProcess(p);
-  p.output.length = 0;
-  try { p.proc?.kill('KILL'); } catch { /* process already closed */ }
-  if (!p.approved && !p.started) {
-    const i = sync.asks.findIndex(a => a.launch === p);
-    if (i >= 0) sync.asks.splice(i, 1);
-    if (p.cancel) { p.cancel.cancelled = true; p.cancel.onCancel?.(); }
-    if (notify && sync.sock === p.socket) answerAsk(p.rid, { quit: true });
-  } else if (notify && p.started) aiProcSend(p, 'exit', { code: null, signal: null, reason });
-}
-function dropAiProcesses(notify = false) {
-  for (const p of aiProcesses.values()) stopAiProcess(p, 'disconnected', notify);
-}
 Ed.onFrameEvent(({ type, frame }) => {
-  if (type === 'blur' && frame && !E.frames.includes(frame)) {
-    retireEditorFrame(frame);
-    for (const p of aiProcesses.values()) if (p.frame === frame) stopAiProcess(p, 'frame-closed');
-  }
+  if (type === 'blur' && frame && !E.frames.includes(frame)) retireEditorFrame(frame);
 });
-
-async function reviewAiLaunch(p: FrameAiProcess, cancel: EdPromptCancel) {
-  try {
-    p.cancel = cancel;
-    p.launch = Ed.proc.reviewedAiLaunch(p, p.stdin,
-      () => awakeAiProcess(p) && aiFramePresent(p.frame) && sync.calls.has(p.rid), true);
-    const approved = await p.launch.approve(cancel);
-    if (approved) {
-      p.approved = true;
-      setAiTimer(p, AI_CONSENT_MS, () => stopAiProcess(p, 'timeout'));
-    }
-    return { review: true, approved, id: p.id };
-  } finally {
-    p.cancel = undefined;
-    if (!p.approved) stopAiProcess(p, 'not-approved', false);
-  }
-}
-
-function pumpAiOutput(p: FrameAiProcess) {
-  if (!awakeAiProcess(p) || !p.proc || p.ack !== undefined) return;
-  const text = p.output.shift();
-  if (text !== undefined) {
-    p.ack = setTimeout(() => stopAiProcess(p, 'timeout'), AI_ACK_MS);
-    p.ack.unref?.();
-    if (!aiProcSend(p, 'out', { text })) stopAiProcess(p, 'disconnected', false);
-  } else if (p.status) {
-    forgetAiProcess(p);
-    aiProcSend(p, 'exit', p.status);
-  }
-}
-function aiOutput(p: FrameAiProcess, text: string, stderr: boolean) {
-  if (!awakeAiProcess(p)) return;
-  if (text.length > AI_OUTPUT_MAX - p.outputBytes || (p.outputBytes += aiByteLength(text)) > AI_OUTPUT_MAX)
-    return stopAiProcess(p, 'output-limit');
-  if (stderr) return; // Never forward or log stderr.
-  for (let start = 0; start < text.length;) {
-    const tail = p.output.at(-1), room = AI_CHUNK - (tail?.length ?? 0);
-    const end = Math.min(text.length, start + (room > 1 ? room : AI_CHUNK));
-    const last = text.charCodeAt(end - 1), next = text.charCodeAt(end);
-    const to = last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? end - 1 : end;
-    if (tail !== undefined && room > 1) p.output[p.output.length - 1] = tail + text.slice(start, to);
-    else p.output.push(text.slice(start, to));
-    start = to;
-  }
-  pumpAiOutput(p);
-}
-function startAiProcess(p: FrameAiProcess) {
-  // Consume the authorization before checking paths, even if the subsequent spawn fails.
-  p.started = true;
-  if (!p.approved || !awakeAiProcess(p) || !aiFramePresent(p.frame) || !sync.calls.has(p.rid) || !aiProcessAvailable())
-    return stopAiProcess(p, 'not-approved');
-  try {
-    const proc = p.launch?.start({ onOut: text => aiOutput(p, text, false), onErr: text => aiOutput(p, text, true) });
-    if (!proc || typeof proc === 'string') return stopAiProcess(p, proc ?? 'not-approved');
-    if (!awakeAiProcess(p)) { proc.kill('KILL'); return; }
-    p.proc = proc;
-    setAiTimer(p, AI_RUN_MS[p.mode], () => stopAiProcess(p, 'timeout'));
-    if (!aiProcSend(p, 'opened')) { stopAiProcess(p, 'disconnected', false); return; }
-    void proc.exit.then(e => {
-      if (!awakeAiProcess(p)) return;
-      p.status = { code: e.code ?? null, signal: e.signal ?? null, reason: e.timedOut ? 'timeout' : e.truncated ? 'output-limit' :
-        e.error || e.stdoutComplete === false ? 'output-invalid' : null };
-      pumpAiOutput(p);
-    }, () => stopAiProcess(p, 'launch-failed'));
-    pumpAiOutput(p);
-  } catch { stopAiProcess(p, 'launch-failed'); }
-}
-function onAiProc(msg: SyncAiProcMsg) {
-  if (typeof msg.id !== 'string' || !AI_PROC_ID.test(msg.id)) return;
-  const p = aiProcesses.get(msg.id), fields = Object.keys(msg).length;
-  if (msg.phase === 'launch') {
-    if (p?.started) return;
-    if (!p || fields !== 3 || !p.approved) {
-      if (p) stopAiProcess(p, 'not-approved');
-      if (aiProcessAvailable()) send({ t: 'ai.proc', id: msg.id, phase: 'exit', code: null, signal: null, reason: 'not-approved' });
-      return;
-    }
-    startAiProcess(p);
-    return;
-  }
-  if (!p || !awakeAiProcess(p)) return;
-  if (msg.phase === 'close' && fields === 3) return stopAiProcess(p, 'disconnected');
-  if (!p.proc) return;
-  if (msg.phase === 'read' && fields === 3 && p.ack !== undefined) {
-    clearTimeout(p.ack); p.ack = undefined;
-    pumpAiOutput(p);
-    return;
-  }
-  if (p.status && (msg.phase === 'write' || msg.phase === 'eof')) return;
-  try {
-    if (msg.phase === 'eof' && fields === 3 && !p.eof) {
-      if (p.mode === 'program' && p.inputAt !== (p.stdin?.length ?? 0)) return stopAiProcess(p, 'input-changed');
-      p.eof = true;
-      p.proc.closeStdin();
-      return;
-    }
-    if (msg.phase === 'write' && fields === 4 && !p.eof && typeof msg.text === 'string' && msg.text && msg.text.length <= AI_CHUNK &&
-        !/\p{Cs}/u.test(msg.text)) {
-      const bytes = aiByteLength(msg.text);
-      if (bytes > AI_INPUT_MAX - p.inputBytes) return stopAiProcess(p, 'input-limit');
-      if (p.mode === 'program' && !p.stdin?.startsWith(msg.text, p.inputAt)) return stopAiProcess(p, 'input-changed');
-      p.inputAt += msg.text.length;
-      p.inputBytes += bytes;
-      if (!p.proc.write(msg.text)) return stopAiProcess(p, 'input-closed');
-      if (!aiProcSend(p, 'written')) stopAiProcess(p, 'disconnected', false);
-      return;
-    }
-  } catch { return stopAiProcess(p, 'input-closed'); }
-  stopAiProcess(p, 'bad-frame');
-}
 
 /* ---------- ask (R4.29, R10.10) ---------- */
 function answerAsk(rid: string, answer: { quit: true } | { value: unknown }) {
@@ -2207,19 +2039,10 @@ function answerAsk(rid: string, answer: { quit: true } | { value: unknown }) {
 function onAsk(msg: SyncAskMsg) {
   const c = sync.calls.get(msg.rid);
   if (!c) return;
-  if (msg.kind === 'ai-launch') {
-    const launch = queueAiReview(msg, c.frame);
-    if (!launch) { answerAsk(msg.rid, { value: false }); return; }
-    sync.asks.push({ rid: msg.rid, kind: msg.kind, prompt: '', init: null, table: null, frame: c.frame, launch });
-    pumpAsks();
-    return;
-  }
-  sync.asks.push({ rid: msg.rid, kind: msg.kind, prompt: String(msg.prompt || ''), init: msg.init, table: Array.isArray(msg.table) ? msg.table.map(String) : null, frame: c.frame,
-    preview: typeof msg.preview === 'string' ? msg.preview : undefined });
+  sync.asks.push({ rid: msg.rid, kind: msg.kind, prompt: String(msg.prompt || ''), init: msg.init, table: Array.isArray(msg.table) ? msg.table.map(String) : null, frame: c.frame });
   pumpAsks();
 }
 function discardAsks(rid: string) {
-  for (const p of aiProcesses.values()) if (!p.started && p.rid === rid) stopAiProcess(p, 'not-approved', false);
   for (let i = sync.asks.length - 1; i >= 0; --i) if (sync.asks[i].rid === rid) sync.asks.splice(i, 1);
   const active = sync.activeAsk;
   if (active?.rid === rid && !active.cancel.cancelled) {
@@ -2237,15 +2060,6 @@ function pumpAsks() {
   if (!Ed.queueLength && !askBlocked(a)) Ed.feedKey('<cmd:%sync-ask>');
   else setTimeout(() => { sync.askPending = false; pumpAsks(); }, 100);
 }
-H.aiReview = async (kind, prompt, text, cancel) => {
-  if (!text) return { review: true, approved: false };
-  const title = kind === 'ai-disclosure' ? '*AI Disclosure Review*' : kind === 'ai-tool' ? '*AI Tool Review*' : undefined;
-  const preview = Ed.aiRewritePreview(text, title, kind !== 'ai-rewrite');
-  try {
-    const answer = await Ed.readMini(prompt, '', null, { cancel, onKey: preview.key });
-    return { review: true, approved: !cancel.cancelled && answer.trim().toLowerCase() === 'yes' };
-  } finally { preview.close(); }
-};
 L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame\'s minibuffer (internal).', async () => {
   sync.askPending = false;
   const a = sync.asks[0];
@@ -2254,7 +2068,6 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
   sync.asks.shift();
   if (!sync.calls.has(a.rid)) { pumpAsks(); return false; }
   if (!aiFramePresent(a.frame)) {
-    if (a.launch) stopAiProcess(a.launch, 'frame-closed', false);
     answerAsk(a.rid, { quit: true });
     pumpAsks();
     return false;
@@ -2304,11 +2117,7 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
         value = { receipt, approved };
         break;
       }
-      case 'ai-launch': value = a.launch ? await reviewAiLaunch(a.launch, cancel) : false; break;
-      case 'ai-tool':
-      case 'ai-disclosure':
-      case 'ai-rewrite': value = await H.aiReview!(a.kind, a.prompt, a.preview ?? '', cancel); break;
-      case 'completing': value = await Ed.readMini(a.prompt, a.init as string || '', () => a.table || [], { kind: 'ask', cancel }); break;
+      case 'completing': value = await Ed.readMini(a.prompt, a.init as string || '', () => a.table || [], { kind: 'ask', keepOrder: true, cancel }); break;
       case 'y-or-n': {
         for (;;) { const ch = L.chr(await Ed.readChar(a.prompt + '(y or n) ', cancel)); if (ch === 'y' || ch === 'Y') { value = true; break; } if (ch === 'n' || ch === 'N') { value = false; break; } Ed.ding(); }
         break;
@@ -2329,7 +2138,7 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
   }
   if (!cancel.cancelled) {
     if (quit) { answerAsk(a.rid, { quit: true }); E.echo = 'Quit'; }
-    else if (!answerAsk(a.rid, { value }) && a.launch) stopAiProcess(a.launch, 'disconnected', false);
+    else answerAsk(a.rid, { value });
   }
   return false;
 });
@@ -2339,7 +2148,6 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
   H.beforeKey = async k => {
     // A live evaluation is targeted by the development hook and an active ask answers quit itself.
     if (k === 'C-g' && sync.liveRid === null && !sync.activeAsk && sync.state === 'online') {
-      for (const p of aiProcesses.values()) if (!p.started) stopAiProcess(p, 'not-approved', false);
       for (const c of sync.calls.values()) send({ t: 'interrupt', rid: c.rid });
     }
     return prev ? prev(k) : false;
@@ -2387,8 +2195,18 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
     if (sync.welcome?.caps.boundDebugger !== true) return signal('user-error', 'Update edwind to act on this debugger pause');
   }
   if (name === 'babel-tangle' && b.brainNote) L.signal('user-error', 'This second-brain note visits no file to tangle relative to');
-  const frame = E.frame, ctx = receipt ? { point: event!.commandPoint! + 1, debugStop: receipt,
+  const frame = E.frame, ctx: SyncCtx & { debugStop?: StepReceipt } = receipt ? { point: event!.commandPoint! + 1, debugStop: receipt,
     ...(threadKey && { ver: b.sver }) } : ctxNow(b);
+  if (name === 'ai-login' && H.piLogin) {
+    await H.piLogin(choice => {
+      void call({ cmd: name, args: [choice], buf: null, ctx: {}, frame }).then(r => {
+        if (!r.error) Ed.ai.signedIn();
+        Ed.message(r.error?.report || r.msg || '');
+        Ed.scheduleRender();
+      });
+    });
+    return false;
+  }
   const exporting = name === 'babel-tangle';
   if (exporting && b.restriction) return signal('user-error', 'Widen the note before tangling all outputs');
   if (exporting) Ed.checkSaveContext();
@@ -2398,6 +2216,7 @@ async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueued
   if (exporting && !tangle?.()) return signal('user-error', 'The tangle source or frame is not available; export again');
   const p = call({ cmd: name, args: [], buf: b, ctx, frame, tangle }).then(r => {
     if (frame ? !E.frames.includes(frame) : E.frame !== null) return;
+    if (!r.error && name === 'ai-login') Ed.ai.signedIn();
     const text = r.error ? r.error.condition === 'quit' ? 'Quit' : `${name}: ${r.error.report || r.error.condition}` : r.msg;
     if (text) Ed.withFrame(frame, () => Ed.message(text));
     Ed.scheduleRender();
@@ -2592,6 +2411,40 @@ async function prepareSaveAs(buffer: EdBuffer, name: string, replace: boolean, f
   };
 }
 
+/* SOURCE, whose text SAVED was written to the file of the replica TARGET, goes on as the buffer of that file, with its mode, its
+   variables, its marks and its windows. TARGET gets the place of SOURCE: the file it visited here, or none. What was typed since
+   in a text that had no file is an edit of this one. False, with nothing changed, if edwind does not have all edits of either. */
+function takeFile(source: EdBuffer, target: EdBuffer, saved: string): boolean {
+  const s = source as SyncBuffer, t = target as SyncBuffer, { id, file, name } = t, own = s.name.startsWith('*') ? s.name : name;
+  const was = s.shared ? { id: s.id, file: s.file, name: own === name ? s.name : basename(s.id) } : null;
+  const settled = (b: SyncBuffer) => sync.buffers.get(b.id) === b && !b.sync.opening && !b.sync.guarded && !b.inflight && !b.queue.length && b.sync.replicaVer === b.ver;
+  if (!settled(t) || was && !settled(s)) return false;
+  const text = s.rope.toString(), acknowledged = t.rope.toString();
+  const [theirs, ours] = OT.transform(OT.fromOps(textDifference(saved, acknowledged), saved.length), OT.fromOps(textDifference(saved, text), saved.length));
+  const both = OT.apply(text, OT.toOps(theirs, text)), typed = OT.toOps(ours, acknowledged);
+  for (const w of Ed.allWindows()) if (w.buffer === t) Ed.setWindowBuffer(s, w);
+  for (const b of [s, t]) { Ed.releaseExcerpt(b); globalThis.EdPool?.release(b); }
+  const place = (b: SyncBuffer) => ({ id: b.id, shared: b.shared, sver: b.sver, inflight: null, queue: [], hist: b.hist, presence: b.presence, meta: b.meta, sync: b.sync,
+    serverFaces: b.serverFaces, readOnly: b.readOnly, fileFormat: b.fileFormat, fileCodingVersion: undefined });
+  const taken = place(t);
+  Object.assign(t, place(s)); t.file = null;
+  if (!was) { sync.buffers.delete(id); retireReplica(t); }
+  Object.assign(s, taken, { disk: undefined, browserRevision: undefined, file, name: own });
+  sync.buffers.set(id, s);
+  s.sync.tree = sharedTree(); s.sync.g = undefined; // The steps of undo of TARGET lead to what the file was before.
+  if (was) {
+    Object.assign(t, { file: was.file, name: was.name });
+    sync.buffers.set(was.id, t);
+    installReplicaText(t, text);
+    t.pt = s.pt; t.modified = !!t.meta.modified;
+  }
+  installReplicaText(s, both);
+  s.modified = !!s.meta.modified || typed.length > 0;
+  if (typed.length) local(s, typed, null);
+  statusChanged();
+  return true;
+}
+
 function projectionSaveState(buffer: EdBuffer) {
   const b = buffer as SyncBuffer;
   if (!b.shared || !b.file || sync.state !== 'online' || sync.buffers.get(b.id) !== b ||
@@ -2752,9 +2605,11 @@ function setSharedFileCoding(b: EdBuffer, coding: EdFileCoding) {
   setFileCoding(b, coding).then(r => { Ed.message(r.error ? `${b.name}: ${r.error.report}` : `Save ${b.name} as ${coding}`); Ed.scheduleRender(); });
   return false;
 }
-function anchorAdd(buf: SyncBuffer | string, pos: number, label?: string | null, id?: string | null) {
-  const bid = typeof buf === 'string' ? buf : buf.id;
-  const args: unknown[] = [bid, pos]; if (label !== undefined && label !== null) args.push(label); if (id !== undefined && id !== null) { if (args.length < 3) args.push(null); args.push(id); }
+/* POS is a place of the text here; edwind gets it once it has that text too. */
+async function anchorAdd(b: SyncBuffer, pos: number, label?: string | null, id?: string | null) {
+  const place = b.marker(pos, 'after'), bid = b.id;
+  await waitForQueuedEdits(b, true);
+  const args: unknown[] = [bid, place.pos]; place.release(); if (label !== undefined && label !== null) args.push(label); if (id !== undefined && id !== null) { if (args.length < 3) args.push(null); args.push(id); }
   return call({ cmd: 'anchor-add', args, buf: bid, ctx: {} }).then(r => { if (r.error) throw Object.assign(new Error(r.error.report), r.error); return r.value && (r.value as { id?: unknown }).id !== undefined ? (r.value as { id?: unknown }).id : r.value; });
 }
 function anchorRemove(buf: SyncBuffer | string, id: string) { const bid = typeof buf === 'string' ? buf : buf.id; return call({ cmd: 'anchor-remove', args: [bid, id], buf: bid, ctx: {} }).then(r => { if (r.error) throw Object.assign(new Error(r.error.report), r.error); return r.value; }); }
@@ -2806,11 +2661,7 @@ const inlineFile = (b: EdBuffer) => localAi()?.fileBuffer(b) ?? (sync.state === 
 const inlineVersion = (b: EdBuffer) => localAi() ? b.ver : (b as SyncBuffer).sver;
 const inlineCall = (cmd: string, b: EdBuffer, args: unknown[]) =>
   localAi()?.call(cmd, args, b) ?? call({ cmd, buf: b, ctx: {}, args });
-function cancelInline(ticket: string, frame: EdFrame) {
-  const local = localAi();
-  if (local) local.cancel(ticket, frame);
-  else if (sync.state === 'online') send({ t: 'ai-inline-cancel', ticket });
-}
+function cancelInline(ticket: string, frame: EdFrame) { Ed.ai.tellOwner({ t: 'ai-inline-cancel', ticket }, frame); }
 const inlinePlace = (p: InlinePending) => p.frame === E.frame && p.frame.sel === p.window && p.window.buffer === p.buffer
   && inlineFile(p.buffer) && !p.buffer.readOnly && !p.buffer.fileFormat?.binary
   && p.buffer.ver === p.revision && p.buffer.pt === p.point + p.offset;
@@ -2970,18 +2821,19 @@ function memoryStorage(): EdHostStorage {
   const map = new Map<string, string>();
   return { get: k => (map.has(k) ? map.get(k)! : null), set: (k, v) => { map.set(k, String(v)); return true; }, remove: k => { map.delete(k); }, keys: () => [...map.keys()], iterKeys: () => map.keys() };
 }
+/* What init.scm and the image make for edwind, which has evaluated the same forms already. Evaluated again here,
+   these only give their first argument. */
+const OWNER_FORMS = new Map([['credential', 'name'], ['ai-make-backend', 'name adapter . options'], ['ai-make-tool', 'name . options'],
+  ['ai-inline', 'backend transforms options']]);
 /* A server-only stub must be callable (and signal with its hint) without fetching help. */
 const SERVER_DOC_SUFFIX = '(runs in edwind only)';
 let undocumentedStubs: Map<string, SchemeProcedure> | undefined;
 let loadingDocs: Promise<void> | undefined;
-function defineStubs(entries: SyncBootstrapReadyMsg['stubs']) {
-  const stubs = new Map<string, SchemeProcedure>();
-  for (const [name, args] of entries) {
-    if (L.get(name) !== undefined) continue;
-    const f = L.D<SchemeProcedure>(name, args, SERVER_DOC_SUFFIX, () => signal('server-only', name, `runs in edwind, not in this frame: use edwinclient -e, or declare the command (:where 'server)`));
-    f.where = 'server'; stubs.set(name, f);
-  }
-  if (stubs.size) undocumentedStubs = stubs;
+function defineStub(name: string, args: string) {
+  const f = L.D<SchemeProcedure>(name, args, SERVER_DOC_SUFFIX, ([given]: SchemeValue[]) => OWNER_FORMS.has(name) && Ed.proc.replaying() ? given
+    : signal('server-only', name, `runs in edwind, not in this frame: use edwinclient -e, or declare the command (:where 'server)`));
+  f.where = 'server';
+  (undocumentedStubs ??= new Map()).set(name, f);
 }
 function loadPrimitiveDocs(f: SchemeProcedure) {
   if (!undocumentedStubs || undocumentedStubs.get(f.procName ?? '') !== f || f.doc !== SERVER_DOC_SUFFIX) return;
@@ -3001,6 +2853,7 @@ function applyUserInit({ userInit: text, userInitError }: SyncBootstrapInitMsg) 
   if (!bootstrap || initApplied) return;
   initApplied = true;
   if (sync.welcome?.caps.agentHub) Ed.installAgentSessions(sync.welcome.caps.agentHub.steer === true);
+  for (const [name, args] of OWNER_FORMS) defineStub(name, args);
   if (userInitError) { Ed.message(`Cannot read ~/.config/edwin/init.scm: ${userInitError}`); return; }
   /* A served init is daemon-supplied like the image: it cannot start a local process (R16.15). */
   if (text?.trim()) {
@@ -3012,7 +2865,7 @@ function applyUserInit({ userInit: text, userInitError }: SyncBootstrapInitMsg) 
 }
 function finishBootstrap(msg: SyncBootstrapReadyMsg) {
   if (!bootstrap) return;
-  defineStubs(msg.stubs);
+  for (const [name, args] of msg.stubs) if (L.get(name) === undefined) defineStub(name, args);
   if (undocumentedStubs) H.loadPrimitiveDocs = loadPrimitiveDocs;
   L.set('wiki-candidates', listOf(msg.candidates));
   if (typeof msg.notesRoot === 'string') L.set('notes-directory', msg.notesRoot);
@@ -3035,11 +2888,10 @@ function bootFrame() {
   const notServer = L.D<SchemeProcedure>('%image-server?', '', '#f: this runtime is a frame (sync.js).', () => false); notServer.where = 'both';
   Ed.boot({ served: true, deferScratchMode: true });
   frameBooted = true;
-  /* gptel's commands are edwind's (scm/gptel.scm): they replace the page's own (ai.ts), which a served frame
-     cannot use, having neither the artifact runtime nor a key in the browser (R12.2). */
-  if (host.config('gptel.scm') !== null) {
-    try { L.evalText("(require 'gptel)"); }
-    catch (e) { const why = `Error in gptel.scm: ${Ed.errorText(e)}`; Ed.bootErrors.push(why); Ed.message(why); }
+  /* The AI commands run on edwind; a page alone has none. */
+  if (host.config('ai-chat.scm') !== null) {
+    try { L.evalText("(require 'microagent)"); }
+    catch (e) { const why = `Error in the AI commands: ${Ed.errorText(e)}`; Ed.bootErrors.push(why); Ed.message(why); }
   }
 }
 async function bootServed({ sources, transport, device, cid, pending, deferScratchMode = false }: NonNullable<Parameters<EdApi['bootServed']>[0]> = {}) {
@@ -3176,8 +3028,8 @@ function importPending(list: (SyncPending | null)[]) {
   }
 }
 
-Ed.sync = Object.assign(sync, { start, open, openInNewDirectory, visit, close: closeBuffer, shutdown: close, call, waitForQueuedEdits,
-  save, prepareSaveAs, prepareProjectionSave, saveProjection, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
+Ed.sync = Object.assign(sync, { start, open, openInNewDirectory, visit, close: closeBuffer, shutdown: close, call, tell: send, waitForQueuedEdits,
+  save, prepareSaveAs, takeFile, prepareProjectionSave, saveProjection, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
 Ed.bootFrame = bootFrame;
 Ed.bootServed = bootServed;
 })();

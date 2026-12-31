@@ -20,6 +20,11 @@ let
     ../modules/notmuch/1.0.0/LICENSE
     ../tsconfig.json
     ../docs/changes.md
+    ../docs/ai-chat.md
+    ../docs/ai-requests.md
+    ../docs/ai-backends.md
+    ../docs/ai-tools.md
+    ../docs/ai-completion.md
     ../docs/samples/shared-widgets.md
   ]) (
     lib.fileset.unions [
@@ -136,7 +141,6 @@ lib.mapAttrs (name: check:
   edwin-headless = suite "headless" [
     "headless.test.mts"
     "evil-referee.test.mts"
-    "ai-commands-scheme.test.mts"
     "shipped-scheme.test.mts"
     "search-matches.test.mts"
     "fuzzy.test.mts"
@@ -225,7 +229,7 @@ lib.mapAttrs (name: check:
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
     export EDWIN_WEB=${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web}
-    node --test ${edwin}/edwin/test/console-touch.test.mts
+    node --test ${edwin}/edwin/test/console-touch.test.mts ${edwin}/edwin/test/ai-chat-menu-browser.test.mts
     export EDWIN_WEB_RED=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount = "/teams/red/"; })}
     export EDWIN_WEB_BLUE=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount = "/teams/blue/"; })}
     export EDWIN_WEB_RELATIVE=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount.pageDir = "edwin/"; })}
@@ -888,7 +892,7 @@ lib.mapAttrs (name: check:
   edit-frame = suite "frame" [ "frame.test.mts" "frame-debug-input.test.mts" "scheme-debug-source.test.mts" ];
 
   # The console page's frame (console/index.html): booted with the Scheme the page fetches and driven by keys,
-  # against a real edwind and a loopback provider: the pi and gptel keys run in edwind.
+  # against a real edwind and a loopback provider: the Microagent keys run in edwind.
   edit-console = suite "console" [ "console.test.mts" ];
 
   # The Lisp machine (E2, §4.6–§4.9): threads, held buffers, ask and answer, interrupt, timers, server
@@ -941,12 +945,8 @@ lib.mapAttrs (name: check:
     touch $out
   '';
 
-  # pi agents in chat notes (server/agent.mts, scm/pi.scm): the agent loop, a tool after a yes, a no, the saved
-  # session, and a switch of provider mid-session.
-  edit-agent = suite "agent" [ "agent.test.mts" "ai-tools.test.mts" ];
+  edit-agent = suite "agent" [ "ai-send.test.mts" "ai-init.test.mts" "ai-chat.test.mts" "ai-chat-settings.test.mts" "ai-chat-menu.test.mts" "microagent.test.mts" "ai-guide.test.mts" "ai-account.test.mts" "pi-provider.test.mts" "pi-accounts.test.mts" ];
   edit-ai-completion = suite "ai-completion" [ "ai-completion.test.mts" ];
-  edit-ai-external = suite "ai-external" [ "ai-external.test.mts" ];
-  edit-ai-boundaries = suite "ai-boundaries" [ "ai-boundaries.test.mts" ];
 
   # edwin --daemon from the package (test/daemon.test.mts): a start returns once the socket answers, two starts at
   # once give one edwind and one exit with status 3, `edwin --daemon && edwinclient -e 1` 100 times, --wait, and

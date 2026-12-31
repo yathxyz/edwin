@@ -1060,8 +1060,6 @@ interface EdBuffer extends SchemeForeign {
   _balx?: unknown;
   /* brain.ts: the task being written in the buffer (second-brain-task-capture) */
   capture?: { journal?: BrainJournalDraft };
-  /* ai.ts */
-  _avail?: unknown;
 }
 interface EdBufferConstructor {
   new(name: string): EdBuffer;
@@ -1147,6 +1145,7 @@ interface EdMetrics {
   ch0: number;
   cw: number;
   ch: number;
+  padT: number;
   [field: string]: unknown;
 }
 
@@ -1533,6 +1532,7 @@ interface EdState {
   /* Frame Scheme timers: retain the timeout handle until its callback runs or is cancelled. */
   timers: Map<unknown, number>;
   suppressUndo: boolean;
+  undoStep?: SchemeValue; // of undoTogether, in a shared buffer
   noUndo: boolean;
   /* commands started and not yet finished (more than one in a recursive edit) */
   running: number;
@@ -1589,8 +1589,10 @@ interface EdState {
   /* the class an operator throws to stop (evil-core.ts) */
   OpDone?: new () => object;
   lastEx?: string | null;
-  /* complete.ts: the completion popup */
-  corfu?: { start: number; prefix: string; cands: EdCompletion[]; index: number; scroll: number; auto: boolean; wiki?: unknown } | null;
+  /* complete.ts: the completion popup. In prose Return begins a new line unless a row was chosen: the last word of a line
+     may be the beginning of another one. */
+  corfu?: { start: number; prefix: string; cands: EdCompletion[]; index: number; scroll: number; auto: boolean; wiki?: unknown;
+    prose?: boolean; chosen?: boolean } | null;
   /* editor-prims.ts: the board leader key */
   leaderKey?: string;
   /* stack.ts and others */
@@ -1687,14 +1689,15 @@ interface EdHooks {
     open(id: string): EdBuffer | Promise<EdBuffer>;
     origin(url: string): string | null;
   };
+  piLogin?: (connected: (choice: string) => void) => Promise<void>;
+  cancelPiLogin?: () => boolean;
   localAi?: {
     call(cmd: string, args: unknown[], buffer?: EdBuffer): Promise<{ value?: unknown; error?: { report: string } }>;
     buffer(id: string): EdBuffer | null;
-    cancel(ticket: string, frame: EdFrame): void;
+    tell(message: { t: string; [field: string]: unknown }, frame: EdFrame): void;
     fileBuffer(buffer: EdBuffer): boolean;
-    run(command: SchemeProcedure, args: SchemeValue[], typed: string | null): Promise<SchemeValue>;
+    run(command: SchemeProcedure, args: SchemeValue[]): Promise<SchemeValue>;
   };
-  aiReview?: (kind: string, prompt: string, preview: string, cancel: EdPromptCancel) => Promise<{ review: true; approved: boolean }>;
   /* before the command NAME runs from the command loop with ARGS: when it saves buffers in format-on-save-mode,
      their formatting, giving what to say once the command is done (format.ts); else null */
   formatOnSave?: ((name: string, args: SchemeValue[], approved?: EdFormatSaveApproval) => Promise<() => void> | null) | null;
@@ -1924,8 +1927,15 @@ interface EdApi {
     /* what the owner knows of a list ROW's agent beyond the list */
     more(row: SchemeValue): Promise<unknown>;
   };
-  aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
-  aiRewritePreview(patch: string, name?: string, review?: boolean): { key(k: string): boolean; close(): void };
+  /* AI requests of this frame (ai.ts), as sync.ts and the native owner reach them */
+  ai: {
+    onEvent(event: { ticket: number; kind: string }): void;
+    tellOwner(message: { t: string; [field: string]: unknown }, frame: EdFrame | null): void;
+    disconnected(): void;
+    signedIn(): void;
+  };
+  aiRewriteDiff(name: string, old: string, proposed: string, line: number): string;
+  aiRewritePreview(patch: string, name: string | undefined, review: boolean): { key(k: string): boolean; close(): void };
   /* the lexer's source, for the workers */
   LEX_SOURCE: string;
   /* the file store: the host's files, or its storage */
@@ -2010,12 +2020,16 @@ interface EdApi {
   getTextProperty(b: EdBuffer, p: number, name: string): SchemeValue;
   setTextProperty(b: EdBuffer, s: number, e: number, name: string, value: SchemeValue, remove: boolean): boolean;
   shiftTextSpans(spans: EdTextSpan[], pos: number, del: number, ins: number): void;
+  hadProperties(entry: EdLogEntry): boolean;
+  hadSameProperties(one: EdLogEntry, other: EdLogEntry): boolean;
+  giveBackProperties(b: EdBuffer, ops: EdAppliedOp[], from: (i: number) => { entry: EdLogEntry; undo: boolean } | null | undefined): void;
   takeDiskText(b: EdBuffer, text: string): boolean;
   revertDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot | { text: string }): boolean;
   installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot, beforeNotify?: () => void): void;
   fileNotice(b: EdBuffer): string | null;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
   applyBackgroundEdits(b: EdBuffer, ops: EdEditOp[]): void;
+  undoTogether<T>(b: EdBuffer, step: SchemeValue, fn: () => T): T;
   spanOf(b: EdBuffer, old: number): { pre: number; suf: number } | null;
   changedSince(b: EdBuffer, ver: number): boolean;
   installLex(b: EdBuffer, ver: number, cls: Uint8Array | number[], d: unknown, dialect: string): void;
@@ -2122,6 +2136,7 @@ interface EdApi {
   keyTurnSlice(thread: SchemeThreadState): (waits: boolean) => void;
   endKeyTurn(thread: SchemeThreadState): void;
   /* the minibuffer */
+  readSecret(prompt: string): Promise<string>;
   readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts): Promise<string>;
   exitMini(inputOnly?: boolean): void;
   abortMini(): void;
@@ -2192,6 +2207,7 @@ interface EdApi {
   frameRender(): void;
   windowState(w: EdWindow): EdWindowState;
   scrollStart(w: EdWindow, b: EdBuffer, ptLine: number, rows: number, selected: boolean): number;
+  headerLine(w: EdWindow): string;
   modelineFields(w: EdWindow, st: EdWindowState, ptLine: number): EdModelineFields;
   miniView(): EdMiniView;
   echoView(look: EdLook): { text: string; which: boolean };
@@ -2220,6 +2236,8 @@ interface EdApi {
   setWindowPreview(window: EdWindow | null): void;
   selectWindow(w: EdWindow, keepPoint?: boolean): void;
   splitWindow(w: EdWindow | null, dir: string, size?: number): EdWindow;
+  openBottomWindow(b: EdBuffer): EdWindow;
+  closeBottomWindow(w: EdWindow): void;
   exchangeWindows(a: EdWindow, b: EdWindow): void;
   moveWindowToEdge(w: EdWindow, dir: 'h' | 'v', first: boolean): void;
   deleteWindow(w: EdWindow, checkpoint?: boolean): void;
@@ -2370,10 +2388,6 @@ interface EdProcResult extends EdProcExit {
   out: string;
   err: string;
 }
-interface EdReviewedAiLaunch {
-  approve(cancel: EdPromptCancel): Promise<boolean>;
-  start(output: { onOut(text: string): void; onErr(text: string): void }): EdProc | 'not-approved' | 'launch-changed' | 'launch-failed';
-}
 interface EdProcApi {
   /* true where a child can start now: in the desktop program, and not while the image replays */
   available(): boolean;
@@ -2381,8 +2395,6 @@ interface EdProcApi {
   refusal(): string | null;
   spawn(argv: string[], opts?: EdProcOptions): EdProc;
   run(argv: string[], opts?: EdProcSpawnOptions & { input?: string }): Promise<EdProcResult>;
-  reviewedAiLaunchAvailable(): boolean;
-  reviewedAiLaunch(launch: EdAiLaunch, stdin: string | null, alive: () => boolean, relay: boolean): EdReviewedAiLaunch;
   /* the environment changes a child run in DIR gets: what direnv exports for an allowed .envrc above it; C-g
      stops the wait and direnv, unless QUIT is false. CANCEL owns a private cancellable lookup. */
   envFor(dir: string, opts?: EdEnvOptions): Promise<Record<string, string | null>>;
@@ -2485,7 +2497,9 @@ interface EdSyncApi {
   visit(id: string, display?: boolean, background?: boolean, options?: { existingOnly: true }): EdBuffer | null | Promise<EdBuffer | false>;
   close(id: string): unknown;
   shutdown(): void;
-  call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown; frame?: EdFrame | null; cancel?: EdPromptCancel }): Promise<EdServerReply>;
+  call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string | null; ctx?: unknown; frame?: EdFrame | null; cancel?: EdPromptCancel }): Promise<EdServerReply>;
+  /* Tell edwind something that has no answer; false when it is not connected. */
+  tell(message: { t: string; [field: string]: unknown }): boolean;
   waitForQueuedEdits(b: EdBuffer): boolean | Promise<boolean | 'timeout'>;
   /* FN is called on EV: 'state' with the new state, 'welcome' on receipt. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;
@@ -2493,11 +2507,12 @@ interface EdSyncApi {
   openInNewDirectory(name: string): Promise<EdBuffer>;
   prepareSaveAs(b: EdBuffer, name: string, replace: boolean, frame: EdFrame | null, check: () => void):
     Promise<{ path: string; exists: boolean; commit(text?: string, newline?: boolean): Promise<EdServerReply> }>;
+  takeFile(source: EdBuffer, target: EdBuffer, saved: string): boolean;
   prepareProjectionSave(b: EdBuffer): Promise<string>;
   saveProjection(b: EdBuffer, permit: string): Promise<void>;
   revert(b: EdBuffer | string, coding?: EdFileCoding): Promise<EdServerReply>;
   setFileCoding(b: EdBuffer | string | undefined, coding: EdFileCoding): Promise<EdServerReply>;
-  anchorAdd(buf: EdBuffer | string, pos: number, label: string, id?: string): Promise<unknown>;
+  anchorAdd(b: EdBuffer, pos: number, label?: string | null, id?: string): Promise<unknown>;
   anchorRemove(buf: EdBuffer | string, id: string): Promise<unknown>;
   refreshCandidates(...args: unknown[]): unknown;
   exportPending(): unknown;
@@ -2626,7 +2641,6 @@ type EdEnvOptions = { quit?: boolean; cancel?: EdPromptCancel; checkedCwd?: neve
 /* native: child processes (host-native.ts, over the natives of native/src/proc.rs). The core reaches them
    through Ed.proc only (proc.ts), which refuses what this does not. spawn throws when the child cannot run. */
 interface EdHostProc {
-  pinnedLaunches?: boolean;
   supportsStartGate?: boolean;
   openCwd?(path: string | null): EdCheckedCwd;
   environment?(key: string): string | null | undefined;
@@ -2792,7 +2806,6 @@ interface EdHostAsyncFiles {
 /* The Node host's job table for the worker threads (host-node.cts). */
 interface EdHostJobs {
   fns: Map<string, EdPoolJobFn>;
-  localOnly: Set<string>;
 }
 interface EdProgramResult {
   status: 'exited' | 'missing' | 'timeout' | 'cancelled' | 'error';
@@ -2851,7 +2864,6 @@ interface EdHost {
   /* open TARGET (a URL, or an absolute file name) in the desktop's application: null when it is on its way,
      else why not. CONFIRMED: the user said to open a file whose type is not on the allow-list */
   openUrl(target: string, confirmed: boolean): string | null;
-  onCspViolation(f?: unknown): void;
   idle(f: () => void): unknown;
   nextFrame(f: () => void): unknown;
   asyncFiles?: EdHostAsyncFiles;
@@ -3146,7 +3158,7 @@ type EdDisplayEvent =
 /* What is at a cell of a model frame. */
 type EdDisplayHit =
   | { area: 'text'; window: EdWindow; pos: number }
-  | { area: 'modeline'; window: EdWindow }
+  | { area: 'modeline' | 'header-line'; window: EdWindow }
   | { area: 'tab'; tab: EdTab; window?: undefined }
   | { area: 'divider' | 'echo' | 'tab-bar'; window?: undefined }
   | null;
@@ -3186,6 +3198,7 @@ interface EdDisplayApi {
   windowRects(): EdWindowRect[];
   fits(tree: EdPaneTree, cols: number, rows: number): boolean;
   resizeWindow(w: EdWindow, cols: number, rows: number, repeat?: boolean): void;
+  fitWindow(w: EdWindow): void;
   balanceWindows(): void;
   frameModel(f: EdFrame): EdDisplayModel;
   posAt(f: EdFrame, x: number, y: number): EdDisplayHit;
@@ -3277,7 +3290,7 @@ declare var EdInline: {
 interface YasApi {
   keyAt(b: EdBuffer): SchemeValue[] | false;
 }
-/* stack.ts, markdown.ts and ai.ts export more for the tests; the core reads none of it. */
+/* stack.ts and markdown.ts export more for the tests; the core reads none of it. */
 interface EdModuleExports {
   [name: string]: unknown;
 }
@@ -3759,7 +3772,6 @@ interface EdNatives extends EdNativeFileDecoder {
   procCwdValid?(id: number): boolean;
   procCwdRevision?(id: number): string | null;
   procCloseCwd?(id: number): void;
-  procPinsAvailable?(): boolean;
   procStartGateAvailable?(): boolean;
   procPid?(id: number): number | null;
   procWrite?(id: number, text: string): boolean;
@@ -3795,7 +3807,6 @@ interface EdProcSpawnOptions {
   cwdHandle?: number;
   startGate?: boolean;  // hold a checked compile until one write('go\n') followed by closeStdin()
   waitGroup?: boolean;  // verify process-group cleanup before reporting exit
-  pin?: { executable: string; cwd: string };
   env?: Record<string, string | null>;
   clearEnv?: boolean;
   timeout?: number;
@@ -3909,12 +3920,6 @@ interface EdGuiApi {
   withWidths(m: EdDisplayModel): EdDisplayModel;
 }
 
-/* The artifact runtime on claude.ai (ai.ts): present only inside an artifact; check typeof claude first. */
-interface EdClaudeRuntime {
-  use(capability: string): Promise<unknown>;
-  [field: string]: unknown;
-}
-
 /* ---------- globals ----------
    Set by the file named; read by the files after it in the load order (README: scheme runtime text
    editor-core editor-prims evil-core pool complete extras stack ai evil-ex markdown markdown-outline notes dired brain proc vc ot sync display,
@@ -3977,8 +3982,7 @@ declare var Stack: EdModuleExports & {
   projectFiles(scope: EdProjectScope, ctx: EdJobContext, publish: EdProjectPublish): Promise<EdProjectInventory>;
   displayPath(path: string): string;
 };
-/* ai.ts, markdown.ts, brain.ts */
-declare var EdAI: EdModuleExports;
+/* markdown.ts, brain.ts */
 declare var Notes: NotesApi;
 declare var Markdown: EdModuleExports & {
   MD: { gen: number };
@@ -4003,8 +4007,6 @@ declare var LspRpc: LspRpcApi;
 declare var EditorConfig: EditorConfigApi;
 /* ot.ts */
 declare var EdOT: EdOTApi;
-/* ai.ts reads it (also as window.claude) */
-declare var claude: EdClaudeRuntime;
 
 /* native: the shell's natives and shipped Scheme (natives.rs), prelude.ts's loop, the modules */
 declare var __n: EdNatives;

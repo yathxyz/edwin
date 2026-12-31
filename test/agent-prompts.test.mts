@@ -331,7 +331,7 @@ test('permission can be answered globally from another buffer and stale/competin
   await pending('alpha', request.seq);
   show(Ed.getBufferCreate('*Other work*')); const other = E.current;
   await until(() => Ed.getBuffer('*Messages*').text.includes('Read source'), 'permission announcement');
-  await keys('C-c a !');
+  await keys('C-c A !');
   await until(() => /^Permission \(1 Allow once, 2 Reject once, 0 Cancel request\)/.test((E.frame ?? E.implicit).prompt ?? ''), 'permission choice prompt');
   const details = Ed.getBuffer('*Agent Permission Request*'), shown = JSON.parse(details.text);
   assert.equal(details.readOnly, true); assert.equal(shown.sid, 'alpha'); assert.equal(shown.createdAt, summary.createdAt); assert.equal(shown.req, request.seq);
@@ -345,7 +345,7 @@ test('permission can be answered globally from another buffer and stale/competin
   const stale = await client.call('agent-session-permission', ['alpha', { ...captured, epoch: summary.createdAt - 1 }]); assert.match(stale.error.report, /stale/i);
   const cancel = hub.append('alpha', { e: 'permission', toolCall: { title: 'Another read' }, options: [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }] });
   await pending('alpha', cancel.seq);
-  await keys('C-c a !'); await press(/^Permission/, '0');
+  await keys('C-c A !'); await press(/^Permission/, '0');
   assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/permission')).at(-1)!.body!.outcome, { outcome: 'cancelled' });
 });
 
@@ -375,19 +375,19 @@ test('form elicitation preserves primitive types and arrays; decline/cancel and 
   const schema = { type: 'object', required: ['name', 'count', 'allowed', 'tags'], properties: { name: { type: 'string' }, count: { type: 'number' }, allowed: { type: 'boolean' }, tags: { type: 'array', items: { type: 'string' } } } };
   const request = hub.append('beta', { e: 'elicitation', request: { message: 'Supply form', requestedSchema: schema } });
   await pending('beta', request.seq);
-  await keys('C-c a !'); await press(/^Supply form \(a Accept/, 'a');
+  await keys('C-c A !'); await press(/^Supply form \(a Accept/, 'a');
   for (const input of ['Alice', '2.5', 'true', '["one","two"]']) await mini(input);
   assert.deepEqual(JSON.parse(Ed.getBuffer('*Agent Elicitation Answer*').text), { name: 'Alice', count: 2.5, allowed: true, tags: ['one', 'two'] });
   await press(/^Send these values\?/, 'y');
   assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/elicitation')).at(-1)!.body, { epoch: target('beta').epoch, req: request.seq, response: { action: 'accept', content: { name: 'Alice', count: 2.5, allowed: true, tags: ['one', 'two'] } } });
   for (const action of ['decline', 'cancel']) {
     const next = hub.append('beta', { e: 'elicitation', request: { message: 'Supply form', requestedSchema: schema } }); await pending('beta', next.seq);
-    await keys('C-c a !'); await press(/^Supply form/, action[0]);
+    await keys('C-c A !'); await press(/^Supply form/, action[0]);
     assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/elicitation')).at(-1)!.body!.response, { action });
   }
   const url = 'https://approval.example.invalid:8443/full/path?request=visible';
   const linked = hub.append('beta', { e: 'elicitation', request: { message: 'External approval', mode: 'url', url } }); await pending('beta', linked.seq);
-  await keys('C-c a !'); await until(() => /^External approval/.test((E.frame ?? E.implicit).prompt ?? ''), 'URL elicitation prompt');
+  await keys('C-c A !'); await until(() => /^External approval/.test((E.frame ?? E.implicit).prompt ?? ''), 'URL elicitation prompt');
   const shown = Ed.getBuffer('*Agent Elicitation Request*').text;
   assert.match(shown, /https:\/\/approval\.example\.invalid:8443/); assert.ok(shown.includes(url));
   await press(/^External approval/, 'c');
@@ -400,7 +400,7 @@ test('a wrong value in a form asks that field again with the reason, and keeps t
   const properties = { name: { type: 'string' }, count: { type: 'integer' }, tags: { type: 'array', items: { type: 'string' } }, size: { type: 'number' } };
   const request = hub.append('beta', { e: 'elicitation', request: { message: 'Supply form', requestedSchema: { type: 'object', required: ['name', 'count', 'tags'], properties } } });
   await pending('beta', request.seq);
-  await keys('C-c a !'); await press(/^Supply form/, 'a');
+  await keys('C-c A !'); await press(/^Supply form/, 'a');
   await mini('Alice');
   for (const wrong of ['two', '2.5', '']) {
     await mini(wrong);
@@ -415,9 +415,9 @@ test('a wrong value in a form asks that field again with the reason, and keeps t
   // A field that cannot be answered here is told before anything is asked.
   const other = hub.append('beta', { e: 'elicitation', request: { message: 'Odd form', requestedSchema: { type: 'object', properties: { name: { type: 'string' }, where: { type: 'object' } } } } });
   await pending('beta', other.seq);
-  await keys('C-c a !'); await press(/^Odd form/, 'a');
+  await keys('C-c A !'); await press(/^Odd form/, 'a');
   assert.ok(!E.mini); assert.match(E.echo, /Unsupported elicitation field type: object/);
-  await keys('C-c a !'); await press(/^Odd form/, 'c');
+  await keys('C-c A !'); await press(/^Odd form/, 'c');
 });
 
 test('n at "Send these values?" asks the fields again, each answer proposed, a skipped one skipped', async () => {
@@ -426,7 +426,7 @@ test('n at "Send these values?" asks the fields again, each answer proposed, a s
     color: { type: 'string', enum: ['red', 'blue'] }, size: { type: 'string', enum: ['s', 'm'] }, shape: { type: 'string', enum: ['round', 'flat'] }, constructor: { type: 'boolean' } };
   const request = hub.append('beta', { e: 'elicitation', request: { message: 'Supply form', requestedSchema: { type: 'object', required: ['name', 'count', 'tags', 'ok', 'shape'], properties } } });
   await pending('beta', request.seq);
-  await keys('C-c a !'); await press(/^Supply form/, 'a');
+  await keys('C-c A !'); await press(/^Supply form/, 'a');
   for (const input of ['Alise', '', '2', '["one"]', 'false', 'skip', 'Use: blue', 'Skip field', 'flat', 'skip']) await mini(input);
   const calls = hub.calls.length;
   await press(/^Send these values\?/, 'n');
@@ -443,19 +443,19 @@ test('answering a form puts the windows back as they were, and a request whose t
   const ask = () => hub.append('beta', { e: 'elicitation', request: { message: 'Name it', requestedSchema: { type: 'object', required: ['name'], properties: { name: { type: 'string' } } } } });
   const first = ask(); await pending('beta', first.seq);
   show(Ed.getBufferCreate('*Other work*')); const other = E.current;
-  await keys('C-c a !'); await press(/^Name it/, 'a'); await mini('Alice'); await press(/^Send these values\?/, 'y');
+  await keys('C-c A !'); await press(/^Name it/, 'a'); await mini('Alice'); await press(/^Send these values\?/, 'y');
   assert.equal(E.current, other); assert.equal(Ed.windowList().length, 1);
   // A buffer that was killed meanwhile cannot come back; the answer is told all the same.
   const next = ask(); await pending('beta', next.seq);
-  await keys('C-c a !'); await press(/^Name it/, 'a'); L.call('kill-buffer', [other]); await mini('Bob'); await press(/^Send these values\?/, 'y');
+  await keys('C-c A !'); await press(/^Name it/, 'a'); L.call('kill-buffer', [other]); await mini('Bob'); await press(/^Send these values\?/, 'y');
   assert.equal(E.echo, 'Agent request answered');
   const options = [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }];
   const plain = hub.append('alpha', { e: 'permission', toolCall: { title: 'Read' }, options }), long = hub.append('beta', { e: 'permission', toolCall: { title: 'cd /project\nmake  page \n' }, options });
   await pending('beta', long.seq, 2);
-  await keys('C-c a !'); await until(() => E.mini?.prompt === 'Pending request: ', 'pending request picker');
+  await keys('C-c A !'); await until(() => E.mini?.prompt === 'Pending request: ', 'pending request picker');
   await mini(`beta #${long.seq}`); await press(/^Permission/, '1');
   assert.equal(hub.calls.filter(c => c.path.endsWith('/permission')).at(-1)!.body!.req, long.seq); await pending('alpha', plain.seq);
-  await keys('C-c a !'); await press(/^Permission/, '0');
+  await keys('C-c A !'); await press(/^Permission/, '0');
 });
 
 test('offered mode/config values reach the API and an old hub reports config unsupported', async () => {
@@ -833,7 +833,7 @@ test('a failed draft-file write cannot let kill discard acknowledged journal edi
 test('optional enumerated elicitation fields may be skipped rather than silently supplied', async () => {
   await frame();
   const request = hub.append('beta', { e: 'elicitation', request: { message: 'Optional choices', requestedSchema: { type: 'object', properties: { color: { type: 'string', enum: ['red', 'blue'] } } } } });
-  await pending('beta', request.seq); await keys('C-c a !'); await press(/^Optional choices/, 'a'); await mini('Skip field');
+  await pending('beta', request.seq); await keys('C-c A !'); await press(/^Optional choices/, 'a'); await mini('Skip field');
   await press(/^Send these values\?/, 'y');
   assert.deepEqual(hub.calls.filter(c => c.path.endsWith('/elicitation')).at(-1)!.body!.response, { action: 'accept', content: {} });
 });
@@ -968,7 +968,7 @@ test('a replayed keyboard macro cannot answer a permission request', async () =>
   await frame(); show(Ed.getBufferCreate('*Macro elsewhere*'));
   const sid = 'macro-answer'; hub.add(sid); const request = await permissionFor(sid);
   for (const keys of forgeries) {
-    const before = refusals(Ed); Ed.replayMacro([...Ed.kbd('C-c a !').split(' '), ...keys], 1); await Ed.whenIdle();
+    const before = refusals(Ed); Ed.replayMacro([...Ed.kbd('C-c A !').split(' '), ...keys], 1); await Ed.whenIdle();
     await until(() => refusals(Ed) > before || answers(sid).length, `expected a fresh-input refusal, saw: ${E.echo}`);
     assert.deepEqual(answers(sid), [], `replayed ${keys.join(' ')} answered`);
   }
@@ -978,7 +978,7 @@ test('a replayed keyboard macro cannot answer a permission request', async () =>
 test('an answer for a request rewritten after display is refused', async () => {
   await frame(); show(Ed.getBufferCreate('*Changed request elsewhere*'));
   const sid = 'changed-request'; hub.add(sid); const request = await permissionFor(sid);
-  await keys('C-c a !'); await until(() => /^Permission/.test((E.frame ?? E.implicit).prompt ?? ''), 'permission prompt');
+  await keys('C-c A !'); await until(() => /^Permission/.test((E.frame ?? E.implicit).prompt ?? ''), 'permission prompt');
   hub.journals.get(sid)!.find(e => e.seq === request.seq)!.toolCall = { title: 'Delete everything' };
   Ed.feedKey('1', true); await Ed.whenIdle();
   await until(() => /request changed/i.test(E.echo), `expected a changed-request refusal, saw: ${E.echo}`);

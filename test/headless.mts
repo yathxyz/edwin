@@ -22,7 +22,7 @@ export interface HostPage {
   onFontsLoaded(f: () => void): void;
 }
 /* The named jobs of server/jobs.mts for the main thread. */
-export interface HostJobs { fns: Map<string, (...args: any[]) => unknown>; localOnly: Set<string> } // any: a job's arguments are whatever the pool passes it
+export interface HostJobs { fns: Map<string, (...args: any[]) => unknown> } // any: a job's arguments are whatever the pool passes it
 /* What src/host-node.cts createHost gives back (R4.1). */
 export interface NodeHost {
   kind: 'node';
@@ -39,7 +39,6 @@ export interface NodeHost {
   clipboard: string;
   setClipboard(s: string): void;
   openUrl(target: string, confirmed: boolean): string | null;
-  onCspViolation(f?: unknown): void;
   idle(f: () => void): unknown;
   nextFrame(f: () => void): unknown;
   workers: boolean;

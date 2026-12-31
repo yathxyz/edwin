@@ -453,10 +453,16 @@ function* withoutNoops(history: EdOTBatch[], text: string, first: number, sliced
     if (isUndo(history[i])) {
       const { back, backLast } = spans.get(groupKey(cid, undo!.g))!;
       if (i === back && backLast! > i) {
-        const batches = history.slice(i, backLast! + 1);
-        let end = before;
-        for (const b of batches) end = sliced && b.ops.length > UNDO_OP_CHUNK ? yield* applySteps(end, b.ops, false, true) : apply(end, b.ops);
-        history.splice(i, batches.length, ...(yield* gathered(batches, before, end, group!, sliced)) ?? batches);
+        const batches = history.slice(i, backLast! + 1), last = end;
+        let text = before;
+        for (const b of batches) text = sliced && b.ops.length > UNDO_OP_CHUNK ? yield* applySteps(text, b.ops, false, true) : apply(text, b.ops);
+        const one = yield* gathered(batches, before, text, group!, sliced);
+        if (one) {
+          history.splice(i, batches.length, ...one);
+          // Others wrote between its batches: the text after those that stand here is another now, and more of the group
+          // may come before them.
+          if (last < backLast!) after = one.slice(0, last - i + 1).reduce((t, b) => apply(t, b.ops), before);
+        }
       }
     }
     if (i > first && inGroup(history[i - 1], group)) continue;

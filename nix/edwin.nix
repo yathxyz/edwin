@@ -11,6 +11,7 @@
   writeShellScript,
   nodejs,
   python3,
+  openssl, # the certificate of the provider in the account test
   perl,
   tzdata,
   git,
@@ -266,6 +267,7 @@ rustPlatform.buildRustPackage {
       ../modules/index.json
       ../modules/example
       ../docs/changes.md
+      ../docs/ai-chat.md
     ]) (
       lib.fileset.unions [
         (lib.fileset.maybeMissing ../native/target)
@@ -299,6 +301,15 @@ rustPlatform.buildRustPackage {
   preBuild = ''
     # The Rust bridge declares a narrow C ABI; it needs the library, not curl's headers or binaries.
     export NIX_LDFLAGS="$NIX_LDFLAGS -L${lib.getLib curl}/lib -rpath ${lib.getLib curl}/lib"
+    substituteInPlace native/js/pi-provider.mts \
+      --replace-fail '@node@' '${nodejs}/bin/node' \
+      --replace-fail '@worker@' '${edwind}/share/edwin/server/pi-worker.mts'
+    node --input-type=module <<'JS'
+    import fs from 'node:fs';
+    import { piCatalog } from '${edwind}/share/edwin/server/pi-catalog.mts';
+    const file = 'native/js/pi-provider.mts';
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('{} /* @catalog@ */', () => JSON.stringify(piCatalog)));
+    JS
     node ${../tools/strip.mts} --in-place src native/js
     export EDWIN_ICU_DATA=$(find -L "$NIX_BUILD_TOP/cargo-vendor-dir" -path '*/v8-130.0.1/third_party/icu/flutter_desktop/icudtl.dat' | head -n1)
     test -f "$EDWIN_ICU_DATA"
@@ -311,6 +322,7 @@ rustPlatform.buildRustPackage {
     nodejs
     bash
     python3
+    openssl
     git
   ] ++ lib.optionals withGui [
     xvfb
@@ -319,6 +331,8 @@ rustPlatform.buildRustPackage {
     xprop
   ];
   preCheck = ''
+    # Native frame tests also start edwind directly from the source tree.
+    ln -s ${edwind}/share/edwin/server/node_modules server/node_modules
     export HOME=$TMPDIR
     export TZDIR=${tzdata}/share/zoneinfo
     export EDWIN_TEST_PERL=${lib.getExe perl}

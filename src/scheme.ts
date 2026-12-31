@@ -3931,6 +3931,12 @@ D('string-search-backward', 'pattern s end', 'End index of the last PATTERN in S
 D('string-search-all', 'pattern s', 'Indices of every PATTERN in S.', ([p, s]) => { const out: SchemeValue[] = []; let i = -1; while (i < str(s).length && (i = (s as string).indexOf(str(p), i + 1)) >= 0) out.push(i); return listOf(out); });
 D('string-contains', 's pattern', 'Index of PATTERN in S, or #f.', ([s, p]) => { const i = str(s).indexOf(str(p)); return i < 0 ? false : i; });
 D('string-prefix?', 'prefix s', '#t if S starts with PREFIX.', ([p, s]) => str(s, 'string-prefix?').startsWith(str(p)));
+D('string-prefix-length', 'a b', 'How many characters A and B begin with alike.', ([a, b]) => {
+  const x = str(a, 'string-prefix-length'), y = str(b, 'string-prefix-length'), n = Math.min(x.length, y.length);
+  let i = 0;
+  while (i < n && x.charCodeAt(i) === y.charCodeAt(i)) i++;
+  return i > 0 && (x.charCodeAt(i - 1) & 0xfc00) === 0xd800 ? i - 1 : i; // never half a character
+});
 D('string-suffix?', 'suffix s', '#t if S ends with SUFFIX.', ([p, s]) => str(s, 'string-suffix?').endsWith(str(p)));
 D('string-prefix-ci?', 'prefix s', '#t if S starts with PREFIX, ignoring case.', ([p, s]) => str(s).toLowerCase().startsWith(str(p).toLowerCase()));
 D('string-join', 'strings [delimiter]', 'The strings joined by DELIMITER (a char or string; a space by default).', ([l, d]) => arr(l).map(s => str(s, 'string-join')).join(d instanceof Char ? cs(d) : str(opt(d, ' '), 'string-join')));

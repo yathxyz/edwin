@@ -53,6 +53,37 @@ test('boot: markdown.scm, notes-syntax.scm and address.scm are loaded through re
   assert.equal(ev('(command-where \'markdown-todo-cycle)').name, 'frame');
 });
 
+test('a visited file runs markdown-mode-hook, so a setting made there holds for it', async () => {
+  ev(`(add-hook! 'markdown-mode-hook (lambda () (setq-local page-name "from the hook")))`);
+  try {
+    await ed.type(':e notes/hooked.md\n');
+    assert.deepEqual([ed.E.current.mode, ev('page-name')], ['markdown-mode', 'from the hook']);
+  } finally { ev("(set! markdown-mode-hook '())"); }
+});
+
+test('markdown-comment-regexp shortens the comments it matches until point is on them', async () => {
+  const b = await page('<!-- ai:one name="x" -->\ntext\n<!-- ai:end -->\n<!-- ai:other -->\n```\n<!-- ai:one -->\n```\n');
+  const shown = () => { // the text a reader sees, a line a row
+    const faces = MK.facesOf(b, 0, b.text.length) as string[];
+    return [...b.text].filter((c: string, i: number) => c === '\n' || faces[i] !== 'markdown-hidden').join('').split('\n').slice(0, 6);
+  };
+  const plain = b.text.split('\n').slice(0, 6);
+  ev('(goto-char 27)');
+  assert.deepEqual(shown(), plain, 'nothing is hidden in Markdown itself');
+  ev('(set! markdown-comment-regexp "^<!-- ai:(?:end|(one)(?: name(=\\"[^\\"]*\\"))?) -->$")');
+  assert.deepEqual(shown(), ['one="x"', 'text', '', '<!-- ai:other -->', '```', '<!-- ai:one -->'], 'a comment that does not match and one in code stay');
+  assert.equal(faceOf('one name'), 'markdown-markup');
+  ev('(goto-char 1)');
+  assert.deepEqual(shown().slice(0, 3), [plain[0], 'text', ''], 'point on the line shows it');
+  assert.equal(faceOf('<!-- ai:one name'), 'markdown-markup');
+  ev('(goto-char (- (point-max) 1)) (define test-comments "^<!-- ai:(other) -->$") (set! markdown-comment-regexp (lambda () test-comments))');
+  assert.deepEqual(shown().slice(0, 4), [plain[0], 'text', plain[2], 'other'], 'a procedure can give it');
+  ev('(set! test-comments "(")');
+  assert.deepEqual(shown(), plain, 'a regexp that is none hides nothing');
+  ev('(set! markdown-comment-regexp #f)');
+  assert.deepEqual(shown(), plain);
+});
+
 test('R10.1 .md files open in markdown-mode through auto-mode-alist; the mode derives from text-mode', async () => {
   await ed.type(':e notes/a.markdown\n');
   assert.equal(ed.E.current.mode, 'markdown-mode');
@@ -588,6 +619,25 @@ test('wiki-copy-ref puts ((Name › Heading ¶N "quote")) on the kill ring and t
   assert.equal(ev('(markdown-block-ref-at-point)'), '((The Board Card › Plan ¶3 "item two"))');
   ev('(setq-local page-name #f)');
   assert.equal(ev('(markdown-page-name)'), 'Notes');
+});
+
+test('Return after a word that begins another one makes a new line, and takes a proposal only when you moved to it', async () => {
+  ev('(set! corfu-auto #t)');
+  try {
+    await page();
+    await ed.type('iTwo turnings');
+    await ed.keys('RET'); await ed.type('and one turn');
+    assert.equal(ed.E.corfu.cands[0].text, 'turnings', 'the popup is there');
+    await ed.keys('RET'); await ed.type('x');
+    assert.equal(ed.text(), 'Two turnings\nand one turn\nx');
+    await ed.type(' turn'); await ed.keys('TAB');
+    assert.equal(ed.text(), 'Two turnings\nand one turn\nx turnings');
+    await ed.type(' tur');
+    const second = ed.E.corfu.cands[1].text;
+    await ed.keys('C-n RET');
+    assert.equal(ed.text(), `Two turnings\nand one turn\nx turnings ${second}`);
+    await ed.keys('ESC');
+  } finally { ev('(set! corfu-auto #f)'); }
 });
 
 test('wiki-capf: candidates from wiki-candidates and the open pages after [[, closed with ]], also by itself while typing', async () => {

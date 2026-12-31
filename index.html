@@ -167,6 +167,10 @@ body {
 @keyframes pulse { from { background: var(--pulse); } to { background: transparent; } }
 .text.centered .ln { max-width: calc(var(--center-cols, 100) * 1ch); margin-inline: auto; }
 @media (prefers-reduced-motion: reduce) { .ln.pulse { animation: none; background: var(--pulse); } }
+.header-line {
+  flex-shrink: 0; padding: 2px 10px 2px 12px; background: var(--ml-inactive); color: var(--ml-dim); font-size: 13px; line-height: 1.5;
+  white-space: pre; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--rule);
+}
 .modeline {
   display: flex; gap: 0 2ch; flex-wrap: wrap; align-items: center; padding: 2px 10px 2px 2px;
   background: var(--ml-bg); color: var(--ml-fg); font-size: 13px; line-height: 1.5; white-space: pre;
@@ -264,9 +268,9 @@ body {
 const scmLoaded = (async () => {
   const SCM = [
     'emacs', 'search', 'ex-editing', 'appearance', 'calc', 'pickers', 'picker-project', 'picker-position',
-    'evil-registers', 'evil-ex-local', 'help', 'evil', 'dired-view', 'dired', 'ai', 'ai-commands', 'init', 'notes-syntax', 'address',
+    'evil-registers', 'evil-ex-local', 'help', 'evil', 'dired-view', 'dired', 'init', 'notes-syntax', 'address',
     'markdown', 'markdown-edit', 'outline-headings', 'outline-folds', 'outline-edit', 'babel', 'strudel',
-    'brain', 'pi', 'prog', 'syntax-motion', 'snippets', 'next-error', 'lsp', 'lispy', 'debug', 'window-commands',
+    'brain', 'prog', 'syntax-motion', 'snippets', 'next-error', 'lsp', 'lispy', 'debug', 'window-commands',
     'language-symbols', 'language-eldoc', 'language-flymake',
     'language-format', 'language-workspace',
     'compilation', 'history-report', 'jobs-report',

@@ -605,3 +605,34 @@ test('of a history with a bound the oldest steps go, also those of the macro tha
   const macro = t.macro(true)!;
   assert.equal(macro.to, t.root); assert.equal(macro.to.run, macro.run, 'only its last part is left');
 });
+
+test('undo-together makes one step of changes that come one after another, until something else changes the buffer', async () => {
+  await ed.type(':e together.txt\n');
+  const b = ed.E.current, add = (text: string, step: string) => ed.eval(`(undo-together '${step} (lambda () (save-excursion (goto-char (point-max)) (insert "${text}"))))`);
+  await insert('iAsk');
+  add(' one', 'a'); add(' two', 'a'); add(' three', 'a');
+  assert.equal(b.text, 'Ask one two three');
+  await ed.keys('u'); assert.equal(b.text, 'Ask');
+  await ed.keys('C-r'); assert.equal(b.text, 'Ask one two three');
+  add(' four', 'b'); add(' five', 'b');
+  b.pt = 0; await insert('iI ');
+  add(' six', 'b');
+  assert.equal(b.text, 'I Ask one two three four five six');
+  await ed.keys('u'); assert.equal(b.text, 'I Ask one two three four five');
+  await ed.keys('u'); assert.equal(b.text, 'Ask one two three four five');
+  await ed.keys('u'); assert.equal(b.text, 'Ask one two three');
+});
+
+test('text that undo or redo puts back has the text properties it had', async () => {
+  await ed.type(':e properties.txt\n');
+  const b = ed.E.current, runs = () => ed.eval("(map (lambda (range) (list (car range) (cadr range))) (text-property-ranges 'tag (point-min) (point-max)))");
+  const same = (expected: string) => assert.equal(ed.L.S.write(runs()), expected);
+  await insert('ione two three');
+  ed.eval("(begin (put-text-property 5 8 'tag 'mine) (put-text-property 9 14 'tag 'other))");
+  await ed.keys('0 w d w'); assert.equal(b.text, 'one three'); same('((5 10))');
+  await ed.keys('u'); assert.equal(b.text, 'one two three'); same('((5 8) (9 14))');
+  await ed.keys('C-r'); same('((5 10))');
+  await ed.keys('u'); same('((5 8) (9 14))');
+  await ed.keys('d d'); same('()');
+  await ed.keys('u'); assert.equal(b.text, 'one two three'); same('((5 8) (9 14))');
+});

@@ -62,6 +62,29 @@ test('the standalone page honors saved Scheme scratch settings before showing th
   assert.deepEqual(JSON.parse(result), ['*scratch*', 'scheme-interaction-mode', '(+ 1 2 3)\n', false, true]);
 });
 
+test('a header line stands above the text of a page and takes its height from it', async t => {
+  const result = await inStandalonePage(t, `
+    const b = Ed.E.current, w = Ed.E.sel;
+    b.text = Array.from({ length: 200 }, (_, i) => 'line' + i).join('\\\\n'); b.pt = 0;
+    Ed.render();
+    const rows = Ed.windowRows(w), box = () => w.view.getBoundingClientRect();
+    const plain = [w.el.firstElementChild === w.view, box().top - w.el.getBoundingClientRect().top];
+    win.L.evalText('(define head "one <b>") (set! header-line-format (lambda () head))');
+    b.pt = b.text.indexOf('line' + (rows - 1));
+    Ed.render();
+    const line = w.el.querySelector('.header-line'), cursor = w.view.querySelector('.cur').getBoundingClientRect();
+    const head = [line.textContent, line.nextElementSibling === w.view, Math.abs(line.getBoundingClientRect().bottom - box().top) < 1,
+      cursor.bottom <= box().bottom + 1, Ed.windowRows(w) < rows];
+    win.L.evalText('(set! head "two")');
+    Ed.render();
+    const changed = line.textContent;
+    win.L.evalText('(set! header-line-format #f)');
+    Ed.render();
+    return JSON.stringify({ plain, head, changed, gone: [w.el.firstElementChild === w.view, Ed.windowRows(w) === rows] });
+  `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
+  assert.deepEqual(JSON.parse(result), { plain: [true, 0], head: ['one <b>', true, true, true, true], changed: 'two', gone: [true, true] });
+});
+
 test('a browser keydown interrupts an ordinary Scheme command on the frame', async t => {
   const result = await inStandalonePage(t, `
     const entered = Promise.withResolvers();

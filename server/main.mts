@@ -32,7 +32,6 @@ import * as notesModule from './notes.mts';
 import * as threadsModule from './threads.mts';
 import * as debugModule from './debug.mts';
 import * as modelsModule from './models.mts';
-import * as agentModule from './agent.mts';
 import * as hubModule from './hub.mts';
 import * as processModule from './process.mts';
 import * as editorJobsModule from './editor-jobs.mts';
@@ -51,8 +50,6 @@ import type { Scheduler } from './threads.mts';
 import type { Debugger } from './debug.mts';
 import type { Notes } from './notes.mts';
 import type { Models } from './models.mts';
-import type { AiBoundary } from './ai.mts';
-import type { Agents } from './agent.mts';
 import type { Hub } from './hub.mts';
 import type { Processes } from './process.mts';
 import type { Anchors } from './anchors.mts';
@@ -102,7 +99,7 @@ export interface ServerModule { install(server: Server): Promise<void>; shutdown
 const require = createRequire(import.meta.url);
 /* The E2 modules, installed in this order after the buffers are loaded; each exports install(server) and
    may export shutdown(server) and name. */
-const MODULES: ServerModule[] = [imageModule, notesModule, threadsModule, debugModule, editorJobsModule, modelsModule, agentModule, hubModule, processModule, anchorsModule, babelModule, fsModule, brainModule];
+const MODULES: ServerModule[] = [imageModule, notesModule, threadsModule, debugModule, editorJobsModule, modelsModule, hubModule, processModule, anchorsModule, babelModule, fsModule, brainModule];
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EDWIN = path.join(HERE, '..');
 export const BUILD = process.env.EDWIND_BUILD || 'dev';
@@ -204,8 +201,6 @@ export class Server {
   declare debugger: Debugger;
   declare notes: Notes | null;
   declare models: Models;
-  declare aiBoundary: AiBoundary;
-  declare agents: Agents;
   declare hub: Hub;
   declare processes: Processes;
   declare anchors: Anchors | null;
@@ -215,7 +210,7 @@ export class Server {
        frame, and to a model through pi's tools (R14.6). */
     const credentials = modelsModule.credentialsDirectory();
     this.writers = new WriterIssuer(cfg.stateDir);
-    const roots = { ...cfg, refusePaths: [...cfg.refusePaths, writerKeyDir(cfg.stateDir), ...(credentials ? [credentials] : [])] };
+    const roots = { ...cfg, refusePaths: [...cfg.refusePaths, modelsModule.piFile, writerKeyDir(cfg.stateDir), ...(credentials ? [credentials] : [])] };
     this.auth = cfg.agentHub ? new AgentAuthority(roots, cfg.agentHub.tokenFile, cfg.configFile) : new Authority(roots);
     /* Extension points for the E2 modules (notes, models, hub, image, threads): server commands by name
        (§4.6; `call{cmd}` reaches them after the E1 switch in command()), handlers for message types the

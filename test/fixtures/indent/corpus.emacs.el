@@ -185,9 +185,6 @@ after-string)
        (b))
 (prog1 (a)
   (b))
-(gptel-make-openai "x"
-  :host "y"
-  :stream t)
 (transient-define-prefix p ()
   "doc"
   ["a" ("x" "y" z)])

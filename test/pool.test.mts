@@ -65,7 +65,6 @@ test('every job of jobs.mts is registered without a define call; the core\'s own
   const defs = new Set(P.stats().defs);
   for (const [k, v] of Object.entries(jobs)) if (typeof v === 'function') assert.ok(defs.has(k), k);
   for (const k of ['words', 'list', 'unlist', 'rank-candidates', 'lex', 'grep']) assert.ok(defs.has(k), k);
-  for (const k of jobs.LOCAL_ONLY) assert.ok(defs.has(k), k + ' (main thread only)');
 });
 
 test('typing in a big buffer does not read all of it again after every pause', async () => {
@@ -375,14 +374,11 @@ test('an error on a thread comes back as the condition, with its kind', async ()
   assert.equal(await ed.eval('(guard (e (#t (error-kind e))) (future-value f4))'), ed.L.intern('wrong-type-argument'), 'each read signals the failure afresh');
 });
 
-test('define: an exported name is accepted, a LOCAL_ONLY name runs on the main thread, any other raises (R15.3)', async () => {
+test('define: an exported name is accepted, any other raises (R15.3)', async () => {
   P.define('words', (a: Edwin, ctx: Edwin) => P.wordIndex(ctx.buffer(a.id), a.src, a.cap));
   assert.throws(() => P.define('not-a-job', (a: unknown) => a), /not shipped to a thread.*jobs\.mts/);
   assert.throws(() => P.define('not-a-job', (a: unknown) => a, []), /export the job as "not-a-job"/);
   assert.ok(!P.stats().defs.includes('not-a-job'));
-  P.define('gptel-grep', (it: { x: number }) => ({ out: 'main thread ' + it.x }));
-  assert.deepEqual(await P.run('gptel-grep', { x: 1 }), { out: 'main thread 1' });
-  assert.deepEqual(await P.map('gptel-grep', [{ x: 2 }, { x: 3 }]), [{ out: 'main thread 2' }, { out: 'main thread 3' }]);
   await assert.rejects(P.run('no-such-job', {}), /no such job/);
 });
 
@@ -452,7 +448,6 @@ test('createHost: the worker switch, the job table and the thread factory are th
   assert.equal(h.workers, false);
   assert.equal(typeof h.makeWorker, 'function');
   assert.ok(h.jobs!.fns.has('words'));
-  assert.ok(h.jobs!.localOnly.has('gptel-grep'));
   assert.equal(h.workerCount, workerCount());
 });
 

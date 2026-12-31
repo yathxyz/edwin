@@ -727,6 +727,15 @@ D('room-internal', '', 'Buffer count and text size in this frame.', () => S.list
   S.cons(intern('chars'), E.buffers.reduce((n, b) => n + b.rope.length, 0)),
 ]));
 
+/* Is TEXT about the buffer shown here: a variable it has a value of its own for, or a call of a procedure with the
+   property in-frame? edwind knows neither the buffer's variables nor what is asked from it. */
+function aboutThisBuffer(text: string) {
+  const own = (form: SchemeValue): boolean => form instanceof S.Sym ? !!E.current.locals?.has(form.name)
+    : form instanceof L.Pair && form.car instanceof S.Sym
+      && (form.car === intern('begin') ? L.arr(form.cdr).every(own) : L.truthy(L.call('get', [form.car, intern('in-frame')])));
+  try { const forms = L.readAll(text); return forms.length > 0 && forms.every(own); } catch { return false; }
+}
+
 /* Commands return to the input loop as soon as the first slice runs. No command awaits a
    runaway computation, so the ordinary keyboard queue can still deliver C-g. */
 const dev: EdSchemeDevelopment = {
@@ -735,7 +744,7 @@ const dev: EdSchemeDevelopment = {
   aproposText,
   duringDebugLayout, withDebugPage, debugLines, debugLocal, renderDebugFrames,
   evaluate(req) {
-    if (!dev.remoteEvaluate) return localEvaluate(req);
+    if (!dev.remoteEvaluate || !req.retainResult && aboutThisBuffer(req.text)) return localEvaluate(req);
     let output = '';
     return dev.remoteEvaluate({
       ...req,

@@ -88,7 +88,7 @@
     (agent-prompt--show (f) saved window)))
 
 (define-command (agent-prompt-compose)
-  "Compose a durable Markdown draft for the session shown here, or a chosen one; no journal text is changed (C-c a p)."
+  "Compose a durable Markdown draft for the session shown here, or a chosen one; no journal text is changed (C-c A p)."
   (interactive)
   (agent-prompt--opening (lambda () (agent-draft (agent-prompt--target))))
   #f)
@@ -216,7 +216,7 @@ successful destinations are removed from it durably."
           (append '(("C-c C-k" . agent-prompt-abandon) ("C-c C-p" . agent-prompt-preview))
                   (if (bound? 'agent-draft-send) '(("C-c C-c" . agent-prompt-send)) '())))
 (for-each (lambda (binding) (define-key global-map (car binding) (cdr binding)))
-          '(("C-c a p" . agent-prompt-compose) ("C-c a l" . agent-sessions) ("C-c a f" . agent-find)))
+          '(("C-c A p" . agent-prompt-compose) ("C-c A l" . agent-sessions) ("C-c A f" . agent-find)))
 (define-key agent-transcript-mode-map "p" 'agent-prompt-compose)
 (define-key agent-transcript-mode-map "R" 'agent-session-recall)
 (define-key agent-sessions-mode-map "p" 'agent-prompt-compose)

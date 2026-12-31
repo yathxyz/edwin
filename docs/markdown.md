@@ -230,5 +230,3 @@ may have been saved; saving again is safe and makes no second entry.
 `SPC n j j` (`journal-today`) still visits `journal/YYYY-MM-DD.md` on disk.
 
 `SPC o` / `second-brain-task-capture` opens a Markdown task draft; `C-c C-c` adds it to second-brain, `C-c C-k` drops it. `SPC m a a` / `second-brain-agenda` shows the tasks of second-brain. Markdown checkboxes and board markers do not create or update second-brain tasks.
-
-GPTel and pi chat notes and `ai-chat-export` use Markdown. The chat send key is `C-c RET` in a chat note.

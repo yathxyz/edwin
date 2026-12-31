@@ -114,7 +114,6 @@ export class Thread {
   declare kind: ThreadKind;
   declare client: Client | null;
   readonly frame: EditorFrame | null;
-  private editorInput: string | null = null;
   declare rid: string | null;
   declare by: By;
   declare ts: ThreadState;
@@ -173,12 +172,6 @@ export class Thread {
     this.done = new Promise((resolve, reject) => { this.resolveDone = resolve; this.rejectDone = reject; });
     this.done.catch(() => {});                          // joiners see the error through thread-join
     this.ask = null;                                    // the pending ask {resolve, reject}, if any
-  }
-  promptedText(text: string) { if (this.frame && !this.frame.closed) this.editorInput = text; }
-  takePromptedText(text: string) {
-    if (!this.frame || this.frame.closed || this.editorInput !== text) return false;
-    this.editorInput = null;
-    return true;
   }
   toString() { return `#<thread ${this.id} ${this.name}>`; }
   __print() { return this.toString(); }
@@ -580,7 +573,7 @@ export class Scheduler {
 
   /* ---------- ask (R4.29, §7.4) ---------- */
   /* Ask the frame of thread T for input; the thread blocks until answer{rid, value|quit}. */
-  *askG(t: Thread | null, kind: string, prompt: string, init?: unknown, table?: string[] | null, preview?: string): SchemeGen {
+  *askG(t: Thread | null, kind: string, prompt: string, init?: unknown, table?: string[] | null): SchemeGen {
     const S = this.S;
     if (!t) throw new S.SchemeError('user-error', `Cannot read input here: ${prompt}`, []);
     if (t.ts.unwinding && t.client?.closed) return false;
@@ -591,7 +584,6 @@ export class Scheduler {
     const msg: AskMsg = { t: 'ask', rid: t.rid, kind, prompt };
     if (init !== undefined && init !== false && init !== null) msg.init = init;
     if (table !== undefined && table !== null) msg.table = table;
-    if (preview !== undefined) msg.preview = preview;
     const p = new Promise((resolve, reject) => { t.ask = { resolve, reject, kind }; });
     t.client.send(msg);
     try { return yield new S.Block(p, 'an answer'); }
@@ -672,12 +664,7 @@ export class Scheduler {
         case 'd': out.push(E.current.pt + 1); break;
         case 'm': if (E.current.mark === null) throw new S.SchemeError('error', 'The mark is not set now', []); out.push(E.current.mark + 1); break;
         case 'i': out.push(false); break;
-        case 's': case 'M': {
-          const text = String(yield* str('string', prompt, ''));
-          t?.promptedText(text);
-          out.push(text);
-          break;
-        }
+        case 's': case 'M': out.push(String(yield* str('string', prompt, ''))); break;
         case 'n': { const v = String(yield* str('number', prompt, '')); const n = Number(v); if (v.trim() === '' || isNaN(n)) throw new S.SchemeError('error', 'Please enter a number.', []); out.push(n); break; }
         case 'N': if (t && t.prefix !== undefined && t.prefix !== null) out.push(Ed.prefixNumeric(t.prefix)); else { const v = String(yield* str('number', prompt, '')); out.push(Number(v) || 0); } break;
         case 'x': out.push(L.read(String(yield* str('string', prompt, '')))); break;

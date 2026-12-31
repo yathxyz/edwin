@@ -1,67 +1,80 @@
-# Register an AI backend from Scheme
+# Providers
 
-Evaluate this in `M-x scheme-repl` (`RET` submits a form). In an attached Edwin
-frame this is the daemon's REPL; in standalone Edwin it is the local editor's.
-Registration and inspection do not contact the endpoint.
+What there is beyond `M-x ai-login` in [the guide](ai-chat.md#sign-in).
+
+## Accounts
+
+`ai-login` lists every provider for a chat that Pi knows, ChatGPT and OpenAI first. The name
+you choose is the one in the menu, in messages and in `init.scm`: `(set! ai-chat-backend
+"ChatGPT")`. Where a provider takes an account and a key, the list has a line for each. Finish
+a sign-in in the browser
+within five minutes; for ChatGPT port 1455 on this machine must be free. Some
+providers also need settings of their cloud or a paid model, so a model in the list may still
+be refused. Edwin never asks another provider instead by itself.
+
+Accounts are kept where Pi keeps them, in `~/.pi/agent/auth.json` (`PI_CODING_AGENT_DIR` names
+another directory). The file must be yours and private (mode `0600`). An old token is renewed
+before a request and stored there under the same lock as the `pi` command uses, so several
+Edwins and `pi` can share an account.
+
+A provider also works without an account when its key or cloud profile is around the editor: a
+variable such as `XAI_API_KEY`, an AWS profile, Google application credentials. An account
+comes first.
+
+A window of edwind uses the accounts and the environment of edwind. When edwind runs on
+another machine, sign in there.
+
+When you have not chosen a provider, Edwin takes the account of ChatGPT, then of OpenAI, then
+another account. Without an account it takes a key from the environment, that of OpenAI first,
+and last a server of your own. It never takes Anthropic by
+itself; choose it if you have a key. A Claude subscription is not used. A key that is a shell
+command (`!command`) in `auth.json` is not run. A web page that asks a
+model through edwind cannot use these accounts.
+
+A temperature or effort that a model refuses is left out, and Edwin says so once. An error
+names the provider, the model and what to do next, never the provider's own text, which can
+hold secrets.
+
+## A server of your own
 
 ```scheme
-(begin
-  (ai-register-backend!
-    (ai-backend "Local chat" 'openai-chat
-      "http://127.0.0.1:8080/v1/chat/completions" "chat-model" #f '()))
-  (let ((backend (ai-backend-ref "Local chat")))
-    (list (gptel-backends)
-          (assq-ref (ai-backend-info backend) 'endpoint)
-          (assq-ref (ai-backend-info backend) 'model))))
+(ai-make-backend "Work" 'openai-chat
+  :url "https://models.example.com"
+  :key (credential "work")
+  :models '("large" "small"))
 ```
 
-Change the URL and model for your local server. Evaluate the form again to replace
-the registration without restarting. Once a server is listening, evaluate
-`(set! gptel-backend "Local chat")` in the same REPL. `M-x gptel-chat` starts
-a saved Markdown chat in `roam/chats/`; `M-x gptel` opens a standalone scratch
-chat. Type below `## You`. `C-c RET` sends and `C-c C-k` aborts in a GPTel
-chat; `SPC g j` and insert-state `C-c i` also send in other buffers.
-`M-x list-jobs` shows the request. To keep the setup, put the registration and
-`set!` in your own `init.scm`.
+The second word is the kind of server: `openai-chat`, `anthropic` (Messages) or `llama-infill`
+(llama.cpp, for [completion](ai-completion.md), on this machine only). A URL that ends at the
+host or at `/v1` gets the usual path, any other is used as it is. The first model is the
+default. Nothing is contacted until you send.
 
-`ai-backend` constructs data; `ai-register-backend!` binds it to an adapter on
-that editor owner and registers it by name. `ai-backend-info` also accepts a
-backend name. File rules apply at send time. No AI hooks run on registration.
+**Keys.** Name a key, never write it. For `(credential "work")` do both of these first, or `init.scm`
+stops at that line. Put the key in the file `work` of the directory that `CREDENTIALS_DIRECTORY`
+names (`LoadCredential` of systemd sets it). Then name in `edit.json` the one address that may get it:
 
-Native Edwin and edwind use the same OpenAI-compatible chat, Anthropic Messages,
-and llama.cpp infill backends. Standalone `edwin` and `edwin -g` use the local
-settings; `edwinclient` uses the daemon's settings, even when it runs on a
-different host. Both accept `models` in `edit.json`. Standalone reads
-`$EDWIND_CONFIG` if set, otherwise `$EDWIND_CONFIG_EXTRA` if set (the settings
-file used by `edwin --daemon`), otherwise `$XDG_CONFIG_HOME/edwin/edit.json`
-(`~/.config/edwin/edit.json` by default). The `init.scm` of the editor owner
-can register additional backends and set `gptel-backend` and `gptel-model`.
+```json
+{ "models": { "credentials": { "work": { "origin": "https://models.example.com" } } } }
+```
 
-Put a credential *name*, not its value, in the backend's `credential` field.
-The owner reads that name from the directory specified by
-`CREDENTIALS_DIRECTORY` (systemd's `LoadCredential` also sets it). In Scheme
-use `(credential "name")` or `#f` for a loopback backend without a key.
-`models.credentials.NAME.origin` can bind a name to an origin for Scheme
-registrations. The value never appears in Scheme, logs, or reviews. Do not
-put it in Scheme forms, headers, or URLs. Model endpoints must be absolute
-HTTP(S) URLs without embedded credentials or fragments; plain HTTP is
-loopback-only. Credential-bearing model calls do not follow redirects.
+A URL must not hold a key, and plain HTTP is for this machine only.
 
-## Browser and published artifact
+`(ai-backends)` lists the names, and `(ai-backend-info "Work")` gives the address, the models and
+whether it is `usable` now. `edit.json` can hold servers too, under `models`. Edwin alone reads
+`$EDWIND_CONFIG`, or `$EDWIND_CONFIG_EXTRA`, or `~/.config/edwin/edit.json`; a window of edwind
+uses the one of edwind.
 
-Direct browser HTTP backends can use `:key 'store` and
-`M-x gptel-set-api-key`. The key is stored separately from editor files,
-bound to the backend name and exact origin. A browser fallback cannot carry
-it to another origin. These commands are not the native credential setup.
+## Files that stay here
 
-Browser-only GPTel has no canonical file identities or initiating-frame
-approval channel. Its legacy `gptel-send` and `gptel-rewrite` are outside the
-native and daemon source-rules guarantee. They show a separate send review.
-Read the recipient, model, messages, and tool specs before typing `yes`.
-`PgDn`/`PgUp` or `C-v`/`M-v` scroll the review. A fallback requires a separate review.
+What you select or type is sent to the provider the bottom line names. These rules are about
+files that you send along or that [tools](ai-tools.md) and [completion](ai-completion.md) read. Files
+with secrets (`.env`, keys) are always refused. A `deny` pattern refuses more; once there is an
+`allow` pattern, only files that match one are read. `*` and `?` match within a part of the
+path, `**` across parts. An account of Pi has no such rules.
 
-Read and write tools require their own approval. Model-proposed Scheme is
-absent from standalone tool lists unless `(set! ai-allow-model-scheme #t)`
-explicitly enables it and the active browser preset includes `eval_scheme`. Every
-invocation opens a full code review. Approval is for that code once; it runs
-with your editor permissions, not in a sandbox.
+```scheme
+(ai-make-backend "Writing" 'openai-chat
+  :url "http://127.0.0.1:8080/v1"
+  :models '("chat-model")
+  :file-rules '(((project . "/home/me/novel") (allow "**/*.md") (deny "private/**"))))
+```

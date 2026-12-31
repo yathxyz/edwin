@@ -428,6 +428,31 @@ With a number: on that line of the window, from 0; a negative one counts from th
         (window-text-start target (vector-ref (motion--row target (point) (- line) 'screen 'edge) 0)))))
 (alias! 'recenter-top-bottom 'recenter)
 
+(define (call-with-key-menu name draw use)
+  "Show a menu of keys below all windows while USE runs, and give what USE gives. USE gets a procedure (PROMPT) that draws the
+menu anew, asks with PROMPT in the echo area and gives the next key, such as \"a\" or \"C-g\". DRAW gets the width in columns and
+gives the menu as a list of texts, one with a face as (TEXT . FACE). NAME is the name of its buffer. The selected window, its
+point and its selection stay as they are. Only a command can wait for a key."
+  (let ((menu (get-buffer-create (generate-new-buffer-name name))) (window #f))
+    (define (draw!)
+      (let ((pieces (draw (window-column-count window))))
+        (with-current-buffer menu
+          (erase-buffer)
+          (for-each (lambda (piece)
+                      (let ((from (point)))
+                        (insert (if (pair? piece) (car piece) piece))
+                        (when (pair? piece) (put-text-property from (point) 'face (cdr piece)))))
+                    pieces))
+        (set-window-point! window 1)
+        (fit-window-to-buffer window)))
+    (with-current-buffer menu
+      (setq-local truncate-lines #t)
+      (setq-local display-line-numbers #f))
+    (dynamic-wind
+        (lambda () (set! window (open-bottom-window menu)))
+        (lambda () (use (lambda (prompt) (draw!) (vector-ref (read-editor-key prompt) 0))))
+        (lambda () (close-bottom-window window)))))
+
 (define-command (read-only-mode)
   "Toggle whether the current buffer is read-only."
   (let ((enable? (not (buffer-read-only?))))

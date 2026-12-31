@@ -230,9 +230,9 @@ for (const mode of ['direct', 'gen'] as const) {
     s.point(s.at('Count the')); await press(s, 'SPC'); assert.match(peek(s), /You: Word m3/);
   });
 
-  test(`${mode}: C-c a f opens what was chosen, not what took its place meanwhile`, async t => {
+  test(`${mode}: C-c A f opens what was chosen, not what took its place meanwhile`, async t => {
     const s = await start(t, hub => { run(hub.add('hub-one'), 2); }), before = s.opens().length;
-    for (const k of ['C-c', 'a', 'f']) s.Ed.feedKey(k, true, undefined, true);
+    for (const k of ['C-c', 'A', 'f']) s.Ed.feedKey(k, true, undefined, true);
     while (!s.E.mini) await new Promise(r => setTimeout(r, 5));
     await replace(s, 'hub-one'); await press(s, 'RET'); await s.settle(); assert.match(s.E.echo, /hub-one was replaced or is no longer listed; choose it again/);
     assert.equal(s.opens().length, before);
@@ -334,9 +334,9 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(s.lines().filter(l => l.includes('line one line two')).length, 1);
   });
 
-  test(`${mode}: / of any agent by words (C-c a f) opens a helper at any depth`, async t => {
+  test(`${mode}: / of any agent by words (C-c A f) opens a helper at any depth`, async t => {
     const s = await start(t);
-    for (const k of ['C-c', 'a', 'f', ...'tap flow', 'RET']) s.Ed.feedKey(k, true, undefined, true);
+    for (const k of ['C-c', 'A', 'f', ...'tap flow', 'RET']) s.Ed.feedKey(k, true, undefined, true);
     await s.settle(); await s.settle();
     assert.equal(s.E.current.name, '*Session: Tap flow*');
   });

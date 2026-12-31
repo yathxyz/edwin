@@ -1547,3 +1547,20 @@ test('help at point takes an empty file, line 0 and empty text from the attached
     assert.equal(ed.Ed.getBuffer('*Help*').text, 'review-remote-only-name\n\nNot documented.\n');
   } finally { ed.Ed.sync = sync; liveDev.remoteEvaluate = remote; }
 });
+
+test('replace-region can leave point before the text in every window, and text-property-ranges tells the parts', async () => {
+  await fresh('One three');
+  ev('(begin (delete-other-windows) (split-window-below) (goto-char 5) (other-window 1) (goto-char 5))');
+  ev('(replace-region 5 5 "two " #t)');
+  assert.equal(ed.text(), 'One two three');
+  assert.equal(ev('(point)'), 5);
+  ev('(other-window 1)');
+  assert.equal(ev('(point)'), 5);
+  ev('(begin (replace-region 5 5 "and ") (delete-other-windows))');
+  assert.equal(ev('(point)'), 9);
+  ev("(begin (put-text-property 1 4 'kind 'a) (put-text-property 5 8 'kind 'b))");
+  assert.equal(ed.L.S.write(ev("(text-property-ranges 'kind 2 7)")), '((2 4 a) (5 7 b))');
+  assert.equal(ed.L.S.write(ev("(text-property-ranges 'other 1 (point-max))")), '()');
+  assert.equal(ev('(string-prefix-length "one two" "one too")'), 5);
+  assert.equal(ev('(string-prefix-length "a\u{1f600}" "a\u{1f601}")'), 1, 'never half a character');
+});

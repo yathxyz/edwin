@@ -626,7 +626,6 @@ test('B3: Scheme if, a body form on the head line, vectors, named let and the Em
     // Emacs Lisp forms of the owner's configuration.
     ['el', '(defun f (x)\n"Doc."\nx)\n', '(defun f (x)\n  "Doc."\n  x)\n'],
     ['el', '(defcustom c 1\n"Doc."\n:type \'integer)\n', '(defcustom c 1\n  "Doc."\n  :type \'integer)\n'],
-    ['el', '(gptel-make-openai "x"\n:host "y")\n', '(gptel-make-openai "x"\n  :host "y")\n'],
     ['el', '(transient-define-prefix p ()\n"Doc."\n["a" ("x" "y" z)])\n', '(transient-define-prefix p ()\n  "Doc."\n  ["a" ("x" "y" z)])\n'],
     ['el', '(condition-case err\n(foo)\n(error (bar)))\n', '(condition-case err\n    (foo)\n  (error (bar)))\n'],
     // Edwin's own Scheme forms take the method of their Emacs Lisp namesakes (scheme-mode has none: under the argument).
@@ -656,7 +655,7 @@ test('= leaves an empty line empty, a ;;; comment line where it is, and a line i
 });
 
 /* GNU Emacs 31.1's indent-region of test/fixtures/indent/corpus.scm and corpus.el (scheme-mode; emacs-lisp-mode with
-   use-package, gptel, transient, evil, general and lispy loaded) against gg=G, line by line. The lines where Edwin
+   use-package, transient, evil, general and lispy loaded) against gg=G, line by line. The lines where Edwin
    differs, each by its text, with the column Edwin gives it: Edwin's own Scheme forms, which scheme-mode does not
    know; a line after a string's last line, which Emacs indents as if that line started outside the string; cl-flet's
    local definitions, which Edwin treats as calls; and a vector after a list closed on its line, where Emacs's

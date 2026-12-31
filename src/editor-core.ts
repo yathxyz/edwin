@@ -1067,6 +1067,24 @@ function splitWindow(w: EdWindow | null, dir: string, size?: number) {
   Ed.layouts?.changed();
   return nw;
 }
+const aboveBottom = new WeakMap<EdWindow, [EdWindow, EdBuffer, number][]>();
+/* Show B in a window across the bottom of the frame until closeBottomWindow. The other windows keep their shares of what
+   is left. None of this is a step for winner-undo. */
+function openBottomWindow(b: EdBuffer) {
+  const w = new Window(b);
+  aboveBottom.set(w, windowList().map(x => [x, x.buffer, viewStart(x)]));
+  E.root = new Split('v', [E.root!, w]);
+  rearranged();
+  if (E.frame?.root) ensureWindowDom();
+  return w;
+}
+/* Close W and its buffer. The other windows show the text again that they showed before. */
+function closeBottomWindow(w: EdWindow) {
+  if (windowList().includes(w)) deleteWindow(w, false);
+  for (const [x, b, start] of aboveBottom.get(w)!) if (x.buffer === b) restoreViewStart(x, clampPoint(b, start));
+  Ed.retireOwnedBuffer(w.buffer, () => true);
+  rearranged();
+}
 // Leave tombstones until traversal: a killed current slot still has an older
 // and a newer neighbour, even though its marker must stop retaining the buffer.
 function forgetBufferJumps(b: EdBuffer) {
@@ -1518,6 +1536,7 @@ const FRAME_CSS = `
 .edwin-frame .ln.pulse { animation: edwin-pulse 0.45s ease-out; }
 @keyframes edwin-pulse { from { background: var(--ed-pulse); } to { background: transparent; } }
 .edwin-frame .text.centered .ln { max-width: calc(var(--center-cols, 100) * 1ch); margin-inline: auto; }
+.edwin-frame .header-line { flex-shrink: 0; padding: 2px 10px 2px 12px; background: var(--ed-ml-inactive); color: var(--ed-dim); font-size: 13px; line-height: 1.5; white-space: pre; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--ed-rule); }
 .edwin-frame .modeline { display: flex; gap: 0 2ch; flex-wrap: wrap; align-items: center; padding: 2px 10px 2px 2px; background: var(--ed-ml-bg); color: var(--ed-fg); font-size: 13px; line-height: 1.5; white-space: pre; font-variant-numeric: tabular-nums; border-top: 1px solid var(--ed-rule); }
 .edwin-frame .ml-tag { font-family: var(--ed-font-ui); font-weight: 600; font-size: 12px; letter-spacing: 0.08em; padding: 0 8px; border-radius: 3px; background: var(--accent, #3548cf); color: var(--panel, #ffffff); margin-left: 2px; }
 .edwin-frame .ml-tag[data-state="insert"] { background: var(--syn-type, #006800); }
@@ -2918,6 +2937,40 @@ function shiftTextProperties(b: EdBuffer, pos: number, del: number, ins: number)
   }
 }
 
+/* As in Emacs, text that undo or redo puts back has the properties it had when it was deleted. They are kept by the edit
+   that deleted it: its own text when it was made or made again, the text it had put in when it was undone. */
+type TextProperties = [name: string, runs: EdTextSpan[]][];
+const madeDeleted = new WeakMap<EdLogEntry, TextProperties>(), undoneDeleted = new WeakMap<EdLogEntry, TextProperties>();
+function keepProperties(b: EdBuffer, entry: EdLogEntry, undo: boolean) {
+  const kept = undo ? undoneDeleted : madeDeleted, properties: TextProperties = [];
+  const pos = entry.pos, end = pos + (undo ? entry.ins : entry.del).length;
+  if (pos < end) for (const [name, spans] of b.textProperties ?? []) {
+    const runs: EdTextSpan[] = [];
+    for (let i = firstSpan(spans, pos); i < spans.length && spans[i].s < end; i++)
+      runs.push({ s: Math.max(spans[i].s, pos) - pos, e: Math.min(spans[i].e, end) - pos, value: spans[i].value });
+    if (runs.length) properties.push([name, runs]);
+  }
+  if (properties.length) kept.set(entry, properties); else kept.delete(entry);
+}
+const hadProperties = (entry: EdLogEntry) => madeDeleted.has(entry);
+function hadSameProperties(one: EdLogEntry, other: EdLogEntry) {
+  const a = madeDeleted.get(one) ?? [], b = madeDeleted.get(other) ?? [];
+  return a.length === b.length && a.every(([name, runs], i) => name === b[i][0] && runs.length === b[i][1].length && runs.every((r, j) => {
+    const o = b[i][1][j]; return r.s === o.s && r.e === o.e && L.equal(r.value, o.value);
+  }));
+}
+/* After OPS, the edits of an undo or redo, were made in order. FROM gives the edit that deleted the text of the Ith. */
+function giveBackProperties(b: EdBuffer, ops: EdAppliedOp[], from: (i: number) => LocalMove | null | undefined) {
+  ops.forEach(([pos], i) => {
+    const move = from(i);
+    for (const [name, runs] of move && (move.undo ? madeDeleted : undoneDeleted).get(move.entry) || []) {
+      const spans = runs.map(r => ({ s: r.s + pos, e: r.e + pos, value: r.value }));
+      for (const [pos, del, ins] of ops.slice(i + 1)) shiftTextSpans(spans, pos, del.length, ins.length);
+      for (const r of spans) setTextProperty(b, r.s, r.e, name, r.value, false);
+    }
+  });
+}
+
 /* The one marker-shift routine (R6.11, R6.12), for a change at POS of DEL characters into INS:
    - markers after the changed text, and at its end when text was deleted, move by INS - DEL;
    - a marker at POS, or inside the deleted text, goes to POS (before) or POS + INS (after);
@@ -2957,6 +3010,7 @@ function replayMarkerMoves(entry: EdLogEntry, undo: boolean) {
 function replayMarkers(b: EdBuffer, entry: EdLogEntry, undo: boolean) {
   const moved = replayMarkerMoves(entry, undo);
   const back = moved ? moved.filter(([m, , , q]) => b.markers.has(m) && m.pos === q) : null;
+  keepProperties(b, entry, undo);
   shiftMarkers(b, entry.pos, (undo ? entry.ins : entry.del).length, (undo ? entry.del : entry.ins).length,
     entry, undo ? inverseMarkersMoved : markersMoved);
   if (back) for (const [m, p, dead] of back) { m.pos = p; m.dead = dead; }
@@ -3141,8 +3195,9 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, out: EdApplie
   if (whole !== undefined && b.ver === ver && n + ins.length > (whole.length >> 1)) { removed = b.rope.slice(pos, pos + n); b.rope.reset(whole); if (removed || ins) logEdit(b as Buffer, pos, removed, ins); }
   else removed = ropeEdit(b, pos, n, ins);
   if (removed || ins) {
-    const entry = b.log[b.log.length - 1];
-    shiftMarkers(b, pos, removed.length, ins.length, entry?.v === b.ver ? entry : null);
+    const last = b.log.at(-1), entry = last?.v === b.ver ? last : null;
+    if (entry) keepProperties(b, entry, false);
+    shiftMarkers(b, pos, removed.length, ins.length, entry);
     out.push([pos, removed, ins]);   // before the hooks: C-g in one leaves the edit
   }
   if (hk) runChangeHook(b, 'after-change-functions', [pos + 1, pos + ins.length + 1, removed.length]);
@@ -4950,7 +5005,7 @@ const SCHEME_INDENT = new Map<string, IndentMethod>(Object.entries<IndentMethod>
   'with-output-to-string': 0, 'with-values': 1, 'syntax-table-define': 2, 'list-transform-positive': 1, 'list-transform-negative': 1,
   'list-search-positive': 1, 'list-search-negative': 1,
   while: 1, dolist: 1, dotimes: 1, 'save-excursion': 0, 'with-current-buffer': 1, 'with-inhibit-read-only': 0, 'ignore-errors': 0,
-  'with-mutex': 1, 'with-timeout': 1, 'on-server': 0, 'on-frames': 0, 'gptel-make-preset': 1, 'evil--bind': 1, 'evil-define-key': 'defun', 'evil-define-command': 'defun',
+  'with-mutex': 1, 'with-timeout': 1, 'on-server': 0, 'on-frames': 0, 'evil--bind': 1, 'evil-define-key': 'defun', 'evil-define-command': 'defun',
   'evil-define-motion': 'defun', 'evil-define-operator': 'defun', 'evil-define-text-object': 'defun' }));
 const ELISP_INDENT: Record<string, IndentMethod> = {
   autoload: 'defun', progn: 0, defvar: 'defun', defalias: 'defun', defvaralias: 'defun', defconst: 'defun', prog1: 1, prog2: 2,
@@ -4971,8 +5026,7 @@ const ELISP_INDENT: Record<string, IndentMethod> = {
   'cl-multiple-value-bind': 2, 'ert-deftest': 2, 'use-package': 'defun', 'evil-define-key': 'defun', 'evil-define-key*': 'defun',
   'evil-define-command': 'defun', 'evil-define-motion': 'defun', 'evil-define-operator': 'defun', 'evil-define-text-object': 'defun',
   'transient-define-prefix': 'defun', 'transient-define-suffix': 'defun', 'transient-define-infix': 'defun',
-  'transient-define-argument': 'defun', 'general-def': 'defun', 'evil-with-state': 'defun', 'gptel-make-openai': 1,
-  'gptel-make-preset': 1 };
+  'transient-define-argument': 'defun', 'general-def': 'defun', 'evil-with-state': 'defun' };
 /* Common Lisp's forms as Emacs 31's lisp-mode indents them (common-lisp-indent-function, cl-indent.el), each spec
    reduced to its number of distinguished arguments: cl-indent puts each of those at +4 and the first body form at +2,
    and the rest under the line before. cond's spec, (&rest (&whole 2 &rest 1)), is 0 here: its first clause at +2 and
@@ -6555,7 +6609,7 @@ function withDefault(prompt: string, def?: string) { return def ? prompt.replace
 const specCodes: Record<string, () => Promise<SchemeValue[]>> = {};
 type BoundDebuggerCommand = () => SchemeValue | Promise<SchemeValue>;
 type BindSelectedCommand = (def: SchemeValue, confirmed: boolean) => BoundDebuggerCommand | undefined;
-async function specArgs(spec: string, typed?: (text: string) => void, selected?: (def: SchemeValue, confirmed: boolean) => void) {
+async function specArgs(spec: string, selected?: (def: SchemeValue, confirmed: boolean) => void) {
   const out: SchemeValue[] = [];
   let s = spec;
   while (s && '*^@'.includes(s[0])) { if (s[0] === '*') checkRO(E.current); s = s.slice(1); }
@@ -6577,7 +6631,7 @@ async function specArgs(spec: string, typed?: (text: string) => void, selected?:
       case 'd': out.push(E.current.pt + 1); break;
       case 'm': if (E.current.mark === null) signal('error', 'The mark is not set now'); out.push(E.current.mark! + 1); break;
       case 'i': out.push(false); break;
-      case 's': case 'M': { const text = await readMini(prompt, ''); typed?.(text); out.push(text); break; }
+      case 's': case 'M': out.push(await readMini(prompt, '')); break;
       case 'n': { const v = await readMini(prompt, ''); const n = Number(v); if (v.trim() === '' || isNaN(n)) signal('error', 'Please enter a number.'); out.push(n); break; }
       case 'N': if (E.prefixArg !== null) out.push(prefixNumeric(E.prefixArg)); else { const v = await readMini(prompt, ''); out.push(Number(v) || 0); } break;
       case 'x': out.push(L.read(await readMini(prompt, ''))); break;
@@ -6761,17 +6815,15 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   const localAi = f.where === 'server' ? hooks.localAi : undefined;
   const initiatingFrame = localAi && E.frame;
   const canWait = !!L.prop(f, 'cooperative-command');
-  let typed: string | null = null;
   let args: SchemeValue[];
   let selected: BoundDebuggerCommand | undefined;
   if (typeof spec === 'function' && (spec as SchemeProcedure).jsSpec) args = await (spec as () => Promise<SchemeValue[]>)();
   else {
     if (typeof spec === 'function') {
-      spec = localAi ? localAi.run(spec as SchemeProcedure, [], null) : commandProcedure(spec as SchemeProcedure, [], canWait, lifecycle);
+      spec = localAi ? localAi.run(spec as SchemeProcedure, []) : commandProcedure(spec as SchemeProcedure, [], canWait, lifecycle);
       if (spec && typeof (spec as Promise<SchemeValue>).then === 'function') spec = await spec;
     }
-    if (typeof spec === 'string') args = await specArgs(spec, localAi && (text => { typed = text; }),
-      bindSelected && ((def, confirmed) => { selected = bindSelected(def, confirmed); }));
+    if (typeof spec === 'string') args = await specArgs(spec, bindSelected && ((def, confirmed) => { selected = bindSelected(def, confirmed); }));
     else if (spec === false || spec === undefined || spec === L.UNSPEC) args = [];
     else args = arr(spec);
   }
@@ -6798,7 +6850,7 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   requireInputTarget(input);
   L.resetOps();
   if (selected) return selected();
-  const r = localAi ? localAi.run(f, args, typed) : commandProcedure(f, args, canWait, lifecycle, key);
+  const r = localAi ? localAi.run(f, args) : commandProcedure(f, args, canWait, lifecycle, key);
   const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
   if (said) said();
   return v;
@@ -6821,6 +6873,7 @@ type LocalEdge = {
   link?: WorkspaceLink;
   excerpt?: { view: EdBuffer['id']; occurrence?: number; command: SchemeValue; materialization?: EcMaterialization; boundaries?: Map<number, EcSpliceBoundary> };
   cursors?: { before: EdCursorSnapshot; after: EdCursorSnapshot };
+  step?: SchemeValue; // of undoTogether
 };
 type LocalHistory = {
   tree: UndoTree<LocalEdge> | null; ver: number; typeRun: number;
@@ -6854,7 +6907,7 @@ function historyAt(b: Buffer, base: EdSnap) {
   });
   return h;
 }
-function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: LocalEdge['excerpt'], end?: EdSnap) {
+function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: LocalEdge['excerpt'], end?: EdSnap, step?: SchemeValue) {
   checkedTransaction?.refuse('Cannot change undo history inside a checked change hook');
   if (b.excerpt || b.excerptList) return;
   finishSideEdit(b, before);
@@ -6875,7 +6928,8 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
   const h = prior?.tree && prior.ver === before.ver ? prior : historyAt(b as Buffer, before);
   const tree = h.tree!, node = tree.current;
   let ops: EdLogEntry[];
-  if (coalesce && !captured && !node.data.link && !node.data.excerpt && !node.data.cursors && h.typeRun < SELF_INSERT_LIMIT && node.data.ops && node.data.ops[0]?.o !== 'disk' &&
+  const joins = step === undefined ? coalesce && h.typeRun < SELF_INSERT_LIMIT : node.data.step === step;
+  if (joins && !captured && !node.data.link && !node.data.excerpt && !node.data.cursors && node.data.ops && node.data.ops[0]?.o !== 'disk' &&
       !node.children.length && node.id !== h.saved) {
     h.typeRun++;
     ops = node.data.ops;
@@ -6890,7 +6944,7 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
     }
     ops = captured ?? [];
     const after = before.cursors && (end ? end.cursors : globalThis.EdCursors?.snapshot(b, before.cursors.window));
-    tree.append({ mark: at.mark, modified: at.modified, ops, excerpt, origin: before.pt,
+    tree.append({ mark: at.mark, modified: at.modified, ops, excerpt, origin: before.pt, step,
       cursors: before.cursors && after ? { before: before.cursors, after } : undefined }, timerActive ? undefined : E.macroRun);
   }
   let units = before.cursorUnits ?? 0;
@@ -6925,6 +6979,26 @@ function applyBackgroundEdits(b: EdBuffer, ops: EdEditOp[]) {
     }
   } finally {
     if (before) b.pin = pin;
+  }
+}
+/* Run FN. What it changes in B goes into the undo step of the last run with the same STEP, unless something else has changed B
+   since: an answer that comes in pieces is one step. */
+function undoTogether<T>(b: EdBuffer, step: SchemeValue, fn: () => T): T {
+  if (b.shared) {
+    const outer = E.undoStep;
+    E.undoStep = step;
+    try { return fn(); } finally { E.undoStep = outer; hooks.endInsertGroup?.(b); }
+  }
+  if (E.suppressUndo) return fn();
+  flushPendingUndo(b);
+  finishSideEdit(b);
+  const before = snap(b), pin = b.pin;
+  b.pin = Math.min(pin, before.ver);
+  try { return fn(); }
+  finally {
+    if (changedSince(b, before.ver)) { recordUndo(b, before, false, undefined, undefined, step); endTypeRun(b); }
+    else advanceNeutralHistory(b, before);
+    b.pin = pin;
   }
 }
 function advanceNeutralHistory(b: EdBuffer, before: EdSnap, ver = b.ver) {
@@ -7127,6 +7201,7 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
     if (!out) ropeEdit(b, pre, oldMid.length, text);
     point = firstChange(r, pre, oldMid, text);
   }
+  giveBackProperties(b, ops.map(({ entry: e, undo }) => undo ? [e.pos, e.ins, e.del] : [e.pos, e.del, e.ins]), i => ops[i]);
   for (const n of up) tree.move(n.parent!);
   for (const n of down) tree.move(n);
   h.ver = b.ver; h.typeRun = 0;
@@ -8983,6 +9058,7 @@ function ensureWindowDom(view = E.root!) {
   };
   const build = (node: EdWindowNode): HTMLElement => {
     if (node instanceof Window) {
+      const header = headerLine(node);
       if (!node.el) {
         node.el = doc.createElement('div'); node.el.className = 'win'; node.el.dataset.wid = node.id as unknown as string;
         node.view = doc.createElement('div'); node.view.className = 'text'; node.view.setAttribute('role', 'textbox'); node.view.setAttribute('aria-multiline', 'true');
@@ -8992,6 +9068,13 @@ function ensureWindowDom(view = E.root!) {
         (node.view as EcView)._win = node;
         if (!node.previewOnly) hooks.wireWindow?.(node);
       }
+      const first = node.el.firstElementChild as EcTextEl, line = first === node.view ? null : first;
+      if (header) {
+        const el = line ?? doc.createElement('div') as EcTextEl;
+        el.className = 'header-line';
+        putText(el, header);
+        if (!line) { node.el.prepend(el); sizeChanged(); }
+      } else if (line) { line.remove(); sizeChanged(); }
       return node.el;
     }
     if (!node.el) { node.el = doc.createElement('div'); }
@@ -9026,6 +9109,23 @@ function ensureWindowDom(view = E.root!) {
 }
 /* The rows of W that show whole. */
 function windowRows(w: EdWindow) { if (!w.view) return w.rows || 24; const m = metrics(w); return Math.max(1, Math.floor((m.ch0 - m.padT) / m.lh)); }
+L.defvar('header-line-format', false, 'What the line above the text of a window shows: a text, a procedure that gives one, or #f for no such line. set! it for one buffer, set-default for all. The procedure is called in the buffer each time the window is drawn, so it has to be quick and cannot wait.');
+localize('header-line-format').auto = true;
+/* The text of that line for window W, '' for none. When the procedure fails, the error stands there. */
+function headerLine(w: EdWindow) {
+  const b = w.buffer, format = localValue(b, 'header-line-format');
+  if (!truthy(format) || w.previewLayout || globalThis.EdSideDiff?.active(w)) return '';
+  let text = format;
+  if (typeof format !== 'string') {
+    const current = E.current, pt = b.pt;
+    E.current = b;
+    if (w !== E.sel) b.pt = Math.min(w.pt, b.rope.length);
+    try { text = L.apply(L.toFn(format)); }
+    catch (e) { text = 'header-line-format: ' + errorText(e); }
+    finally { b.pt = pt; E.current = current; }
+  }
+  return typeof text === 'string' ? drawn(text.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ')) : '';
+}
 /* What window W shows this redisplay, for the page and for display.ts alike: whether it is the selected window
    of the frame being drawn, its point, Evil's look, and the options its text is rendered with. */
 function windowState(w: EdWindow): EcWindowState {
@@ -9485,6 +9585,7 @@ function frameKey(f: EdFrame) {
     k += `|${w.id}:${b.id}:${b.ver}:${b.modified}:${b.readOnly}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
     if (b._foldVer) k += ':f' + b._foldVer;
     if (b.textFaceTick) k += ':t' + b.textFaceTick;
+    k += ':h' + headerLine(w);
     const primary = cursorApi?.primaryRegion(w), cursors = cursorApi?.overlays(w);
     if (primary === null) k += ':p';
     else if (primary) k += `:p${primary.pt},${primary.mark},${primary.markActive},${primary.visual}`;
@@ -9662,10 +9763,10 @@ globalThis.Ed = {
   applyCursorEdits,
   applyBufferEdits,
   checkHookLeft,
-  validTextFace, getTextProperty, setTextProperty, shiftTextSpans,
+  validTextFace, getTextProperty, setTextProperty, shiftTextSpans, hadProperties, hadSameProperties, giveBackProperties,
   planHitsReadOnlyText,
   setBufferFolds, getBufferFolds, revealFold,
-  applyBackgroundEdit, applyBackgroundEdits,
+  applyBackgroundEdit, applyBackgroundEdits, undoTogether,
   resetLocalText, installDiskFile, takeDiskText, revertDiskFile, fileNotice,
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, buryBuffer, otherBuffer, checkRO, checkWritableText, UNDO_INSIDE,
   bufferLive, bufferAtFile, registerBuffer, unregisterBuffer, resetBuffers,
@@ -9695,7 +9796,7 @@ globalThis.Ed = {
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
-  posFromPoint, windowAt, lineHeight, nextReplayedKey, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, quitLeavesWindow, selectWindow, splitWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  posFromPoint, windowAt, lineHeight, nextReplayedKey, whenIdle, frameRender, windowState, scrollStart, headerLine, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, quitLeavesWindow, selectWindow, splitWindow, openBottomWindow, closeBottomWindow, exchangeWindows, moveWindowToEdge, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; }, get inCommand() { return E.cmdSeq === commandStep; },
   onForegroundQuit, takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;
