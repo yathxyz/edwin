@@ -49,23 +49,32 @@ ATTRIBUTES is an alist of symbols and strings, TEXT a string. Without :read the 
   (let ((match (regexp-match (regexp "^ {0,3}(`{3,}(?=[^`]*$)|~{3,})") line))) (and match (cadr match))))
 (define (ai-chat--closes? line fence)
   (regexp-match (regexp (string-append "^ {0,3}" fence (substring fence 0 1) "*\\s*$")) line))
-;; TEXT with CHANGE made to each line outside a fence, and a fence it leaves open closed.
+;; TEXT with CHANGE made to each line outside a fence, which is told the lines after it too, and a fence it leaves open closed.
 (define (ai-chat--outside-fences change text)
   (let loop ((lines (string-split text "\n")) (fence #f) (done '()))
     (cond ((pair? lines)
            (let* ((line (car lines)) (open (and (not fence) (ai-chat--fence-of line))))
              (loop (cdr lines)
                    (cond (open open) ((and fence (ai-chat--closes? line fence)) #f) (else fence))
-                   (cons (if (or fence open) line (change line)) done))))
+                   (cons (if (or fence open) line (change line (cdr lines))) done))))
           (fence (string-join (reverse (cons fence done)) "\n"))
           (else (string-join (reverse done) "\n")))))
-;; TEXT with nothing in it that would end or begin a turn.
+;; TEXT with nothing in it that would end or begin a turn: a comment that Edwin knows, or one that is not closed.
 (define (ai-chat--quote text)
-  (ai-chat--outside-fences (lambda (line) (regexp-replace (regexp "^( {0,3})<!--") line "$1\\<!--")) text))
+  (define known (regexp (string-append "^<!-- ai:(?:end|" (ai-chat-marker-names) ")\\b")))
+  (define (change line after)
+    (if (and (string-prefix? "<!--" line)
+             (or (regexp-match known line) (not (any (lambda (line) (string-search-forward "-->" line 0)) (cons line after)))))
+        (string-append "\\" line)
+        line))
+  (ai-chat--outside-fences change text))
 (define (ai-chat--unquote text)
   (if (string-search-forward "\\<!--" text 0)
-      (ai-chat--outside-fences (lambda (line) (regexp-replace (regexp "^( {0,3})\\\\<!--") line "$1<!--")) text)
+      (ai-chat--outside-fences (lambda (line after) (if (string-prefix? "\\<!--" line) (substring line 1) line)) text)
       text))
+(define (ai-chat-marker-names)
+  "The names of ai-chat-markers as a part of a regexp."
+  (string-join (map (lambda (marker) (symbol->string (car marker))) ai-chat-markers) "|"))
 
 (define (ai-chat-message role text)
   "A message for ai-send: TEXT of ROLE, user or assistant."
@@ -82,11 +91,12 @@ ATTRIBUTES is an alist of symbols and strings, TEXT a string. Without :read the 
 (define (ai-chat--name? text) (and text (regexp-match (regexp "^[A-Za-z0-9_-]{1,64}$") text)))
 (define (ai-chat--object? text)
   (and (string-prefix? "{" (string-trim text)) (guard (e (#t #f)) (parse-json text) #t)))
-(ai-chat-define-marker 'call ':body 'fence
+(ai-chat-define-marker 'used ':body 'fence
                        ':read (lambda (attributes text)
-                                (and (ai-chat--name? (assq-ref attributes 'id)) (ai-chat--name? (assq-ref attributes 'name)) (ai-chat--object? text)
-                                     (list (list 'messages (append '((role . call)) attributes (list (cons 'arguments text)))))))
-                       ':write (lambda (attributes text) (ai-chat-comment 'call attributes 'json text)))
+                                (let ((tool (assq-ref attributes 'tool)) (id (assq 'id attributes)))
+                                  (and id (ai-chat--name? (cdr id)) (ai-chat--name? tool) (ai-chat--object? text)
+                                       (list (list 'messages (list '(role . call) id (cons 'name tool) (cons 'arguments text)))))))
+                       ':write (lambda (attributes text) (ai-chat-comment 'used attributes 'json text)))
 (ai-chat-define-marker 'result ':body 'fence
                        ':read (lambda (attributes text)
                                 (and (ai-chat--name? (assq-ref attributes 'id))
@@ -108,7 +118,8 @@ ATTRIBUTES is an alist of symbols and strings, TEXT a string. Without :read the 
 (define (ai-chat--mark-name mark) (car (ai-chat--mark-marker mark)))
 (define (ai-chat--mark-body mark) (cadr (ai-chat--mark-marker mark)))
 
-(define ai-chat--comment-line (regexp "^<!-- ai:([a-z-]+)((?: [a-z-]+=\"[^\"<>]*\")*) -->\\s*$"))
+;; What you type behind the end of a turn is your next one.
+(define ai-chat--comment-line (regexp "^<!-- ai:([a-z-]+)((?: [a-z-]+=\"[^\"<>]*\")*) -->(?:\\s*$|(?<=^<!-- ai:end -->))"))
 (define (ai-chat--attributes text)
   (let loop ((at 0) (found '()))
     (let ((one (regexp-match (regexp " ([a-z-]+)=\"([^\"]*)\"") text at)))
@@ -134,6 +145,9 @@ ATTRIBUTES is an alist of symbols and strings, TEXT a string. Without :read the 
                  (let ((newline (buffer-find-string "\n<!-- ai:" at (point-max)))) (and newline (+ newline 1))))))
     (cond ((not hit) #f) ((ai-chat--comment? hit) hit) (else (ai-chat--next-comment (min (point-max) (+ (md-eol hit) 1)))))))
 (define (ai-chat--after-line at) (min (point-max) (+ (md-eol at) 1)))
+;; Where the text after what ends at AT begins: the next line, or AT when more stands on this one.
+(define (ai-chat--after at)
+  (if (string-null? (string-trim (buffer-substring at (md-eol at)))) (ai-chat--after-line at) at))
 
 ;; The comments from the line start FROM that begin before LIMIT. WARN is told of those that are not understood.
 (define (ai-chat--marks from limit warn)
@@ -154,16 +168,21 @@ ATTRIBUTES is an alist of symbols and strings, TEXT a string. Without :read the 
                    (else (loop (ai-chat--after-line line))))))))
   (let loop ((at (ai-chat--next-comment from)) (marks '()))
     (define (skip why)
-      (warn at why)
+      (when why (warn at why))
       (loop (ai-chat--next-comment (ai-chat--after-line at)) marks))
     (if (or (not at) (>= at limit)) (reverse marks)
         (let* ((line (read-line at)) (marker (and line (assq (string->symbol (cadr line)) ai-chat-markers))) (next (ai-chat--after-line at)))
           (define (found from to end)
             (loop (and (< end (point-max)) (ai-chat--next-comment (ai-chat--after-line end)))
                   (cons (ai-chat--mark marker (ai-chat--attributes (caddr line)) at from to end) marks)))
-          (cond ((not marker) (skip (if (and line (equal? (cadr line) "end")) "ends nothing" "is not one Edwin knows")))
+          (cond ((not marker)
+                 (let ((name (cadr (regexp-match (regexp "^<!-- ai:([a-z-]*)") (buffer-substring at (md-eol at))))))
+                   (skip (cond ((equal? name "end") "ends nothing")
+                               ((assq (string->symbol name) ai-chat-markers) "is not written as Edwin reads it")
+                               (else #f))))) ; one of yours that means nothing to Edwin
                 ((eq? (cadr marker) 'end)
-                 (let ((end (end-after next))) (if end (found next (max next (- end 1)) (md-eol end)) (skip "has no <!-- ai:end -->"))))
+                 (let ((end (end-after next)))
+                   (if end (found next (max next (- end 1)) (+ end (string-length "<!-- ai:end -->"))) (skip "has no <!-- ai:end -->"))))
                 ((eq? (cadr marker) 'fence)
                  (let ((body (fence-after next))) (if body (apply found body) (skip "has no fenced text below it"))))
                 (else (found at at (md-eol at))))))))
@@ -332,7 +351,7 @@ ATTRIBUTES is an alist of symbols and strings, TEXT a string. Without :read the 
   (define (pieces start end)
     (let loop ((marks (ai-chat--marks (md-bol start) end warn)) (at start) (out '()))
       (if (null? marks) (reverse (if (< at end) (cons (cons at end) out) out))
-          (loop (cdr marks) (ai-chat--after-line (ai-chat--mark-end (car marks)))
+          (loop (cdr marks) (ai-chat--after (ai-chat--mark-end (car marks)))
                 (cons (car marks) (if (< at (ai-chat--mark-start (car marks))) (cons (cons at (ai-chat--mark-start (car marks))) out) out))))))
   (define (turn? piece) (and (ai-chat--mark? piece) (memq (ai-chat--mark-name piece) '(user assistant))))
   (define selection (ai-chat--selected))

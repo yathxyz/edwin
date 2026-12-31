@@ -16,8 +16,7 @@
 
 (defvar-local ai-chat--running '())     ; the answers that are not over, the latest first
 (defvar-local ai-chat--latest #f)
-(defvar-local ai-chat--tokens '(0 . 0))
-(for-each (lambda (name) (put name 'permanent-local #t)) '(ai-chat--running ai-chat--latest ai-chat--tokens))
+(for-each (lambda (name) (put name 'permanent-local #t)) '(ai-chat--running ai-chat--latest))
 
 (define (ai-chat-state)
   "What the model does for this buffer: ready, waiting, writing, tool (it uses one) or error (the last request failed)."
@@ -28,9 +27,6 @@
 length, cancelled, error), backend, model, recipient, input-tokens, output-tokens, error (a text), and markers: point, where
 point was when you asked, and start and end around the answer written here. Empty before the first."
   (if ai-chat--latest (ai-chat-answer-info ai-chat--latest) '()))
-(define (ai-chat-tokens)
-  "The tokens of all requests from this buffer since it was opened, as (SENT . RECEIVED)."
-  ai-chat--tokens)
 
 (define (ai-chat-cancel answer)
   "End ANSWER, which ai-chat-request gave. #f when it was over."
@@ -132,9 +128,7 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
         ((text) (ai-chat--note! answer 'status 'writing) (respond (field 'text)))
         ((tool-call) (ai-chat--note! answer 'status 'tool) (respond (cons 'tool-call event)))
         ((tool-result) (ai-chat--note! answer 'status 'waiting) (respond (cons 'tool-result event)))
-        ((usage)
-         (add! 'input-tokens (field 'input)) (add! 'output-tokens (field 'output))
-         (set! ai-chat--tokens (cons (+ (car ai-chat--tokens) (field 'input)) (+ (cdr ai-chat--tokens) (field 'output)))))
+        ((usage) (add! 'input-tokens (field 'input)) (add! 'output-tokens (field 'output)))
         ((stop)
          (over! (field 'reason))
          (when (and (null? warnings) (equal? (current-message) asking)) (message #f))
@@ -204,7 +198,8 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
 
 ;; Put your turn between START and END, two markers, between the comments of a turn.
 (define (ai-chat--mark-turn! start end)
-  (let* ((text (buffer-substring start end)) (block (ai-chat--write-marker 'user '() text)) (at (string-search-forward text block 0)))
+  (let* ((text (buffer-substring start end)) (line (if (= (marker-position start) (md-bol start)) "" "\n"))
+         (block (string-append line (ai-chat--write-marker 'user '() text))) (at (string-search-forward text block 0)))
     (if (not at) (replace-region start end block)
         (begin (replace-region end end (substring block (+ at (string-length text))) #t)
                (replace-region start start (substring block 0 at))))))
@@ -218,6 +213,7 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
   (define (here) (marker-position end))
   (define separator (ai-chat--by-mode (setting 'response-separator)))
   (define empty? #t)
+  (define part 0)                       ; how many texts there were, between which the model used tools
   (define open? #f)                     ; in a piece: the text of a round, or the comment of a tool
   (define text "")                      ; the text of this round
   (define shown "")                     ; what the buffer has of this piece
@@ -258,13 +254,16 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
   (define (write-response! response)
     (cond ((string? response)
            (set! text (string-append text response))
+           (unless open? (set! part (+ part 1)))
            (begin! #f)
-           (let ((text (ai-chat-filter text settings))) (show! (if marked? (ai-chat--write-marker 'assistant '() text) text) 'assistant))
+           (let ((text (ai-chat-filter text settings)) (attributes (if (= part 1) '() (list (cons 'part (number->string part))))))
+             (show! (if marked? (ai-chat--write-marker 'assistant attributes text) text) 'assistant))
            (ai-chat--call-all (setting 'post-stream-hook)))
           ((pair? response)
-           (let* ((event (cdr response)) (id (cons 'id (assq-ref event 'id))) (name (symbol->string (assq-ref event 'name))))
-             (if (eq? (car response) 'tool-call) (tool! 'call (list id (cons 'name name)) (assq-ref event 'arguments))
-                 (tool! 'result (list id (cons 'outcome (symbol->string (assq-ref event 'outcome)))) (assq-ref event 'text)))))
+           (let* ((event (cdr response)) (id (cons 'id (assq-ref event 'id))) (outcome (assq-ref event 'outcome)))
+             (if (eq? (car response) 'tool-call)
+                 (tool! 'used (list (cons 'tool (symbol->string (assq-ref event 'name))) id) (assq-ref event 'arguments))
+                 (tool! 'result (if (eq? outcome 'ok) (list id) (list (cons 'outcome (symbol->string outcome)) id)) (assq-ref event 'text)))))
           (empty? (when (eq? response #t) (message "The model gave an empty answer")))
           (else
            (let ((start (assq-ref (ai-chat-answer-info answer) 'start)) (stop (copy-marker end))

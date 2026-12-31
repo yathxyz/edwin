@@ -26,14 +26,12 @@
 (define (microagent-tools settings)
   "How many tools the model may use."
   (and (assq-ref settings 'use-tools) (microagent--count (assq-ref settings 'tools))))
-(define (microagent--sum sent received)
-  (let ((sum (+ (or sent 0) (or received 0)))) (and (> sum 0) sum)))
-(define (microagent-answer-tokens settings)
-  "The tokens sent and received for the last answer."
-  (let ((info (ai-chat-info))) (microagent--sum (assq-ref info 'input-tokens) (assq-ref info 'output-tokens))))
-(define (microagent-session-tokens settings)
-  "The tokens sent and received for this page since it was opened."
-  (microagent--sum (car (ai-chat-tokens)) (cdr (ai-chat-tokens))))
+(define (microagent-sent-tokens settings)
+  "The tokens that the last request sent."
+  (assq-ref (ai-chat-info) 'input-tokens))
+(define (microagent-received-tokens settings)
+  "The tokens of the last answer."
+  (assq-ref (ai-chat-info) 'output-tokens))
 
 (define (microagent-header-line)
   "The line above a microagent page, made of the header rows of ai-chat-screen."
@@ -67,18 +65,21 @@
 ;;;; The page
 
 (define (microagent-comments)
-  "The regexp of the comments that a microagent page shows short: those ai-chat-define-marker knows. ai:end is not shown at
-all, nor is the id of a tool call."
-  (string-append "^<!-- ai:(?:end|(" (string-join (map (lambda (marker) (symbol->string (car marker))) ai-chat-markers) "|")
-                 ")(?: id=\"[^\"<>]*\")?((?: [a-z-]+=\"[^\"<>]*\")*)) -->\\s*$"))
+  "The regexp of the comments that a microagent page shows short: those ai-chat-define-marker knows. Of a tool only its name is
+shown and what went wrong with it, and nothing of ai:end and where an answer goes on after a tool."
+  (string-append "^<!-- ai:(?:end|assistant part=\"\\d+\"|(used )tool=\"([^\"<>]*)\"[^<>]*|(result)(?:( )outcome=\"([^\"<>]*)\")?[^<>]*|"
+                 "(" (ai-chat-marker-names) ")((?: [a-z-]+=\"[^\"<>]*\")*)) -->\\s*$"))
 
+(define (microagent--empty-line! end)
+  "Have an empty line below the turn that ends at END."
+  (let ((have (string-length (car (regexp-match (regexp "^\\n{0,2}") (buffer-substring end (min (point-max) (+ end 2))))))))
+    (when (< have 2) (replace-region end end (make-string (- 2 have) #\newline) #t))))
 (define (microagent-next-turn start end)
   "Leave an empty line below the answer that ends at END, and put point there unless you have moved it since you asked."
   (let* ((asked (marker-position (assq-ref (ai-chat-info) 'point))) (below (+ end 1))
          (here (= (point) asked))
          (windows (filter (lambda (window) (and (eq? (window-buffer window) (current-buffer)) (= (window-point window) asked))) (window-list))))
-    (unless (and (< end (point-max)) (or (= below (point-max)) (eqv? (char-after below) #\newline)))
-      (replace-region end end "\n" #t))
+    (microagent--empty-line! end)
     (when here (goto-char below))
     (for-each (lambda (window) (set-window-point! window below)) windows)))
 
@@ -93,14 +94,27 @@ all, nor is the id of a tool call."
   (setq-local post-command-hook '(microagent--moved #t))
   (microagent--read-comments (current-buffer)))
 
+;; Has this buffer turns between comments, as a page that was saved?
+(define (microagent--conversation?)
+  (and (derived-mode-p 'markdown-mode)
+       (any (lambda (mark) (memq (ai-chat--mark-name mark) '(user assistant))) (ai-chat--marks (point-min) (point-max) (lambda (at why) #f)))))
+
 (define-command (microagent #!optional new)
-  "Go to the end of the microagent page you used last, or to a new, empty one when there is none. With C-u always to a new one."
+  "Go to the end of the microagent page you used last, or to a new, empty one when there is none. In a file that holds such a
+conversation, make it a page and go on there. With a number before the key, as in 1 SPC g a, always go to a new page; where
+C-u does not scroll, C-u does the same."
   (interactive "P")
-  (let ((page (and (not new) (find (lambda (buffer) (with-current-buffer buffer (derived-mode-p 'microagent-mode))) (buffer-list)))))
-    (switch-to-buffer (or page (generate-new-buffer-name "*Microagent*")))
-    (unless page (microagent-mode))
-    (goto-char (point-max))
-    (when evil-state (evil-insert-state))))
+  (define (page? buffer) (with-current-buffer buffer (derived-mode-p 'microagent-mode)))
+  (cond (new (switch-to-buffer (generate-new-buffer-name "*Microagent*")) (microagent-mode))
+        ((page? (current-buffer)) #f)
+        ((microagent--conversation?) (microagent-mode))
+        ((find page? (buffer-list)) => switch-to-buffer)
+        (else (microagent #t)))
+  (let ((text (string-trim-right (buffer-string))))
+    (when (and (string-suffix? "<!-- ai:end -->" text) (not (buffer-read-only? (current-buffer))))
+      (microagent--empty-line! (+ (point-min) (string-length text)))))
+  (goto-char (point-max))
+  (when evil-state (evil-insert-state)))
 
 (when (bound? 'evil-insert-state-map)
   (evil-define-key '(normal visual) 'global "SPC g a" 'microagent))

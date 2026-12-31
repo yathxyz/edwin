@@ -49,8 +49,7 @@ then a comment in the text, the buffer, the topic, and last what counts everywhe
 
 `M-x microagent` (`SPC g a`) opens an empty Markdown page. Type and send. The answer is
 written below, and the cursor goes to an empty line under it for your next turn, unless you
-moved it meanwhile. The same command brings you back to the page. With `C-u`, or
-`1 SPC g a` in Normal state, it opens a new one.
+moved it meanwhile. The same command brings you back to the page. `1 SPC g a` opens a new one.
 
 Each turn stands between two comments:
 
@@ -64,14 +63,16 @@ Mara.
 ```
 
 A tool the model used stands there too, with what it gave. The page shows of a comment only
-a dimmed word such as `user`. With the cursor on it you see all of it and can change it.
+a dimmed word or two, such as `user` or `used count_words`. With the cursor on it you see all
+of it and can change it. A comment that Edwin does not know, such as `<!-- ai:scene -->`, is
+yours: it stays as you typed it.
 
 So the file is the whole conversation: save it, open it on another machine, and go on. There
-`M-x microagent-mode` shows it as a page again.
+`M-x microagent` in that file makes it a page again.
 
 The line at the top shows the provider and model, what the model does now, the preset, how
-many texts are sent along, how many tools it may use, and the tokens of the last answer and
-of the page since you opened it.
+many texts are sent along, how many tools it may use, and how many tokens the last request
+sent and received.
 
 A comment can also change how a turn is asked: `<!-- ai:user temperature="0.4" -->`, or
 `<!-- ai:preset name="story" -->` for all that follows. The [comments](ai-requests.md#comments)

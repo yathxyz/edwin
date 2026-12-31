@@ -68,7 +68,7 @@ test('a call runs once, and its record is history a person can edit', async () =
   await show('story.md', '<!-- ai:user preset="story" -->\nCheck\n<!-- ai:end -->');
   const n = ai.provider.requests.length, start = await lookups(), content = await send();
   assert.equal(ai.provider.requests.length, n + 2);
-  assert.match(content, /ai:assistant .*Looking up\..*ai:call .*abc.*lookup.*```json.*Mara.*ai:result .*outcome="ok".*blue dish.*ai:assistant .*A reply/s);
+  assert.match(content, /ai:assistant .*Looking up\..*ai:used tool="lookup" id="abc" -->.*```json.*Mara.*ai:result id="abc" -->.*blue dish.*ai:assistant part="2" .*A reply/s);
   assert.equal(await lookups(), start + 1);
   assert.equal(sent().messages.at(-1).role, 'tool');
   assert.equal(sent().messages.at(-1).content, 'blue dish');
@@ -152,9 +152,9 @@ test('a comment that cannot be used is text, with a warning, and never stops a S
     '<!-- ai:user use-tools="no" use-tools="no" -->\nInvalid\n<!-- ai:end -->',
     '<!-- ai:user temperature="4" -->\nInvalid\n<!-- ai:end -->',
     '<!-- ai:user preset="missing" -->\nInvalid\n<!-- ai:end -->',
-    '<!-- ai:call id="a" name="lookup" -->\n```json\n{}\n```\n<!-- ai:user -->\nTest\n<!-- ai:end -->',
+    '<!-- ai:used id="a" tool="lookup" -->\n```json\n{}\n```\n<!-- ai:user -->\nTest\n<!-- ai:end -->',
     '<!-- ai:result id="a" -->\n```json\n{}\n```\n<!-- ai:user -->\nTest\n<!-- ai:end -->',
-    '<!-- ai:usr -->\nTest',
+    '<!-- ai:user preset=story -->\nTest',
   ];
   const n = ai.provider.requests.length;
   for (const [i, text] of inputs.entries()) {
@@ -265,8 +265,8 @@ test('two recorded calls with nested JSON preserve provider shape without execut
   const start = await lookups();
   await show('calls.md', [
     '<!-- ai:user -->', 'Check', '<!-- ai:end -->',
-    '<!-- ai:call id="a" name="lookup" -->', '```json', '{"name":"Mara","extra":[null,{},[]]}', '```',
-    '<!-- ai:call id="b" name="lookup" -->', '```json', '{}', '```',
+    '<!-- ai:used tool="lookup" id="a" -->', '```json', '{"name":"Mara","extra":[null,{},[]]}', '```',
+    '<!-- ai:used tool="lookup" id="b" -->', '```json', '{}', '```',
     '<!-- ai:result id="a" -->', '```json', '{"value":42}', '```',
     '<!-- ai:result id="b" -->', '```json', '"ok"', '```',
     '<!-- ai:user -->', 'Continue', '<!-- ai:end -->',

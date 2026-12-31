@@ -11,8 +11,9 @@
   line and the menu stays; `s` sends.
 - `SPC g r` rewrites the selection. `M-x ai-review-rewrite` shows the change before it is made.
 - `M-x microagent` (`SPC g a`) opens an empty Markdown page for a conversation. Edwin writes no headings in it. Turns and tool calls
-  stand between comments, so the file is the whole conversation, and the page shows of a comment only a dimmed word. A line at the top
-  says the model, what it does now, the preset, what is sent along and the tokens.
+  stand between comments, so the file is the whole conversation, and the page shows of a comment only a dimmed word. In such a file the
+  same command makes it a page again. A line at the top says the model, what it does now, the preset, what is sent along and the tokens
+  that the last request sent and received.
 - All of it is set in Scheme: a variable for each setting, presets, instructions by name, tools, hooks, commands of your own on
   `ai-chat-request`, comments of your own, and one list with all that the menu and the line at the top say.
   [The guide](ai-chat.md) has a piece of `init.scm` for each.

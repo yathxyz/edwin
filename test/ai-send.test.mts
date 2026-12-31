@@ -276,7 +276,7 @@ test('only an offered tool with fitting arguments runs; a failing one tells the 
   (await next).text('Oh').end();
   await r.until('stop');
   const results = r.events.filter(e => e.kind === 'tool-result');
-  assert.deepEqual(results.map(e => [e.id, e.outcome]), [['t1', 'denied'], ['t2', 'denied'], ['t3', 'denied'], ['t4', 'error']]);
+  assert.deepEqual(results.map(e => [e.id, e.outcome]), [['t1', 'error'], ['t2', 'error'], ['t3', 'error'], ['t4', 'error']]);
   assert.match(results[0].text, /no tool named keep/); assert.match(results[1].text, /do not match/); assert.match(results[3].text, /it broke/);
   assert.equal(await runs(), '()');
 });

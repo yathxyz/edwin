@@ -51,8 +51,8 @@
     (header microagent-preset "Preset: ~a")
     (header microagent-context "Context: ~a")
     (header microagent-tools "Tools: ~a")
-    (header microagent-answer-tokens "Answer: ~a tokens")
-    (header microagent-session-tokens "Session: ~a tokens"))
+    (header microagent-sent-tokens "Sent: ~a tokens")
+    (header microagent-received-tokens "Received: ~a tokens"))
   "What the menu of ai-chat and the line above a microagent page say, in the order they say it. The list is read each time they
 are drawn, so a change shows at once. ~a stands for a value.
  SHOW   in the menu, what stands beside the words: a setting of ai-chat-settings, a procedure (its name, or a lambda) that gives

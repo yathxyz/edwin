@@ -240,8 +240,8 @@ test('tools are written into the buffer when that is wished, and are read again'
   ai.frame("(begin (setq-local ai-chat-tools '(lookup)) (setq-local ai-chat-include-tool-results #t))");
   const x = await held('(ai-chat)');
   x.text('I look.').call('a', 'lookup', { name: 'Mara' }).end('tools'); await over();
-  assert.equal(ai.E.current.text, 'Look\n\nI look.\n\n<!-- ai:call id="a" name="lookup" -->\n```json\n{"name":"Mara"}\n```\n\n'
-    + '<!-- ai:result id="a" outcome="ok" -->\n```\nblue dish\n```\n\nA reply.');
+  assert.equal(ai.E.current.text, 'Look\n\nI look.\n\n<!-- ai:used tool="lookup" id="a" -->\n```json\n{"name":"Mara"}\n```\n\n'
+    + '<!-- ai:result id="a" -->\n```\nblue dish\n```\n\nA reply.');
   await send('(goto-char (point-max)) (insert "\\n\\nMore")');
   assert.deepEqual(sent().messages.map((m: Msg) => m.role), ['user', 'assistant', 'tool', 'assistant', 'user']);
   assert.equal(sent().messages[1].content, 'I look.');
@@ -259,7 +259,7 @@ test('the tools and models there are can be listed from a frame', async () => {
 
 test('a buffer knows what the model does, whom it asked last and what that took', async () => {
   await show('Ask');
-  assert.equal(write('(list (ai-chat-state) (ai-chat-info) (ai-chat-tokens))'), '(ready () (0 . 0))');
+  assert.equal(write('(list (ai-chat-state) (ai-chat-info))'), '(ready ())');
   ai.frame("(setq-local ai-chat-tools '(lookup))");
   const x = await held('(ai-chat)');
   assert.equal(write('(ai-chat-state)'), 'waiting');
@@ -268,7 +268,7 @@ test('a buffer knows what the model does, whom it asked last and what that took'
   assert.equal(write("(map (lambda (key) (assq-ref (ai-chat-info) key)) '(status backend model input-tokens output-tokens))"), '(done "Local" "local-model" 9 2)');
   assert.match(ai.frame("(assq-ref (ai-chat-info) 'recipient)"), /^http:\/\/127\.0\.0\.1:\d+\/openai/);
   await send('(goto-char (point-max)) (insert "\\n\\nMore")');
-  assert.equal(write('(ai-chat-tokens)'), '(18 . 4)');
+
   (await held('(begin (insert "\\n\\nFail") (ai-chat))')).answer(401); await over();
   assert.equal(write('(ai-chat-state)'), 'error');
 });

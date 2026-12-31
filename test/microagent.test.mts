@@ -76,22 +76,45 @@ test('typing and sending makes a page that reads as Markdown and is the whole co
   await keys(...'Hi', 'SPC', ...'there');
   await send();
   const one = '<!-- ai:user -->\nHi there\n<!-- ai:end -->\n<!-- ai:assistant -->\nAnswer 1.\n<!-- ai:end -->\n';
-  assert.equal(text(), one);
+  assert.equal(text(), one + '\n');
   assert.equal(ai.E.current.pt, one.length, 'point is on a fresh line');
-  assert.deepEqual(screen(), [' Local / local-model   Ready   Answer: 11 tokens   Session: 11 tokens',
+  assert.deepEqual(screen(), [' Local / local-model   Ready   Sent: 9 tokens   Received: 2 tokens',
     'user', 'Hi there', '', 'assistant', 'Answer 1.']);
   assert.equal(ai.E.echo, '', 'the bottom line does not say that it still asks');
   await keys(...'More');
   await send();
-  assert.equal(text(), one + '<!-- ai:user -->\nMore\n<!-- ai:end -->\n<!-- ai:assistant -->\nAnswer 2.\n<!-- ai:end -->\n');
+  assert.equal(text(), one + '<!-- ai:user -->\nMore\n<!-- ai:end -->\n<!-- ai:assistant -->\nAnswer 2.\n<!-- ai:end -->\n\n');
   assert.deepEqual(sent(), ['Hi there', 'Answer 1.', 'More']);
-  assert.deepEqual(header().slice(2), ['Answer: 11 tokens', 'Session: 22 tokens']);
   ai.frame('(goto-char 1)');
   assert.deepEqual(screen().slice(1, 4), ['<!-- ai:user -->', 'Hi there', '']);
   ai.frame('(forward-line 2)');
   assert.deepEqual(screen().slice(1, 4), ['user', 'Hi there', '<!-- ai:end -->']);
   await command('undo');
-  assert.equal(text(), one + 'More', 'one undo takes back the answer and all that came with it');
+  assert.equal(text(), one + 'More\n', 'one undo takes back the answer and all that came with it');
+});
+
+test('what you type at the end of the page is your next turn, however you get there', async () => {
+  for (const way of [['i'], ['A'], ['G', 'A'], ['G', 'o'], ['G', 'i'], ['g', 'g', 'G', 'A'], ['k', 'k', 'G', 'A']]) {
+    await page();
+    await keys(...'Hi');
+    await send();
+    await keys('ESC');
+    assert.equal(ai.frame('(buffer-substring (line-beginning-position) (line-end-position))'), '', 'the cursor is on the empty line');
+    assert.deepEqual(screen().slice(1), ['user', 'Hi', '', 'assistant', 'Answer 1.']);
+    await keys(...way, ...'More');
+    await send();
+    assert.deepEqual(sent(), ['Hi', 'Answer 1.', 'More'], way.join(' '));
+    assert.equal(ai.E.echo, '', 'no comment is in doubt');
+  }
+  // A page whose last empty line is gone.
+  await page();
+  await keys(...'Hi');
+  await send();
+  ai.frame('(delete-region (- (point-max) 2) (point-max))');
+  await keys('ESC', 'G', 'A', ...'More', 'RET', ...'please');
+  await send();
+  assert.deepEqual(sent(), ['Hi', 'Answer 1.', 'More\nplease']);
+  assert.ok(text().includes('<!-- ai:end -->\n<!-- ai:user -->\nMore\nplease\n<!-- ai:end -->\n'));
 });
 
 test('point stays where you put it while the answer comes, and moves in every window that you left alone', async () => {
@@ -107,7 +130,7 @@ test('point stays where you put it while the answer comes, and moves in every wi
     exchange!.text(' two').end();
     await ready();
     assert.equal(b.pt, 2);
-    assert.ok(text().endsWith('One two\n<!-- ai:end -->\n'), 'the empty line is there all the same');
+    assert.ok(text().endsWith('One two\n<!-- ai:end -->\n\n'), 'the empty line is there all the same');
 
     await command('microagent'); type('Again');
     await command('ai-chat');
@@ -116,8 +139,8 @@ test('point stays where you put it while the answer comes, and moves in every wi
     exchange!.end();
     await until(() => text() !== undefined && !ai.L.truthy(ai.frame(`(with-current-buffer ${JSON.stringify(b.name)} (memq (ai-chat-state) '(waiting writing tool)))`)), 'the end');
     const other = ai.Ed.windowList().find((w: Edwin) => w.buffer === b);
-    assert.equal(other.pt, b.text.length, 'also in a window that is not selected');
-    assert.ok(b.text.endsWith('<!-- ai:end -->\n'));
+    assert.equal(other.pt, b.text.length - 1, 'also in a window that is not selected');
+    assert.ok(b.text.endsWith('<!-- ai:end -->\n\n'));
     ai.frame('(delete-other-windows)');
     assert.deepEqual(ai.provider.requests.at(-1)!.body.messages.map((m: Msg) => m.content), ['Slow', 'One two', 'Again']);
   } finally { ai.provider.reply = reply; }
@@ -133,8 +156,8 @@ test('an answer that is stopped keeps what came, and the page goes on from there
     await command('ai-chat-abort');
     await ready();
   } finally { ai.provider.reply = reply; }
-  assert.equal(text(), '<!-- ai:user -->\nLong\n<!-- ai:end -->\n<!-- ai:assistant -->\nHalf\n<!-- ai:end -->\n');
-  assert.deepEqual([header()[1], ai.E.current.pt], ['Ready', text().length]);
+  assert.equal(text(), '<!-- ai:user -->\nLong\n<!-- ai:end -->\n<!-- ai:assistant -->\nHalf\n<!-- ai:end -->\n\n');
+  assert.deepEqual([header()[1], ai.E.current.pt], ['Ready', text().length - 1]);
   type('On');
   await send();
   assert.deepEqual(sent(), ['Long', 'Half', 'On']);
@@ -156,13 +179,22 @@ test('a tool leaves its call and its result on the page, and they are sent on', 
   type('Which dish?');
   await send();
   assert.deepEqual(screen().slice(1), ['user', 'Which dish?', '', 'assistant', 'Looking.', '',
-    'call name="lookup"', '```json', '{"name":"Mara"}', '```', '',
-    'result outcome="ok"', '```', 'blue dish', '```', '', 'assistant', 'Answer 1.']);
+    'used lookup', '```json', '{"name":"Mara"}', '```', '',
+    'result', '```', 'blue dish', '```', '', '', 'Answer 1.']);
   type('Sure?');
   ai.frame('(setq-local ai-chat-use-tools #f)');
-  assert.equal(header()[2], 'Answer: 22 tokens', 'the tokens of both rounds, and no tools now');
+  assert.deepEqual(header().slice(2), ['Sent: 18 tokens', 'Received: 4 tokens'], 'the tokens of both rounds, and no tools now');
   await send();
   assert.deepEqual(ai.provider.requests.at(-1)!.body.messages.map((m: Msg) => m.role), ['user', 'assistant', 'tool', 'assistant', 'user']);
+});
+
+test('a tool that there is not is not one that you refused', async () => {
+  await page();
+  ai.frame("(setq-local ai-chat-tools '(lookup))");
+  ai.provider.reply = x => { if (x.body.messages.at(-1).role === 'user') x.call('abc', 'look_up', {}).end('tools'); else x.text('Well.').end(); };
+  try { type('Which dish?'); await send(); } finally { ai.provider.reply = reply; }
+  assert.deepEqual(screen().slice(1), ['user', 'Which dish?', '', 'used look_up', '```json', '{}', '```', '',
+    'result error', '```', 'There is no tool named look_up', '```', '', 'assistant', 'Well.']);
 });
 
 test('a saved page is the same conversation in another file, and is shown the same in microagent-mode', async () => {
@@ -195,13 +227,18 @@ test('a saved page is the same conversation in another file, and is shown the sa
   await ai.Ed.visit('copy.md');
   await ai.Ed.whenIdle();
   assert.deepEqual([ai.E.current.mode, text()], ['markdown-mode', b.text]);
-  await command('microagent-mode');
-  assert.equal(text(), b.text);
-  await command('end-of-buffer');
+  const copy = ai.E.current;
+  await command('microagent');
+  assert.deepEqual([ai.E.current === copy, copy.mode, text()], [true, 'microagent-mode', b.text], 'the file you are in is the page');
   assert.deepEqual(screen().slice(1), ['user', 'Remember this', '', 'assistant', 'Answer 1.']);
   type('And now?');
   await send();
   assert.deepEqual(sent(), ['Remember this', 'Answer 1.', 'And now?']);
+  fs.writeFileSync(path.join(ai.dir.dirs.notes, 'prose.md'), 'No turns\n<!-- ai:note -->\nhere\n<!-- ai:end -->\n');
+  await ai.Ed.visit('prose.md');
+  await ai.Ed.whenIdle();
+  await command('microagent');
+  assert.equal(ai.E.current, copy, 'from other Markdown to the page used last');
 });
 
 test('auto-mode-alist in init.scm can open files in microagent-mode', async () => {
@@ -219,24 +256,29 @@ test('a separator of your own stands on lines of its own between the turns', asy
     type('Hi');
     await send();
     const one = `<!-- ai:user -->\nHi\n<!-- ai:end -->${between}<!-- ai:assistant -->\nAnswer 1.\n<!-- ai:end -->\n`;
-    assert.equal(text(), one);
+    assert.equal(text(), one + '\n');
     type('More');
     await send();
-    assert.equal(text(), one + `<!-- ai:user -->\nMore\n<!-- ai:end -->${between}<!-- ai:assistant -->\nAnswer 2.\n<!-- ai:end -->\n`);
+    assert.equal(text(), one + `<!-- ai:user -->\nMore\n<!-- ai:end -->${between}<!-- ai:assistant -->\nAnswer 2.\n<!-- ai:end -->\n\n`);
     assert.deepEqual(sent(), ['Hi', 'Answer 1.', 'More']);
   }
 });
 
-test('a comment that is unknown or broken is text that is shown, warned about and sent', async () => {
+test('a comment that means nothing to Edwin stays as you typed it, and a broken one is text with a warning', async () => {
   await page();
-  const wrong = '<!-- ai:shout -->\n<!-- ai:brief words=ten -->\nStill sent';
-  type(wrong);
-  assert.deepEqual(screen().slice(1), wrong.split('\n'));
+  const own = '<!-- ai:scene -->\nMara waits.\n<!-- two\nlines -->\n<!-- later -->\nGo on';
+  type(own);
   await send();
-  assert.deepEqual(sent(), [wrong]);
-  assert.match(ai.Ed.getBuffer('*Messages*').text, /Line 1: this comment is not one Edwin knows, so it counts as text\. Line 2: this comment is not one/);
-  assert.match(ai.E.echo, /Line 1: this comment is not one Edwin knows/, 'the bottom line still says so after the answer');
-  assert.deepEqual(screen().slice(1, 5), ['user', '\\<!-- ai:shout -->', '\\<!-- ai:brief words=ten -->', 'Still sent'], 'in a turn it is marked as text');
+  assert.deepEqual(sent(), [own]);
+  assert.equal(text().split('\n<!-- ai:end -->')[0], '<!-- ai:user -->\n' + own);
+  assert.equal(ai.E.echo, '');
+  const wrong = '<!-- ai:brief words=ten -->\n<!-- open\nStill sent';
+  type(wrong);
+  assert.deepEqual(screen().slice(-3), wrong.split('\n'));
+  await send();
+  assert.deepEqual(sent(), [own, 'Answer 1.', wrong]);
+  assert.match(ai.E.echo, /Line 12: this comment is not written as Edwin reads it, so it counts as text$/, 'the bottom line still says so after the answer');
+  assert.ok(text().includes('\n\\<!-- ai:brief words=ten -->\n\\<!-- open\nStill sent\n<!-- ai:end -->'), 'what could end or hold a turn is marked as text');
 });
 
 test('comments of your own from init.scm are shown short and mean what they say', async () => {

@@ -66,14 +66,14 @@ export function installAiTools(server: AiOwner, D: Define) {
   function preview(tool: Tool, args: JsonObject, effect: string | undefined) {
     const shown = safeDisplay(`Tool: ${tool.name} [${tool.tier}]\n${tool.description}\n${effect ? `\n${effect}\n` : ''}`
       + `\nArguments:\n${JSON.stringify(args, null, 2)}\n`);
-    if (byteLength(shown) > MAX_PREVIEW) throw new Denied('The call is too large to be read before it runs');
+    if (byteLength(shown) > MAX_PREVIEW) throw new Error('The call is too large to be read before it runs');
     return shown;
   }
   function* attempt(tool: Tool | undefined, call: { id: string; name: string; args: JsonObject }, request: ToolRequest): Gen<string> {
-    if (!tool) throw new Denied(`There is no tool named ${call.name}`);
+    if (!tool) throw new Error(`There is no tool named ${call.name}`);
     const { name } = tool;
     const valid = (args: Json): JsonObject => {
-      if (!isJsonObject(args) || !tool.valid(args)) throw new Denied('The arguments do not match the schema of the tool');
+      if (!isJsonObject(args) || !tool.valid(args)) throw new Error('The arguments do not match the schema of the tool');
       return args;
     };
     call.args = valid(call.args);

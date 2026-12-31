@@ -83,9 +83,9 @@ stands below the last one.
 
 | Comment | Meaning |
 | --- | --- |
-| `ai:user`, `ai:assistant` … `ai:end` | A turn. |
+| `ai:user`, `ai:assistant` … `ai:end` | A turn. `part="2"` is where an answer goes on after a tool. |
 | `ai:context` … `ai:end` | Text for the model beside your turn. |
-| `ai:call`, `ai:result` | A tool the model used and what it gave, each with a fenced text below. |
+| `ai:used`, `ai:result` | A tool the model used and what it gave, each with a fenced text below. |
 | `ai:preset name="…"` | A preset for the turns that follow. |
 | `ai:topic` | Below a heading: what stands above that heading and beside the way to the cursor is not sent. |
 | `ai:state` | What `save-state` keeps. |
@@ -108,8 +108,9 @@ Mara goes back for the key.
 
 From the last line the second ending is sent and the first is not.
 
-A comment that is not understood is shown whole and counts as text, and the bottom line says
-so when you send.
+A comment with another name is yours and is sent as you typed it, as text. One with a name from
+the table that is not written like this counts as text too, and the bottom line says so when
+you send.
 
 `ai-chat-define-marker` adds a comment. `:body` says what belongs to it: `end`, the lines up to
 `ai:end`; `fence`, the fenced text below; or nothing. `:read` gives what it means: `messages`,
@@ -137,8 +138,7 @@ a text, a list of texts, yours and the model's in turn, a list of messages, or `
 
 `(ai-chat-state)` is what the model does for this buffer: `ready`, `waiting`, `writing`, `tool` or
 `error`. `(ai-chat-info)` has the provider, model, tokens, error and place of the last answer,
-`(ai-chat-tokens)` the tokens of all of them, and `(ai-chat-conversation)` what would be sent
-from here.
+and `(ai-chat-conversation)` what would be sent from here.
 
 ## ai-send
 
