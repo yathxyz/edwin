@@ -606,14 +606,17 @@ function installReplicaText(b: SyncBuffer, text: string) {
 }
 /* Replace the differing middle as one remote change so markers track the installation. */
 function replaceText(b: EdBuffer, text: string) {
-  const old = b.rope.toString();
-  if (old === text) return;
+  const ops = textDifference(b.rope.toString(), text);
+  if (ops.length) Ed.applyOps(b, ops, 'remote', text);
+}
+function textDifference(old: string, text: string): EdOTOp[] {
+  if (old === text) return [];
   const n = Math.min(old.length, text.length);
   let pre = 0; while (pre < n && old.charCodeAt(pre) === text.charCodeAt(pre)) pre++;
   let suf = 0; while (suf < n - pre && old.charCodeAt(old.length - 1 - suf) === text.charCodeAt(text.length - 1 - suf)) suf++;
   if (OT.splitsPair(text, pre) || OT.splitsPair(old, pre)) pre--;
   if (OT.splitsPair(text, text.length - suf) || OT.splitsPair(old, old.length - suf)) suf--;
-  Ed.applyOps(b, [[pre, old.slice(pre, old.length - suf), text.slice(pre, text.length - suf)]], 'remote', text);
+  return [[pre, old.slice(pre, old.length - suf), text.slice(pre, text.length - suf)]];
 }
 function onOpened(msg: SyncOpenedMsg) {
   const b = bufOf(msg); if (!b) return;
@@ -1539,7 +1542,7 @@ function acceptFaces(b: SyncBuffer, wire: NonNullable<SyncMeta['textFaces']>, ve
 }
 function applyMeta(b: SyncBuffer, m: Partial<SyncMeta>, ver?: number) {
   const s = b.sync;
-  const meta: EdBufferMeta = b.meta || {};
+  const meta: EdBufferMeta = b.meta || {}, { mode } = meta;
   for (const k of ['file', 'mode', 'modified', 'readOnly', 'saved', 'diskChanged', 'eol', 'fileFormat', 'fileIdentity', 'locals'] as const) if (m[k] !== undefined) (meta as Record<string, unknown>)[k] = m[k];
   b.meta = meta;
   if (Array.isArray(m.textFaces) && Number.isSafeInteger(ver)) acceptFaces(b, m.textFaces, ver!);
@@ -1550,7 +1553,8 @@ function applyMeta(b: SyncBuffer, m: Partial<SyncMeta>, ver?: number) {
     if (at < b.sver) for (const h of b.hist) if (h.ver > at) for (const [pos, del, ins] of h.ops) for (const a of anchors) a.pos = OT.shiftMarker(a.pos, 'after', pos, del.length, ins.length);
     s.anchorsServer = anchors;
   }
-  if (m.mode && m.mode !== b.mode) { b.mode = m.mode; b.evilState = undefined; }
+  // Edwind says its mode with each save. A mode chosen here stays until that one is another.
+  if (m.mode && m.mode !== mode && m.mode !== b.mode) { b.mode = m.mode; b.evilState = undefined; }
   if (m.file) b.file = m.file;
   if (m.fileFormat !== undefined) installFileFormat(b, m.fileFormat);
   if (m.modified !== undefined) b.modified = !!m.modified || !!b.inflight || !!b.queue.length;
@@ -2378,6 +2382,40 @@ async function prepareSaveAs(buffer: EdBuffer, name: string, replace: boolean, f
   };
 }
 
+/* SOURCE, whose text SAVED was written to the file of the replica TARGET, goes on as the buffer of that file, with its mode, its
+   variables, its marks and its windows. TARGET gets the place of SOURCE: the file it visited here, or none. What was typed since
+   is an edit of the file. False, with nothing changed, if edwind does not have all edits of either. */
+function takeFile(source: EdBuffer, target: EdBuffer, saved: string): boolean {
+  const s = source as SyncBuffer, t = target as SyncBuffer, { id, file, name } = t, own = s.name.startsWith('*') ? s.name : name;
+  const was = s.shared ? { id: s.id, file: s.file, name: own === name ? s.name : basename(s.id) } : null;
+  const settled = (b: SyncBuffer) => sync.buffers.get(b.id) === b && !b.sync.opening && !b.sync.guarded && !b.inflight && !b.queue.length && b.sync.replicaVer === b.ver;
+  if (!settled(t) || was && !settled(s)) return false;
+  const text = s.rope.toString(), acknowledged = t.rope.toString();
+  const [theirs, ours] = OT.transform(OT.fromOps(textDifference(saved, acknowledged), saved.length), OT.fromOps(textDifference(saved, text), saved.length));
+  const both = OT.apply(text, OT.toOps(theirs, text)), typed = OT.toOps(ours, acknowledged);
+  for (const w of Ed.allWindows()) if (w.buffer === t) Ed.setWindowBuffer(s, w);
+  for (const b of [s, t]) { Ed.releaseExcerpt(b); globalThis.EdPool?.release(b); }
+  const place = (b: SyncBuffer) => ({ id: b.id, shared: b.shared, sver: b.sver, inflight: null, queue: [], hist: b.hist, presence: b.presence, meta: b.meta, sync: b.sync,
+    serverFaces: b.serverFaces, readOnly: b.readOnly, fileFormat: b.fileFormat, fileCodingVersion: undefined });
+  const taken = place(t);
+  Object.assign(t, place(s)); t.file = null;
+  if (!was) { sync.buffers.delete(id); retireReplica(t); }
+  Object.assign(s, taken, { disk: undefined, browserRevision: undefined, file, name: own });
+  sync.buffers.set(id, s);
+  s.sync.tree = sharedTree(); s.sync.g = undefined; // The steps of undo of TARGET lead to what the file was before.
+  if (was) {
+    Object.assign(t, { file: was.file, name: was.name });
+    sync.buffers.set(was.id, t);
+    installReplicaText(t, text);
+    t.pt = s.pt; t.modified = !!t.meta.modified;
+  }
+  installReplicaText(s, both);
+  s.modified = !!s.meta.modified || typed.length > 0;
+  if (typed.length) local(s, typed, null);
+  statusChanged();
+  return true;
+}
+
 function projectionSaveState(buffer: EdBuffer) {
   const b = buffer as SyncBuffer;
   if (!b.shared || !b.file || sync.state !== 'online' || sync.buffers.get(b.id) !== b ||
@@ -2960,7 +2998,7 @@ function importPending(list: (SyncPending | null)[]) {
 }
 
 Ed.sync = Object.assign(sync, { start, open, openInNewDirectory, visit, close: closeBuffer, shutdown: close, call, tell: send, waitForQueuedEdits,
-  save, prepareSaveAs, prepareProjectionSave, saveProjection, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
+  save, prepareSaveAs, takeFile, prepareProjectionSave, saveProjection, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
 Ed.bootFrame = bootFrame;
 Ed.bootServed = bootServed;
 })();

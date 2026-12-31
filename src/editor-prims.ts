@@ -2757,7 +2757,7 @@ async function prepareServerWrite(source: EdBuffer, name: string, origin: () => 
   const atOrigin = (check: () => void) => Ed.withCommandFrame(owner, check);
   const reply = await sync.call({ cmd: 'fs-stat', args: [{ path: name }], frame });
   if (reply.error) return Ed.userErrorInFrame(owner, reply.error.report, 'file-error');
-  const { id, entry } = reply.value as { id: string | null; entry: unknown };
+  const { id, entry } = reply.value as { id: string | null; entry: unknown }, openHere = !!id && sync.buffers.has(id);
   if (!id && entry) return Ed.userErrorInFrame(owner, `Cannot resolve a writable server file for ${name}`, 'file-error');
   atOrigin(origin);
   const target = id ? await sync.open(id, { create: true }) : await sync.openInNewDirectory(name);
@@ -2777,16 +2777,21 @@ async function prepareServerWrite(source: EdBuffer, name: string, origin: () => 
       atOrigin(check);
       if (!live() || browserFilePath(name, source) !== null || Ed.sync !== sync)
         return Ed.userErrorInFrame(owner, `${name}: server save target changed`, 'file-error');
-      const sourceVer = source.ver, dirty = source.dirtyGeneration;
-      const saved = await receipt.commit(replace ? region ?? source.text : undefined, newline);
+      const sourceVer = source.ver, dirty = source.dirtyGeneration, text = region ?? source.text;
+      const saved = await receipt.commit(replace ? text : undefined, newline);
       if (saved.error) return Ed.userErrorInFrame(owner, saved.error.report, 'file-error');
       if (visit && Ed.bufferLive(source) && !source.shared && !source.file && source.ver === sourceVer && source.dirtyGeneration === dirty) {
         Ed.markSaved(source);
         await globalThis.EdBrowserRecovery?.discard(source);
       }
+      /* The text he works on becomes the file. A display does not, nor a text without a file that others share. With other text in it
+         since, the file that was open here as well stays apart. */
+      const becomes = visit && replace && live() && Ed.bufferLive(source) && !source.readOnly && (!source.shared || !!source.meta?.file) &&
+        (!openHere || source.ver === sourceVer) && sync.takeFile(source, target, text);
+      if (becomes) turnOnModeOf(source, file);
       if (frame && !Ed.frameLive(frame)) return false;
       Ed.withCommandFrame(owner, () => {
-        if (live() && destination.current()) Ed.setWindowBuffer(target);
+        if (!becomes && live() && destination.current()) Ed.setWindowBuffer(target);
         Ed.message(`Wrote ${name} [Server]`);
       });
       return false;
@@ -3294,7 +3299,7 @@ function withSaveUndo<T>(b: EdBuffer, action: (checkpoint?: () => void) => T): T
   Ed.flushPendingUndo(b);
   let base = Ed.snap(b);
   const checkpoint = () => {
-    if (b.ver === base.ver || !Ed.bufferLive(b)) return;
+    if (b.ver === base.ver || b.shared || !Ed.bufferLive(b)) return;
     Ed.recordUndo(b, base, false);
     base = Ed.snap(b);
   };
@@ -3656,11 +3661,10 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
         } finally { if (E.current === b) E.current = previous; }
       });
       const finish = () => {
-        if (saveAs && given && destination !== null && b.file === destination && Ed.bufferLive(b)) {
+        if (saveAs && given && destination !== null && b.file === destination && !b.shared && Ed.bufferLive(b)) {
           const label = browser ? fileLabel(b.file) : given;
           if (!Ed.getBuffer(label) && !b.name.startsWith('*')) b.name = label;
-          const mode = Ed.modeFor(given);
-          if (mode !== 'fundamental-mode' && !Ed.modeChain(b.mode).includes(mode)) { b.mode = mode; turnOnVisitedMode(b); }
+          turnOnModeOf(b, given);
         }
         runAfterSave(b); return false;
       };
@@ -4523,6 +4527,11 @@ function turnOnVisitedMode(b: EdBuffer) {
   if (b.mode !== 'fundamental-mode') switchMajorMode(b, b.mode);
 }
 Ed.turnOnVisitedMode = turnOnVisitedMode;
+/* A buffer saved as FILE gets the mode that name asks for, unless its own is made from it. */
+function turnOnModeOf(b: EdBuffer, file: string) {
+  const mode = Ed.modeFor(file);
+  if (mode !== 'fundamental-mode' && !Ed.modeChain(b.mode).includes(mode)) { b.mode = mode; turnOnVisitedMode(b); }
+}
 D('%define-derived-mode', 'child parent name body', 'define-derived-mode: CHILD is a major mode built on PARENT (#f for none), shown as NAME; BODY is a thunk run when it is turned on.', ([c, p, nm, body]) => {
   const child = symName(c, 'define-derived-mode'), parent = p instanceof Sym && p.name !== 'nil' ? p.name : null;
   if (parent) Ed.modeParents.set(child, parent); else Ed.modeParents.delete(child);

@@ -29,6 +29,8 @@
 
 - `header-line-format` puts a line above the text of a window.
 - A file you open runs its major mode with its hooks, whatever the mode. A mode made from the one its name asks for stays when you save.
+- With a daemon too, a new buffer you save under a name stays the buffer you work in, with its mode, its settings and its marks.
+  Before, another buffer took its place.
 
 **Gone**
 

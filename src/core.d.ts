@@ -2503,6 +2503,7 @@ interface EdSyncApi {
   openInNewDirectory(name: string): Promise<EdBuffer>;
   prepareSaveAs(b: EdBuffer, name: string, replace: boolean, frame: EdFrame | null, check: () => void):
     Promise<{ path: string; exists: boolean; commit(text?: string, newline?: boolean): Promise<EdServerReply> }>;
+  takeFile(source: EdBuffer, target: EdBuffer, saved: string): boolean;
   prepareProjectionSave(b: EdBuffer): Promise<string>;
   saveProjection(b: EdBuffer, permit: string): Promise<void>;
   revert(b: EdBuffer | string, coding?: EdFileCoding): Promise<EdServerReply>;

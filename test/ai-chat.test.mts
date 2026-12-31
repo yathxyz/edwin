@@ -296,6 +296,24 @@ test('a plain buffer keeps edited assistant prose and literal marker examples in
   assert.match(await follow('*Example*', 'Quote', ''), /<!-- ai:user -->/);
 });
 
+test('a buffer saved under a name on the server keeps who said what, also while the answer comes', async () => {
+  const b = await show('*Draft*', 'First'), file = path.join(ai.dir.dirs.notes, 'draft.md');
+  let exchange: Exchange;
+  ai.provider.reply = x => { exchange = x; x.text('Half'); };
+  try {
+    ai.frame('(ai-chat)');
+    await until(() => b.text.includes('Half'), 'the first word');
+    ai.frame(`(write-file ${JSON.stringify(file)})`);
+    await until(() => b.shared, 'the file');
+    await ai.Ed.whenIdle();
+    exchange!.text(' and half.').end();
+    await over();
+  } finally { ai.provider.reply = reply; }
+  assert.deepEqual([ai.E.current === b, b.mode, b.text], [true, 'markdown-mode', 'First\n\nHalf and half.']);
+  await send('(goto-char (point-max)) (insert "\\n\\nNext")');
+  assert.deepEqual(sent().messages.map((m: Msg) => [m.role, m.content.trim()]), [['user', 'First'], ['assistant', 'Half and half.'], ['user', 'Next']]);
+});
+
 test('a plain selection overrides the history and excludes both sides of the region', async () => {
   await show('*Selection*', 'Before Chosen After');
   assert.equal(await send('(goto-char 8) (set-mark 14)'), 'Before Chosen\n\nA reply. After');

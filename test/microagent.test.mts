@@ -166,16 +166,27 @@ test('a tool leaves its call and its result on the page, and they are sent on', 
 });
 
 test('a saved page is the same conversation in another file, and is shown the same in microagent-mode', async () => {
-  const b = await page();
+  const b = await page(), buffers = ai.E.buffers.length;
   type('Remember this');
   await send();
-  const file = path.join(ai.dir.dirs.notes, 'talk.md');
-  ai.frame(`(write-file ${JSON.stringify('talk.md')})`);
-  await until(() => fs.existsSync(file), 'the file');
+  ai.frame('(setq-local ai-chat-temperature 0.25)');
+  const file = path.join(ai.dir.dirs.notes, 'talk.md'), before = screen();
+  ai.frame(`(write-file ${JSON.stringify(file)})`);
+  await until(() => b.shared && !b.modified, 'the file');
   await ai.Ed.whenIdle();
   assert.equal(fs.readFileSync(file, 'utf8'), b.text);
-  assert.equal(b.mode, 'microagent-mode', 'saving as Markdown keeps the mode');
-  assert.equal(header()[0], 'Local / local-model');
+  assert.deepEqual([ai.E.current === b, b.file, b.mode, ai.E.buffers.length], [true, file, 'microagent-mode', buffers], 'saving changes only the file');
+  assert.deepEqual(screen(), before);
+  type('Still?');
+  await send();
+  assert.deepEqual(sent(), ['Remember this', 'Answer 1.', 'Still?']);
+  assert.deepEqual([ai.provider.requests.at(-1)!.body.model, ai.provider.requests.at(-1)!.body.temperature], ['local-model', 0.25]);
+  await command('undo');
+  await command('undo');
+  ai.frame('(ai-chat-set-setting! \'temperature #f \'buffer)');
+  await command('save-buffer');
+  await until(() => !b.modified, 'the second save');
+  assert.deepEqual([b.mode, fs.readFileSync(file, 'utf8')], ['microagent-mode', b.text]);
   ai.frame('(switch-to-buffer "*scratch*")');
   await command('microagent');
   assert.equal(ai.E.current, b);
