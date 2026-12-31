@@ -327,6 +327,29 @@ test('tools are written into the buffer when that is wished, and are read again'
   assert.deepEqual(sent().tools ?? [], []);
 });
 
+/* Do WHAT when edwind has read the files of a request and the request itself is not yet sent. */
+async function afterFiles(what: () => unknown, run: () => Promise<unknown>) {
+  const { call } = ai.sync;
+  ai.sync.call = async (message: Msg) => { const answer = await call.call(ai.sync, message); if (message.cmd === 'ai-files') await what(); return answer; };
+  try { await run(); } finally { ai.sync.call = call; }
+}
+
+test('who is asked is settled before the files are read, by whose rules they are, and stays so', async () => {
+  const file = path.join(ai.dir.dirs.notes, 'plan.txt'), own = (backend: string, model: string) => ai.owner(`(begin (set! ai-chat-backend ${backend}) (set! ai-chat-model ${model}) #t)`);
+  fs.writeFileSync(file, 'A plan');
+  try {
+    for (const [set, before, model] of [['#f', '#f', 'other-one'], ['#f', '"other-two"', 'other-two'], ['(setq-local ai-chat-backend "Other")', '"other-two"', 'other-one']]) {
+      await own('"Other"', before);
+      await show('Ask');
+      ai.frame(`(begin (setq-local ai-chat-context (list ${q(file)})) ${set})`);
+      await afterFiles(() => own('"Local"', '#f'), () => send());
+      assert.equal(sent().model, model);
+      assert.match(turns()[0][1], /A plan/);
+      assert.equal(write("(map (lambda (key) (assq-ref (ai-chat-info) key)) '(backend model))"), `("Other" "${model}")`);
+    }
+  } finally { await own('"Local"', '#f'); }
+});
+
 test('the buffer tools reach the buffers there were when you sent, not one that takes a name of theirs', async () => {
   fs.writeFileSync(path.join(ai.dir.dirs.notes, 'facts.txt'), 'A fact');
   ai.Ed.getBufferCreate('*lent*').text = 'Lent';

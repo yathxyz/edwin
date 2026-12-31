@@ -316,13 +316,16 @@ Ed.ai = { onEvent, tellOwner,
     modelsStale = true;
   } };
 
-D('%ai-read-files', 'BACKEND FILES PROCEDURE', 'Read FILES for BACKEND, #f for the default one, on the editor owner and by its rules for files. Call PROCEDURE with an alist from names to texts and #f, or with #f and why one cannot be read.', ([backend, files, procedure]: SchemeValue[]) => {
+D('%ai-read-files', 'BACKEND MODEL FILES PROCEDURE', 'Read FILES for BACKEND, #f for the default one, on the editor owner and by its rules for files. Call PROCEDURE with #f, an alist from names to texts, and one of the backend and model that this settled; or with why one cannot be read.', ([backend, model, files, procedure]: SchemeValue[]) => {
   const names = L.arr(files).map(str), frame = E.frame;
-  const tell = (texts: unknown, problem: string | false) => {
-    const run = () => L.apply(L.toFn(procedure), [texts ? listOf(names.map((name, i) => L.cons(name, (texts as string[])[i]))) : false, problem]);
+  const tell = (...answer: SchemeValue[]) => {
+    const run = () => L.apply(L.toFn(procedure), answer);
     Ed.deferCommand(() => { Ed.runTimer(() => { if (frame && E.frames.includes(frame)) Ed.withFrame(frame, run); else run(); }); });
   };
-  askOwner('ai-files', [backend, names]).then(texts => tell(texts, false), e => tell(null, Ed.errorText(e)));
+  askOwner('ai-files', [backend, model, names]).then(answer => {
+    const { texts, ...settled } = answer as { backend: string; model: string; texts: string[] };
+    tell(false, listOf(names.map((name, i) => L.cons(name, texts[i]))), listOf(Object.entries(settled).map(([key, value]) => L.cons(intern(key), value))));
+  }, e => tell(Ed.errorText(e), false, false));
   return false;
 });
 /* What ai-models gave last, and whether that may have changed since. */

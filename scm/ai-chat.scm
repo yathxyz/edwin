@@ -151,7 +151,8 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
          (files (filter string? context))
          (tools (if (setting 'use-tools) (or (setting 'tools) '()) '()))
          (buffers (if (null? tools) '() (ai-chat--tool-buffers context (setting 'tool-buffers)))))
-    (define (go! texts)
+    ;; SETTLED is who read the files, where there are any: nobody else is asked.
+    (define (go! texts settled)
       (let* ((extra (and (pair? context)
                          (ai-chat-context-string
                           (map (lambda (entry)
@@ -165,23 +166,24 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
                                                       (string-append (if (car system) (string-append (car system) "\n\n") "") extra)
                                                       (car system)))
                                     (cons 'resources buffers))
-                              (map (lambda (name) (assq name settings)) '(backend model temperature max-tokens effort stream confirm-tools)))
+                              (map (lambda (name) (or (assq name settled) (assq name settings)))
+                                   '(backend model temperature max-tokens effort stream confirm-tools)))
                       tools event!)))
         (ai-chat--note! answer 'ticket ticket)
         (ai-chat--answer-cancel! answer (lambda () (ai-cancel ticket)))))
     (ai-chat--note! answer 'status 'waiting)
     (set! ai-chat--latest answer)
-    (if (null? files) (go! '())
+    (if (null? files) (go! '() '())
         (let ((waiting? #t))
           (define (stop! reason text)
             (when waiting?
               (set! waiting? #f)
               (event! (list (cons 'kind 'stop) (cons 'reason reason) (cons 'message text)))))
           (ai-chat--answer-cancel! answer (lambda () (stop! 'cancelled #f)))
-          (%ai-read-files (setting 'backend) files
-                          (lambda (texts problem)
+          (%ai-read-files (setting 'backend) (setting 'model) files
+                          (lambda (problem texts settled)
                             (cond (problem (stop! 'error problem) (message "~a" problem))
-                                  (waiting? (with-current-buffer (ai-chat--answer-buffer answer) (go! texts))))))))
+                                  (waiting? (with-current-buffer (ai-chat--answer-buffer answer) (go! texts settled))))))))
     (set! ai-chat--running (cons answer ai-chat--running))))
 
 ;; The buffers that the tools of a request may use.

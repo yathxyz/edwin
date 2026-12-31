@@ -131,10 +131,15 @@ export function installAi(server: AiOwner, models: AiModels): void {
     return model ?? tier;
   }
 
+  /* Who is asked when a request names the backend NAME and MODEL, or leaves them out. */
+  function asked(name: unknown, model: SchemeValue): { backend: ChatBackend; model: string } {
+    const backend = chosen(name);
+    return { backend, model: modelOf(backend, model || (name ? false : Ed.defaultValue('ai-chat-model'))) };
+  }
+
   function send(client: AiClient, ticket: unknown, rawMessages: unknown, rawSettings: unknown, rawTools: unknown) {
     const settings = readSettings(rawSettings), messages = readMessages(rawMessages, settings.system);
-    const backend = chosen(settings.backend);
-    const model = modelOf(backend, settings.model ?? (settings.backend ? false : Ed.defaultValue('ai-chat-model')));
+    const { backend, model } = asked(settings.backend, settings.model ?? false);
     const specs = tools.specs(Array.isArray(rawTools) ? rawTools.map(String) : []);
     const req: ModelRequest = { model, tier: 'default', messages, tools: specs, effort: settings.effort,
       maxTokens: settings['max-tokens'], temperature: settings.temperature };
@@ -254,16 +259,16 @@ export function installAi(server: AiOwner, models: AiModels): void {
     return backend;
   };
   const usable = () => [...models.provider.chatBackends()].filter(b => models.provider.usable(b));
-  server.defineCommand('ai-files', (_client, [backend, names]) => {
+  server.defineCommand('ai-files', (_client, [name, named, names]) => {
     try {
-      const b = chosen(backend) as Backend;
-      return { value: (names as string[]).map(name => {
+      const { backend, model } = asked(name, named as SchemeValue), b = backend as Backend;
+      return { value: { backend: b.name, model, texts: (names as string[]).map(name => {
         const file = context.checkFile(b, server.files.resolve(name));
         let text: string | null = null;
         try { text = server.files.read(file, MAX_PROMPT_BYTES); } catch { /* unreadable, or not text */ }
         if (text === null) throw error(`${name} is not a text file that can be sent`);
         return text;
-      }) };
+      }) } };
     } catch (e) { return { error: server.conditionOf(e) }; }
   });
   server.defineCommand('ai-models', () => {
