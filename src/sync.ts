@@ -2605,11 +2605,16 @@ function setSharedFileCoding(b: EdBuffer, coding: EdFileCoding) {
   setFileCoding(b, coding).then(r => { Ed.message(r.error ? `${b.name}: ${r.error.report}` : `Save ${b.name} as ${coding}`); Ed.scheduleRender(); });
   return false;
 }
-/* POS is a place of the text here; edwind gets it once it has that text too. */
-async function anchorAdd(b: SyncBuffer, pos: number, label?: string | null, id?: string | null) {
-  const place = b.marker(pos, 'after'), bid = b.id;
-  await waitForQueuedEdits(b, true);
-  const args: unknown[] = [bid, place.pos]; place.release(); if (label !== undefined && label !== null) args.push(label); if (id !== undefined && id !== null) { if (args.length < 3) args.push(null); args.push(id); }
+/* In a buffer, POS is a place of the text here, and edwind gets it once it has that text too. With a buffer's id, as
+   Workbench asks, POS is a place of the text edwind has. */
+async function anchorAdd(buf: SyncBuffer | string, pos: number, label?: string | null, id?: string | null) {
+  let bid = buf as string, at: number | null = pos;
+  if (typeof buf !== 'string') {
+    const place = buf.marker(pos, 'after'); bid = buf.id;
+    await waitForQueuedEdits(buf, true);
+    at = place.pos; place.release();
+  }
+  const args: unknown[] = [bid, at]; if (label !== undefined && label !== null) args.push(label); if (id !== undefined && id !== null) { if (args.length < 3) args.push(null); args.push(id); }
   return call({ cmd: 'anchor-add', args, buf: bid, ctx: {} }).then(r => { if (r.error) throw Object.assign(new Error(r.error.report), r.error); return r.value && (r.value as { id?: unknown }).id !== undefined ? (r.value as { id?: unknown }).id : r.value; });
 }
 function anchorRemove(buf: SyncBuffer | string, id: string) { const bid = typeof buf === 'string' ? buf : buf.id; return call({ cmd: 'anchor-remove', args: [bid, id], buf: bid, ctx: {} }).then(r => { if (r.error) throw Object.assign(new Error(r.error.report), r.error); return r.value; }); }

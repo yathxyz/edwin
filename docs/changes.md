@@ -1,5 +1,9 @@
 # Edwin release highlights
 
+## 0.40.1
+
+- Workbench can set an anchor on a page again, by its button or by a pen stroke. 0.40.0 refused it.
+
 ## 0.40.0
 
 **Ask a model in any buffer**

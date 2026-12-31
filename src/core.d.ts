@@ -2512,7 +2512,7 @@ interface EdSyncApi {
   saveProjection(b: EdBuffer, permit: string): Promise<void>;
   revert(b: EdBuffer | string, coding?: EdFileCoding): Promise<EdServerReply>;
   setFileCoding(b: EdBuffer | string | undefined, coding: EdFileCoding): Promise<EdServerReply>;
-  anchorAdd(b: EdBuffer, pos: number, label?: string | null, id?: string): Promise<unknown>;
+  anchorAdd(buf: EdBuffer | string, pos: number, label?: string | null, id?: string): Promise<unknown>;
   anchorRemove(buf: EdBuffer | string, id: string): Promise<unknown>;
   refreshCandidates(...args: unknown[]): unknown;
   exportPending(): unknown;

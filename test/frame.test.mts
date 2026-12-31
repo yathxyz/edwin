@@ -2012,6 +2012,10 @@ test('R9.12 anchors arrive in meta, move with local and remote edits, and anchor
   assert.equal(myId, 'mine-1');
   await until(() => b.meta.anchors.length === 2, 'the second anchor');
   assert.equal(await sync.anchorRemove(id, 'mine-1'), true);
+  await until(() => b.meta.anchors.length === 1, 'the second anchor is gone');
+  assert.equal(await sync.anchorAdd(id, 2, 'by its id', 'mine-2'), 'mine-2');
+  await until(() => b.meta.anchors.some((a: any) => a.id === 'mine-2' && a.pos === 2), 'the anchor asked for with the buffer\'s id');
+  assert.equal(await sync.anchorRemove(id, 'mine-2'), true);
   await until(() => b.meta.anchors.length === 1, 'removed');
   c.close();
 });
