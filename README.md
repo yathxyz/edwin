@@ -78,18 +78,16 @@ reused when available; cold syntax that would exceed the viewport's context budg
 
 ## AI in native Edwin
 
-Use `M-x ai-login` to connect any chat provider in the bundled Pi SDK.
-In any buffer you can write in, type a prompt and press `C-c i`:
-[`ai-chat`](docs/ai-chat.md) writes the answer behind it. Type below it to go on, or
-select a passage to send just that. `SPC g l` chooses the model and more. Settings,
-presets, hooks and commands of your own are Scheme.
-[`M-x microagent`](docs/microagent.md) opens a Markdown page for a conversation.
+`M-x ai-login` signs in to any provider that Pi knows. In any buffer you can write in, type and
+press `C-c i`: the answer is written behind your text. Type below it to go on, or select a
+passage to send just that. `C-c a` chooses the model and more. `M-x microagent` opens a
+Markdown page for a conversation. Settings, presets, tools, hooks and commands of your own are
+Scheme in `init.scm`. [The guide](docs/ai-chat.md) shows all of it.
 
-Pi AI uses the editor owner's existing Pi credentials. Standalone Edwin runs
-the SDK in a private Node child. Attached frames use edwind. See
-[backend setup](docs/ai-backends.md) for local servers,
-[inline completion](docs/ai-completion.md), and [requests](docs/ai-requests.md)
-and [tools](docs/ai-tools.md) for use from Scheme.
+Edwin alone asks Pi in a private Node child, with the accounts of the `pi` command; a window of
+edwind asks through edwind. See [providers](docs/ai-backends.md),
+[settings and hooks](docs/ai-requests.md), [tools](docs/ai-tools.md) and
+[inline completion](docs/ai-completion.md).
 
 Standalone desktop Edwin installs modules by name: `M-x module-install RET edwin-example RET` or
 `edwin --module-install edwin-example`. Review the URL, version and SHA-256 before approving. Modules run
@@ -723,8 +721,9 @@ edit.sock client.
   so a page that hosts frames reads the list from the runtime it serves instead of keeping its own copy.
   `api` changes only when a page has to load the runtime differently.
 - **`ai-chat`** is Scheme in the frame: `scm/ai-chat-settings.scm`, `scm/ai-chat-conversation.scm` (what a buffer says),
-  `scm/ai-chat-menu.scm` (the menu) and `scm/ai-chat.scm` (requests, writing, commands), on `ai-send` (`src/ai.ts`), which the editor owner answers (`server/ai.mts`).
-  `scm/microagent.scm` is the Markdown page.
+  `scm/ai-chat-menu.scm` (the menu) and `scm/ai-chat.scm` (requests, writing, commands), on `ai-send` (`src/ai.ts`), which the editor
+  owner answers (`server/ai.mts`). `scm/microagent.scm` is the Markdown page. All that the menu and the line at the top of the page say
+  is the list in `scm/ai-chat-screen.scm`.
   The two editor owners share `server/pi-provider.mts` for Pi AI authentication
   and model streams. Pi owns the protocol and transport for its built-in accounts. No credentials enter Scheme.
 - **Image generations and safe mode** (`server/image.mts`): Edwin's image is the shipped Scheme (read-only, in the

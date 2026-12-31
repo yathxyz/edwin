@@ -20,6 +20,11 @@ let
     ../modules/notmuch/1.0.0/LICENSE
     ../tsconfig.json
     ../docs/changes.md
+    ../docs/ai-chat.md
+    ../docs/ai-requests.md
+    ../docs/ai-backends.md
+    ../docs/ai-tools.md
+    ../docs/ai-completion.md
     ../docs/samples/shared-widgets.md
   ]) (
     lib.fileset.unions [
@@ -940,7 +945,7 @@ lib.mapAttrs (name: check:
     touch $out
   '';
 
-  edit-agent = suite "agent" [ "ai-send.test.mts" "ai-init.test.mts" "ai-chat.test.mts" "ai-chat-settings.test.mts" "ai-chat-menu.test.mts" "microagent.test.mts" "pi-provider.test.mts" "pi-accounts.test.mts" ];
+  edit-agent = suite "agent" [ "ai-send.test.mts" "ai-init.test.mts" "ai-chat.test.mts" "ai-chat-settings.test.mts" "ai-chat-menu.test.mts" "microagent.test.mts" "ai-guide.test.mts" "ai-account.test.mts" "pi-provider.test.mts" "pi-accounts.test.mts" ];
   edit-ai-completion = suite "ai-completion" [ "ai-completion.test.mts" ];
 
   # edwin --daemon from the package (test/daemon.test.mts): a start returns once the socket answers, two starts at

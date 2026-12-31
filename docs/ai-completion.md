@@ -23,11 +23,11 @@ or cancel a running fill. Corfu still owns its usual keys, including `TAB`.
 Optional keys and typing-triggered completion:
 
 ```scheme
-(global-set-key "C-c a c" 'ai-inline-complete)
-(global-set-key "C-c a w" 'ai-inline-accept-word)
-(global-set-key "C-c a l" 'ai-inline-accept-line)
-(global-set-key "C-c a a" 'ai-inline-accept)
-(global-set-key "C-c a d" 'ai-inline-dismiss)
+(global-set-key "C-c f c" 'ai-inline-complete)
+(global-set-key "C-c f w" 'ai-inline-accept-word)
+(global-set-key "C-c f l" 'ai-inline-accept-line)
+(global-set-key "C-c f a" 'ai-inline-accept)
+(global-set-key "C-c f d" 'ai-inline-dismiss)
 ;; Uncomment to opt in. For one buffer, use setq-local there instead.
 ;; (set! ai-inline-automatic #t)
 ```

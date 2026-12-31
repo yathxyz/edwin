@@ -368,7 +368,6 @@ fn standalone_ai_answer_in_code_is_one_undo_step_and_point_stays() {
     assert_eq!(t.exit(), 0);
 }
 
-/// Everything about a request is said in init.scm: settings, presets, hooks and a command of one's own.
 /// The menu by its keys in an 80x24 terminal: a model, a value for one request and one for all, a line of init.scm, C-g in a
 /// question, Send, and the same menu on the Microagent page.
 #[test]
@@ -437,6 +436,7 @@ fn attached_ai_menu_shows_and_changes_what_is_sent() {
     up.finish();
 }
 
+/// Everything about a request is said in init.scm: settings, presets, hooks and a command of one's own.
 #[test]
 fn standalone_ai_init_file_says_how_to_ask() {
     let provider = Provider::start("standalone-ai-settings", false);

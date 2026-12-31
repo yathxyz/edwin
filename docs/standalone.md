@@ -138,7 +138,7 @@ Rollback and restart relaunch Edwin after you save or discard any modified
 buffers. Set `EDWIN_IMAGE_SAFE=1` to skip init and replay for recovery.
 
 Use `M-x ai-login` to connect a Pi provider, and `C-c a` to choose a model. Ask in any
-buffer with [`C-c i`](ai-chat.md), or open [`M-x microagent`](microagent.md) for a Markdown page.
+buffer with [`C-c i`](ai-chat.md), or open [`M-x microagent`](ai-chat.md#the-microagent-page) for a Markdown page.
 The native package starts a private Node helper for Pi AI, one per model
 round. Pi handles each built-in provider connection. Edwin owns request policy and the live buffer.
 

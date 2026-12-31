@@ -1,5 +1,43 @@
 # Edwin release highlights
 
+## Next
+
+**Ask a model in any buffer**
+
+- `C-c i` sends what you selected, or the text up to the cursor, and the answer is written behind it while it comes. It works in
+  `*scratch*`, in a file and in a buffer without one, without a project. The cursor stays where it is, one undo takes the answer back,
+  and what you type below goes on with the conversation. `SPC g k` stops it.
+- `C-c a` or `SPC g l` opens a menu with a key for each line: model, instructions, preset, what is sent along, tools. A key changes its
+  line and the menu stays; `s` sends.
+- `SPC g r` rewrites the selection. `M-x ai-review-rewrite` shows the change before it is made.
+- `M-x microagent` (`SPC g a`) opens an empty Markdown page for a conversation. Edwin writes no headings in it. Turns and tool calls
+  stand between comments, so the file is the whole conversation, and the page shows of a comment only a dimmed word. A line at the top
+  says the model, what it does now, the preset, what is sent along and the tokens.
+- All of it is set in Scheme: a variable for each setting, presets, instructions by name, tools, hooks, commands of your own on
+  `ai-chat-request`, comments of your own, and one list with all that the menu and the line at the top say.
+  [The guide](ai-chat.md) has a piece of `init.scm` for each.
+- `M-x ai-login` signs in to any provider that Pi knows. Edwin shares the accounts of the `pi` command and renews their tokens, and a key
+  in the environment works without an account. `ai-make-backend` adds a server of your own. Tools work with every provider.
+- When a request fails, the bottom line says why.
+
+**Keys that moved**
+
+- The keys for agents begin with `C-c A` now: `C-c A l`, `C-c A f`, `C-c A p` and `C-c A !`.
+- `SPC g j`, `SPC g l` and `SPC g a` belong to the new commands. `SPC g L` is free.
+
+**Any buffer**
+
+- `header-line-format` puts a line above the text of a window.
+- A file you open runs its major mode with its hooks, whatever the mode. A mode made from the one its name asks for stays when you save.
+
+**Gone**
+
+- gptel and all its commands. `ai-chat` does what it did.
+- Pi in Markdown notes: `pi`, `pi-send`, `pi-steer`, `pi-abort`, `pi-model`, `pi-forget`, `markdown-chat-send` and `markdown-chat-abort`.
+- The old sessions of `ai-chat`: `ai-chat-open`, `ai-chat-send`, `ai-chat-export`, `ai-chat-export-to-agent`, `ai-chat-import-pi`,
+  `ai-chat-close-session`, `ai-chat-use-local`, `ai-chat-use-external` and `ai-review-disclosure`.
+- Agents that ran in Edwin itself, `ai-agent`, and `model-usage`. `M-x agent-sessions` stays.
+
 ## 0.39.1
 
 **The name is second-brain**

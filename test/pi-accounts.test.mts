@@ -11,12 +11,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { EDWIN, EditClient, makeDir, startEdwind, stopEdwind } from './edit-client.mts';
 import type { Msg } from './edit-client.mts';
-import { askRaw } from './ai-fixture.mts';
+import { accountToken as token, askRaw } from './ai-fixture.mts';
 import { piStore } from '../server/pi-store.mts';
 import { piCatalog } from '../server/pi-catalog.mts';
 
 const codex = piCatalog['openai-codex'].groups[0];
-const token = (name: string) => 'e30.' + Buffer.from(JSON.stringify({ name, 'https://api.openai.com/auth': { chatgpt_account_id: 'fixture' } })).toString('base64url') + '.x';
 const expired = { type: 'oauth', access: token('old'), refresh: 'old-refresh-secret', expires: Date.now() - 1000 };
 const SECRETS = /refresh-secret|key-secret|e30\./;
 /* What a request ended with: its text, or why it failed. */
