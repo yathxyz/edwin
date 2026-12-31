@@ -2410,7 +2410,7 @@ async function prepareSaveAs(buffer: EdBuffer, name: string, replace: boolean, f
 
 /* SOURCE, whose text SAVED was written to the file of the replica TARGET, goes on as the buffer of that file, with its mode, its
    variables, its marks and its windows. TARGET gets the place of SOURCE: the file it visited here, or none. What was typed since
-   is an edit of the file. False, with nothing changed, if edwind does not have all edits of either. */
+   in a text that had no file is an edit of this one. False, with nothing changed, if edwind does not have all edits of either. */
 function takeFile(source: EdBuffer, target: EdBuffer, saved: string): boolean {
   const s = source as SyncBuffer, t = target as SyncBuffer, { id, file, name } = t, own = s.name.startsWith('*') ? s.name : name;
   const was = s.shared ? { id: s.id, file: s.file, name: own === name ? s.name : basename(s.id) } : null;

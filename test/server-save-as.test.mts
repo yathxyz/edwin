@@ -192,6 +192,26 @@ test('what is typed while a new file is saved on the server is an edit of that f
   assert.equal((await f.oracle.open('late.md')).text, 'later ' + replacement);
 });
 
+for (const when of ['before it is sent', 'while it is sent'] as const) test(`what is typed in a server file ${when} under another name is an edit of the old file alone`, async t => {
+  const f = await own(t), { source, author } = f, { Ed } = author, commit = Promise.withResolvers<() => void>(), held: (() => void)[] = [];
+  await f.as('one.md');
+  let hold = when === 'before it is sent';
+  author.wire.incoming = (msg, deliver) => { if (hold && msg.t === 'ack' && msg.buf === 'one.md') held.push(deliver); else deliver(); };
+  author.wire.outgoing = (msg, send) => { if (msg.t === 'save-as' && typeof msg.text === 'string') commit.resolve(send); else send(); };
+  if (hold) Ed.insertText(source, 'later ');
+  const saving = f.as('two.md'), send = await commit.promise;
+  if (!hold) { Ed.insertText(source, 'later '); await until(() => !source.inflight && !source.queue.length, 'the edit at edwind'); }
+  send(); await saving;
+  hold = false; for (const deliver of held) deliver();
+  const two = author.sync.buffers.get('two.md');
+  await until(() => !source.inflight && !source.queue.length && !two.inflight, 'the edits at edwind');
+  const written = when === 'before it is sent' ? 'later ' + replacement : replacement;
+  assert.equal(readFileSync(join(f.file, '../two.md'), 'utf8'), written);
+  assert.deepEqual([(await f.oracle.open('one.md')).text, (await f.oracle.open('two.md')).text], ['later ' + replacement, written]);
+  assert.deepEqual([source.name, source.text, source.modified], ['one.md', 'later ' + replacement, true]);
+  assert.deepEqual([two.text, two.modified, f.a.sel.buffer === two], [written, false, true]);
+});
+
 test('a server file saved under another name leaves its old name to the old file', async t => {
   const f = await own(t), { source, author } = f;
   await f.as('one.md');

@@ -2785,9 +2785,9 @@ async function prepareServerWrite(source: EdBuffer, name: string, origin: () => 
         await globalThis.EdBrowserRecovery?.discard(source);
       }
       /* The text he works on becomes the file. A display does not, nor a text without a file that others share. With other text in it
-         since, the file that was open here as well stays apart. */
+         since, a file that was open here as well stays apart, and so does the file it was: what was typed is an edit of that one. */
       const becomes = visit && replace && live() && Ed.bufferLive(source) && !source.readOnly && (!source.shared || !!source.meta?.file) &&
-        (!openHere || source.ver === sourceVer) && sync.takeFile(source, target, text);
+        (!openHere && !source.shared || source.ver === sourceVer) && sync.takeFile(source, target, text);
       if (becomes) turnOnModeOf(source, file);
       if (frame && !Ed.frameLive(frame)) return false;
       Ed.withCommandFrame(owner, () => {
