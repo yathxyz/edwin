@@ -7,7 +7,7 @@ import type { Backend } from './models.mts';
 import type { ToolDefinition, ToolRequest } from './ai-tools.mts';
 
 /* What the frame says of a buffer. ID is that of a buffer edwind shares. */
-type Said = { name: string; id: string | null; file: string | null; ver: number; text: string; start: number };
+type Said = { name: string; id: string | null; file: string | null; ver: number; text: string; start: number; line: number };
 type Gen<T> = Generator<SchemeValue, T, SchemeValue>;
 const READ_LIMIT = 30_000, CHANGE_LIMIT = 4096;
 
@@ -40,8 +40,8 @@ export function installAiEditorTools(server: AiOwner, make: (tool: ToolDefinitio
     make({ name, description, args, tier: 'write', *plan(args, request) {
       const { old, text } = edit(args), { name } = args;
       if (!(old + text) || old.length + text.length > CHANGE_LIMIT) throw error('Change between 1 and 4096 characters at a time');
-      const { ver, start } = yield* about(request, 'find', { name, old });
-      return { preview: Ed.aiRewriteDiff(String(name), old, text, start), *run(): Gen<string> {
+      const { ver, start, line } = yield* about(request, 'find', { name, old });
+      return { preview: Ed.aiRewriteDiff(String(name), old, text, line), *run(): Gen<string> {
         yield* request.frame('change', { name, ver, start, old, text });
         return `Replaced ${old.length} characters with ${text.length}.`;
       } };

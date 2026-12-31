@@ -96,8 +96,9 @@ test('each line has its key and the value that counts, and all of them are on a 
   await show('');
   await menu();
   await shows('Send', 'nothing yet: type or select some text');
-  assert.deepEqual(screen.slice(-21, -2), [
+  assert.deepEqual(screen.slice(-22, -2), [
     'Send     s  Send                      nothing yet: type or select some text',
+    '         y  Answer yes or no          nothing waits for you',
     '         k  Stop the answer           no answer is being written',
     'Model    m  Model                     Local / local-model',
     '         i  Sign in to a provider',
@@ -329,6 +330,82 @@ test('in Microagent', async () => {
   assert.deepEqual(turns(), [['user', 'Hello']]);
   assert.match(ai.E.current.text, /A reply\./);
   press('ESC'); await ai.Ed.whenIdle();
+});
+
+test('a tool that waits for your yes says so in the menu, at Send and above the page, and y answers it', async () => {
+  ai.frame(plain);
+  await ai.owner(`(ai-make-tool 'keep :description "Keep a line" :args '((line . string)) :tier 'write :run (lambda (line) (string-append "kept " line)))`);
+  ai.frame('(begin (microagent #t) (insert "Keep it") (setq-local ai-chat-tools (quote (keep))))');
+  await ai.Ed.whenIdle();
+  const above = () => screen.find(line => /Local \/ local-model/.test(line))?.trim().split(/ {3,}/)[1];
+  let arrived = ai.provider.next();
+  press('C-c i');
+  const x = await arrived;
+  arrived = ai.provider.next();
+  x.call('k', 'keep', { line: 'this' }).end('tools');
+  await gives(() => ai.E.echo, 'The model wants to use keep: C-c a, then y');
+  press('ESC');
+  await gives(above, 'Waiting for your yes: C-c a, then y');
+  press('C-c i');
+  await gives(() => ai.E.echo, 'The model waits for your yes here: C-c a, then y');
+  const page = ai.E.current;
+  await show('Elsewhere');
+  await menu('C-c a');
+  await shows('Answer yes or no', 'the model waits to use a tool');
+  await close();
+  ai.Ed.setWindowBuffer(page); ai.E.current = page; await ai.Ed.whenIdle();
+  await menu('C-c a');
+  await shows('Answer yes or no', 'the model waits to use a tool');
+  await shows('Stop the answer', 'the model waits for your yes');
+  press('y'); await asks('Run this tool? (yes, no, or all for this whole request; C-v/M-v scroll) ');
+  press('yes RET');
+  const y = await arrived;
+  assert.equal(y.body.messages.at(-1).content, 'kept this');
+  y.text('Done.').end();
+  await gives(above, 'Ready');
+  await menu('C-c a');
+  await shows('Answer yes or no', 'nothing waits for you');
+  await close();
+});
+
+test('a rewrite says when it is ready, is shown in plain words, and leaves the lines around it alone', async () => {
+  ai.frame(plain);
+  ai.provider.reply = x => { x.text('Shorter.\n').end(); };
+  const b = await show('One long line.\nThe next line.\nLast.\n');
+  const rewrite = async (selection: string) => {
+    b.pt = 0; press(selection + ' SPC g r'); await asks('Rewrite how: '); press('shorter RET');
+    await gives(() => ai.E.echo, 'The new text is ready: C-c a, then y, in this buffer');
+    await menu('C-c a'); await shows('Answer yes or no', 'the new text is ready');
+    press('y'); await asks('Make this change? (y or n; C-v/M-v scroll) ');
+  };
+  try {
+    await rewrite('V');
+    assert.equal(ai.Ed.E.frame.preview.buffer.text, `${b.name}, line 1\n\nThis text:\n- One long line.\n\nbecomes:\n+ Shorter.\n`);
+    press('n RET'); await ai.Ed.whenIdle();
+    assert.equal(b.text, 'One long line.\nThe next line.\nLast.\n');
+    await rewrite('V j');
+    press('y RET'); await ai.Ed.whenIdle();
+    assert.equal(b.text, 'Shorter.\nLast.\n');
+    await menu('C-c a'); await shows('Answer yes or no', 'nothing waits for you'); await close();
+    assert.equal(ai.L.truthy(ai.frame('(evil-visual-kind)')), false);
+  } finally { ai.provider.reply = x => { x.text('A reply.').end(); }; }
+});
+
+test('what is set for this request is for what you send, not for a rewrite before it', async () => {
+  ai.frame(plain);
+  const b = await show('One two');
+  await menu();
+  press('='); await shows('Changes count for', 'this request');
+  press('t'); await asks('Temperature, from 0 to 2: '); press('0.9 RET'); await shows('Temperature', '0.9 (this request)');
+  await close();
+  b.pt = 0; press('v e SPC g r'); await asks('Rewrite how: '); press('shorter RET');
+  await gives(() => ai.E.echo, 'The new text is ready: C-c a, then y, in this buffer');
+  b.pt = b.text.length;
+  await menu();
+  await shows('Temperature', '0.9 (this request)');
+  await send();
+  assert.equal(sent().temperature, 0.9);
+  await menu(); await shows('Temperature', "the model's own"); await close();
 });
 
 test('where no model is chosen by itself the menu says that one can be', async () => {

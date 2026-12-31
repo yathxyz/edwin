@@ -1589,8 +1589,10 @@ interface EdState {
   /* the class an operator throws to stop (evil-core.ts) */
   OpDone?: new () => object;
   lastEx?: string | null;
-  /* complete.ts: the completion popup */
-  corfu?: { start: number; prefix: string; cands: EdCompletion[]; index: number; scroll: number; auto: boolean; wiki?: unknown } | null;
+  /* complete.ts: the completion popup. In prose Return begins a new line unless a row was chosen: the last word of a line
+     may be the beginning of another one. */
+  corfu?: { start: number; prefix: string; cands: EdCompletion[]; index: number; scroll: number; auto: boolean; wiki?: unknown;
+    prose?: boolean; chosen?: boolean } | null;
   /* editor-prims.ts: the board leader key */
   leaderKey?: string;
   /* stack.ts and others */
@@ -1932,7 +1934,7 @@ interface EdApi {
     disconnected(): void;
     signedIn(): void;
   };
-  aiRewriteDiff(name: string, old: string, proposed: string, offset: number): string;
+  aiRewriteDiff(name: string, old: string, proposed: string, line: number): string;
   aiRewritePreview(patch: string, name: string | undefined, review: boolean): { key(k: string): boolean; close(): void };
   /* the lexer's source, for the workers */
   LEX_SOURCE: string;

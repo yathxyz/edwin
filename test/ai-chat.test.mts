@@ -103,6 +103,13 @@ test('a selection is all that is sent of a buffer', async () => {
   assert.match(ai.E.current.text, /^Only this\.\n\nA reply\. Hidden\.\n/);
 });
 
+test('an answer to whole lines leaves the next line one', async () => {
+  const b = await show('lines.md', 'First line.\nSecond line.');
+  b.pt = 0; for (const key of ['V', 'C-c', 'i']) ai.Ed.feedKey(key);
+  await until(() => /A reply\./.test(b.text), 'the answer'); await over();
+  assert.match(b.text, /^First line\.\n+A reply\.\n\nSecond line\.$/);
+});
+
 test('Markdown topics use just the active heading path, its settings and text up to point', async () => {
   const lines = ['Before', '# Workshop', '<!-- ai:topic preset="line-edit" temperature="0.35" -->',
     'Shared direction', '## Discarded', 'Private scene', '## Alternative', 'Rewrite this', 'Later', '# Future'];

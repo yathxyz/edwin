@@ -212,7 +212,7 @@ function useBuffer(r: AiRequest, event: AiEvent): unknown {
   if (op === 'find') {
     const at = found ? b.rope.indexOf(found) : b.pt;
     if (at < 0 || found && b.rope.indexOf(found, at + 1) >= 0) return signal('user-error', 'The old text must occur exactly once');
-    return { ...about(b), start: at };
+    return { ...about(b), start: at, line: b.rope.lineOf(at) + 1 };
   }
   if (b.ver !== ver) return signal('user-error', 'The buffer changed after the change was shown');
   const current = E.current;
@@ -342,10 +342,11 @@ Ed.blockingEditorPrimitive('ai-tools', '', 'The tools a request can offer: a lis
 D('%ai-cancel-login', '', 'Cancel a sign-in that waits. #f when none does.', () => Ed.hooks.cancelPiLogin?.() ?? false);
 
 /* ---------- questions about tools ---------- */
-const waiting = (frame: EdFrame | null) => [...requests.values()].find(r => r.question && r.frame === frame);
+const waiting = (frame: EdFrame | null, ticket?: SchemeValue) =>
+  [...requests.values()].find(r => r.question && r.frame === frame && (L.absent(ticket) || r.ticket === Number(ticket)));
 function announce(frame: EdFrame | null) {
   const r = waiting(frame);
-  if (r && (!frame || E.frames.includes(frame))) Ed.withFrame(frame, () => Ed.message(`The model wants to use ${r.question!.name}: M-x ai-review-tool`));
+  if (r && (!frame || E.frames.includes(frame))) Ed.withFrame(frame, () => Ed.message(`The model wants to use ${r.question!.name}: C-c a, then y`));
   Ed.scheduleRender();
 }
 /* What is typed at PROMPT under TEXT, which C-v and M-v scroll. */
@@ -355,11 +356,13 @@ async function readReview(prompt: string, text: string, name?: string, cancel?: 
   finally { preview.close(); }
 }
 Ed.blockingEditorPrimitive('%ai-review', 'PROMPT TEXT', 'Show TEXT as a diff while PROMPT is answered. Return the answer in lower case.', ([prompt, text]) => readReview(str(prompt), str(text)));
-D('%ai-rewrite-diff', 'NAME OLD NEW POSITION', 'The change of OLD to NEW at POSITION of the buffer NAME, for %ai-review.', ([name, old, proposed, position]: SchemeValue[]) =>
-  Ed.aiRewriteDiff(str(name), str(old), str(proposed), L.S.int(position) - 1));
-L.CMD('ai-review-tool', '', '', 'Read what the model wants to do with a tool and answer yes, no, or all: yes to this and every further tool of the same request.', async () => {
-  const r = waiting(E.frame), question = r?.question;
-  if (!r || !question) return signal('user-error', 'No AI tool waits for an answer in this frame');
+D('%ai-rewrite-diff', 'NAME OLD NEW LINE', 'The change of OLD to NEW in LINE of the buffer NAME, for %ai-review.', ([name, old, proposed, line]: SchemeValue[]) =>
+  Ed.aiRewriteDiff(str(name), str(old), str(proposed), Number(line)));
+D('%ai-asks', '&optional TICKET', 'The ticket of a request of this frame, or just TICKET, when a tool of it waits for an answer, else #f.', ([ticket]: SchemeValue[]) =>
+  waiting(E.frame, ticket)?.ticket ?? false);
+Ed.blockingEditorPrimitive('%ai-review-tool', 'TICKET', 'Show what the model of TICKET wants to do with a tool and read the answer: yes, no, or all: yes to this and every further tool of the same request.', async ([ticket]) => {
+  const r = waiting(E.frame, ticket), question = r?.question;
+  if (!r || !question) return false;
   const answer = await readReview('Run this tool? (yes, no, or all for this whole request; C-v/M-v scroll) ', question.preview, '*AI Tool Review*', question.cancel);
   if (question.cancel.cancelled) return false;
   r.question = undefined;
@@ -369,13 +372,16 @@ L.CMD('ai-review-tool', '', '', 'Read what the model wants to do with a tool and
 });
 
 /* ---------- review ---------- */
-/* One contiguous, exact replacement. */
-Ed.aiRewriteDiff = (name, old, proposed, offset) => {
+/* One contiguous, exact replacement, in words. */
+Ed.aiRewriteDiff = (name, old, proposed, line) => {
   const visible = (s: string) => s.replace(/[\\\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,
     c => c === '\\' ? '\\\\' : `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
-  const lines = (prefix: string, text: string) => text ? prefix + visible(text).replace(/\n(?=[\s\S])/g, `\n${prefix}`)
-    + (text.endsWith('\n') ? '' : '\n\\ No newline at end of selection\n') : '';
-  return `--- Original: ${visible(name).replace(/\n/g, '\\n')}\n+++ Proposed\n@@ offset ${offset + 1} @@\n${lines('- ', old)}${lines('+ ', proposed)}`;
+  const lines = (prefix: string, text: string) => prefix + visible(text).replace(/\n(?=[\s\S])/g, `\n${prefix}`) + (text.endsWith('\n') ? '' : '\n');
+  const ends = Number(proposed.endsWith('\n')) - Number(old.endsWith('\n'));
+  return `${visible(name).replace(/\n/g, '\\n')}, line ${line}\n\n`
+    + (old ? `This text${proposed ? '' : ' goes away'}:\n${lines('- ', old)}` : '')
+    + (proposed ? `${old ? '\nbecomes' : 'This text is added'}:\n${lines('+ ', proposed)}` : '')
+    + (ends > 0 ? '\nA line end is added after it.\n' : ends < 0 ? '\nThe line end after it goes away.\n' : '');
 };
 Ed.aiRewritePreview = (patch, name, review) => {
   const buffer = new Ed.Buffer(name ?? '*AI Rewrite Preview*');

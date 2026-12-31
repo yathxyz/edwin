@@ -5,9 +5,11 @@
     (menu "Send" "s" "Send" ai-chat-menu-prompt ai-chat
           (selection . "the selected text") (topic . "the text of this topic up to point") (text . "the text up to point")
           (nothing . "nothing yet: type or select some text"))
+    (menu "Send" "y" "Answer yes or no" ai-chat-waiting ai-review
+          (tool . "the model waits to use a tool") (rewrite . "the new text is ready") (nothing . "nothing waits for you"))
     (menu "Send" "k" "Stop the answer" ai-chat-state ai-chat-abort
           (ready . "no answer is being written") (waiting . "the model has not answered yet") (writing . "the model is writing")
-          (tool . "the model is using a tool") (error . "the last request failed"))
+          (tool . "the model is using a tool") (asking . "the model waits for your yes") (error . "no answer is being written"))
     (menu "Model" "m" "Model" model model
           (unknown . "not known now") (none . "no account yet: i signs in") (not-chosen . "none chosen: m chooses one")
           (no-account . "no account for ~a: i signs in"))
@@ -47,7 +49,8 @@
     ;; The line above a microagent page, from left to right: (header SHOW WORDS) or (header SHOW (VALUE . WORDS) ...)
     (header microagent-model "~a")
     (header microagent-state (no-account . "No account for a model: M-x ai-login") (no-model . "No model chosen: C-c a, then m")
-            (ready . "Ready") (waiting . "Waiting for the model") (writing . "Writing") (tool . "Using a tool") (error . "Error"))
+            (ready . "Ready") (waiting . "Waiting for the model") (writing . "Writing") (tool . "Using a tool")
+            (asking . "Waiting for your yes: C-c a, then y") (error . "Error"))
     (header microagent-preset "Preset: ~a")
     (header microagent-context "Context: ~a")
     (header microagent-tools "Tools: ~a")

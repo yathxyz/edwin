@@ -44,8 +44,8 @@ test('one init.scm sets up the owner, the frame that is open and one that opens 
     assert.equal(x.path, '/own');
     assert.equal(x.body.model, 'own-model');
     x.call('a', 'count_words', { text: 'one two' }).call('b', 'count_words', { text: 'no' }).end('tools');
-    await until(() => /M-x ai-review-tool/.test(Ed.E.echo), 'the question');
-    Ed.feedKey('<cmd:ai-review-tool>');
+    await until(() => /C-c a, then y/.test(Ed.E.echo), 'the question');
+    Ed.feedKey('<cmd:ai-review>');
     await until(() => Ed.E.mini, 'the review');
     for (const key of ['y', 'e', 's', 'RET']) Ed.feedKey(key);
     const y = await next;

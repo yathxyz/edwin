@@ -80,7 +80,7 @@ test('the page boots with the files it fetches: no load error, and the AI comman
   assert.equal(E.current.name, '*scratch*');
   assert.equal(E.current.mode, 'markdown-mode');
   for (const f of ['markdown', 'babel', 'ai-chat', 'microagent']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
-  for (const c of ['microagent', 'ai-chat-menu', 'ai-chat', 'ai-chat-rewrite', 'ai-review-rewrite', 'ai-chat-add-context', 'ai-chat-set-topic', 'ai-chat-abort', 'ai-login'])
+  for (const c of ['microagent', 'ai-chat-menu', 'ai-chat', 'ai-chat-rewrite', 'ai-review', 'ai-chat-add-context', 'ai-chat-set-topic', 'ai-chat-abort', 'ai-login'])
     assert.ok(L.isCommand(L.intern(c)), c);
 });
 
@@ -149,7 +149,7 @@ test('SPC g r proposes a rewrite of the selection, which is applied only after i
     assert.match(JSON.stringify(lastSystem), /Change the user's text as they ask/);
     assert.equal(b.text, 'keep this\nold wording\nrest\n');
     await keys('ESC');
-    Ed.feedKey('<cmd:ai-review-rewrite>');
+    Ed.feedKey('<cmd:ai-review>');
     await until(() => E.mini, 'the review');
     await keys([...answer, 'RET'].join(' '));
     await Ed.whenIdle();
@@ -166,7 +166,7 @@ test('SPC g r proposes a rewrite of the selection, which is applied only after i
   await until(() => messages().slice(log).includes('The new text is ready'), 'the proposal');
   assert.deepEqual(lastModelMessages, rewriting('this', 'Longer'), 'the text selected before the prompt is sent');
   await keys('ESC');
-  Ed.feedKey('<cmd:ai-review-rewrite>');
+  Ed.feedKey('<cmd:ai-review>');
   await until(() => E.mini, 'the review of a text that only moved');
   const at = b.text.indexOf('this') + 1;
   await owner.form(`(with-current-buffer "rewrite-keys.txt" (delete-region ${at} (+ 1 ${at})) #t)`);
@@ -184,7 +184,7 @@ test('SPC g r proposes a rewrite of the selection, which is applied only after i
   await keys('X RET');
   await until(() => L.truthy(L.evalText('ai-chat--rewrite')), 'the proposal for scratch');
   await keys('ESC');
-  Ed.feedKey('<cmd:ai-review-rewrite>');
+  Ed.feedKey('<cmd:ai-review>');
   await until(() => E.mini, 'the review');
   await keys('y e s RET');
   await until(() => scratch.text === 'Hello words', 'the rewrite in scratch');
@@ -204,14 +204,14 @@ test('Microagent opens an empty Markdown buffer, and the menu sends what stands 
   for (const k of ['SPC', 'g', 'l']) Ed.feedKey(k);
   await until(() => E.prompt === 's sends, q closes', 'the menu');
   await keys('s');
-  await until(() => b.text === first, 'the answer after Send in the menu');
+  await until(() => b.text === first + '\n', 'the answer after Send in the menu');
   await replied();
   assert.match(messages(), /Asking anthropic \/ tier-default at /);
   assert.deepEqual(lastModelMessages, [{ role: 'user', content: '## Context\nMara\n\nTest' }], 'a heading he wrote is text');
   await keys('SPC g a');
   assert.equal(E.current, b);
   await keys('M o r e C-c RET');
-  await until(() => b.text === first + '<!-- ai:user -->\nMore\n<!-- ai:end -->\n<!-- ai:assistant -->\nHello\n<!-- ai:end -->\n', 'the second answer');
+  await until(() => b.text === first + '<!-- ai:user -->\nMore\n<!-- ai:end -->\n<!-- ai:assistant -->\nHello\n<!-- ai:end -->\n\n', 'the second answer');
   await replied();
   assert.deepEqual((lastModelMessages as any[]).map(m => m.role), ['user', 'assistant', 'user']);
   await keys('ESC');

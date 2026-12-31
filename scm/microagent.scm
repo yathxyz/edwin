@@ -7,17 +7,19 @@
 ;;;; The line above the text
 
 (define (microagent--asked settings)
-  (ai-chat-asked-model (append (if (memq (ai-chat-state) '(waiting writing tool)) (filter cdr (ai-chat-info)) '()) settings)
+  (ai-chat-asked-model (append (if (memq (ai-chat-state) '(waiting writing tool asking)) (filter cdr (ai-chat-info)) '()) settings)
                        (or (ai-known-models) '())))
 (define (microagent-model settings)
   "The provider and the model of the next turn, or of the answer that comes now."
   (let ((asked (microagent--asked settings))) (and (car asked) (ai-chat-model-label asked))))
 (define (microagent-state settings)
-  "What ai-chat-state gives, no-account when there is no model to ask, or no-model when none is chosen."
-  (let ((models (ai-known-models)))
+  "What ai-chat-state gives, also asking when a new text for this page waits for your yes; no-account when there is no model
+to ask, or no-model when none is chosen."
+  (let ((models (ai-known-models)) (state (ai-chat-state)))
     (cond ((null? models) 'no-account)
           ((and models (not (car (microagent--asked settings)))) 'no-model)
-          (else (ai-chat-state)))))
+          ((and (eq? state 'ready) (eq? (ai-chat-waiting) 'rewrite)) 'asking)
+          (else state))))
 (define (microagent-preset settings) (assq-ref settings 'preset))
 (define (microagent--count entries) (and (pair? entries) (length entries)))
 (define (microagent-context settings)
@@ -110,10 +112,11 @@ C-u does not scroll, C-u does the same."
         ((microagent--conversation?) (microagent-mode))
         ((find page? (buffer-list)) => switch-to-buffer)
         (else (microagent #t)))
-  (let ((text (string-trim-right (buffer-string))))
-    (when (and (string-suffix? "<!-- ai:end -->" text) (not (buffer-read-only? (current-buffer))))
-      (microagent--empty-line! (+ (point-min) (string-length text)))))
-  (goto-char (point-max))
+  (let* ((text (string-trim-right (buffer-string))) (end (+ (point-min) (string-length text))))
+    (cond ((and (string-suffix? "<!-- ai:end -->" text) (not (buffer-read-only? (current-buffer))))
+           (microagent--empty-line! end)
+           (goto-char (+ end 1)))
+          (else (goto-char (point-max)))))
   (when evil-state (evil-insert-state)))
 
 (when (bound? 'evil-insert-state-map)

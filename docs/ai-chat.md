@@ -20,7 +20,7 @@ See [providers](ai-backends.md) for more.
 | Send | `C-c i`, in Markdown also `C-c RET`, in Normal state `SPC g j` | `ai-chat` |
 | Choose how to ask, then send | `C-c a`, in Normal state `SPC g l` | `ai-chat-menu` |
 | Stop the answer | `SPC g k`, in Markdown also `C-c C-k` | `ai-chat-abort` |
-| Rewrite the selection | `SPC g r` | `ai-chat-rewrite`, then `ai-review-rewrite` |
+| Rewrite the selection | `SPC g r` | `ai-chat-rewrite` |
 | Send this buffer or the selection along with every request, or take it out again | | `ai-chat-add-context` |
 | Ask under this Markdown heading alone | | `ai-chat-set-topic` |
 
@@ -32,8 +32,8 @@ The cursor stays where it is. To go on, type below the answer and send again: th
 gets its own answers as its own. One undo takes a whole answer back, unless you typed while
 it came. When something fails, the bottom line says why.
 
-A rewrite changes nothing by itself: `M-x ai-review-rewrite` shows the old and the new text,
-and `yes` puts the new one in place.
+A rewrite changes nothing by itself: when the new text is there, `C-c a` and then `y` shows it
+below the old one, and `y` puts it in place.
 
 ## The menu
 
@@ -152,7 +152,7 @@ Something the model may ask Edwin to do:
 (set! ai-chat-tools '(count_words))
 ```
 
-Before a tool that writes or runs something Edwin asks: `M-x ai-review-tool` shows what it
+Before a tool that writes or runs something Edwin asks: `C-c a` and then `y` shows what it
 wants, and you answer `yes`, `no` or `all`. The tools that come with Edwin are in
 [tools](ai-tools.md).
 

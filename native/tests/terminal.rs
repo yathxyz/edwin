@@ -1555,7 +1555,7 @@ fn command_catalog_keeps_editor_commands_visible_in_standalone() {
     let d = workdir("commands-standalone");
     let standalone = catalog(&mut Pty::spawn(&d, &[], &[]), &d);
     for name in [
-        "find-file", "ai-chat", "ai-chat-rewrite", "ai-review-rewrite",
+        "find-file", "ai-chat", "ai-chat-rewrite", "ai-review",
         "microagent", "ai-chat-menu", "ai-chat-abort", "ai-chat-add-context", "ai-chat-set-topic", "second-brain-status",
         "notes-backlinks", "notes-grep", "notes-tasks", "notes-rebuild",
         "markdown-unlinked-mentions", "wiki-capf", "wiki-follow", "list-processes",

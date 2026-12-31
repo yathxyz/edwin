@@ -16,7 +16,8 @@ times (20).
 
 ## The question before a tool runs
 
-Before a write or execute tool runs, the bottom line says which one waits. `M-x ai-review-tool`
+Before a write or execute tool runs, the bottom line says which one waits, and the menu and the
+line above a microagent page say so until you answer. `C-c a` and then `y`, or `M-x ai-review`,
 shows the call, or the change to a buffer. `yes` runs it, `all` runs it and every further one
 of this request, and `no` tells the model so, which goes on. `ai-chat-confirm-tools` changes
 when Edwin asks.

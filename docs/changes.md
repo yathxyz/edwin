@@ -9,7 +9,7 @@
   and what you type below goes on with the conversation. `SPC g k` stops it.
 - `C-c a` or `SPC g l` opens a menu with a key for each line: model, instructions, preset, what is sent along, tools. A key changes its
   line and the menu stays; `s` sends.
-- `SPC g r` rewrites the selection. `M-x ai-review-rewrite` shows the change before it is made.
+- `SPC g r` rewrites the selection. `C-c a`, then `y`, shows the change before it is made.
 - `M-x microagent` (`SPC g a`) opens an empty Markdown page for a conversation. Edwin writes no headings in it. Turns and tool calls
   stand between comments, so the file is the whole conversation, and the page shows of a comment only a dimmed word. In such a file the
   same command makes it a page again. A line at the top says the model, what it does now, the preset, what is sent along and the tokens
@@ -21,6 +21,7 @@
   tokens, and a key in the environment works without an account. `ai-make-backend` adds a server of your own. Tools work with every
   provider. A provider has one name in the list, in the menu, in messages and in Scheme: `"ChatGPT"`, no longer `"pi-openai-codex"`.
 - When a request fails, the bottom line says why.
+- In Markdown, Return begins a new line while Edwin proposes a word. It takes the proposal only when you moved to it; `TAB` always does.
 
 **Keys that moved**
 

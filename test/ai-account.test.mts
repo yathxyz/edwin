@@ -52,9 +52,9 @@ test('send, watch it come, go on, answer a tool, save, open again and send', asy
   assert.deepEqual(said(second).slice(-3), [['user', 'Dear Mara,\nshorten this'], ['assistant', 'Dear Mara, all is well.'], ['user', 'Note it down.']]);
   asked = provider.next();
   second.call('a', 'note_down', { line: 'all is well' }).end('tools');
-  await until(() => /M-x ai-review-tool/.test(E.echo), 'the question before the tool runs');
+  await until(() => /C-c a, then y/.test(E.echo), 'the question before the tool runs');
   assert.equal(provider.requests.length, 2);
-  keys('<cmd:ai-review-tool>');
+  keys('<cmd:ai-review>');
   await until(() => E.mini, 'the review');
   type('yes\n');
   const told = await asked;

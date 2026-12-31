@@ -303,10 +303,11 @@ test('a review in a narrow frame shows invisible characters, pages to its last l
   try {
     ed.L.set('truncate-lines', true);
     const b = ed.E.current, point = b.pt = 0;
+    ed.eval("(define-command (read-tool-question) (interactive) (%ai-review-tool (%ai-asks))) (set-command-cooperative! 'read-tool-question)");
     for (const answer of ['no', 'y', 'yes']) {
       const ticket = ed.eval(`(ai-send '(((role . user) (text . "x"))) '() '() (lambda (event) #f))`);
       ed.Ed.ai.onEvent({ ticket, kind: 'ask', id: answer, name: 'keep', preview: text });
-      ed.Ed.deferCommand(() => ed.Ed.runCommand(ed.L.intern('ai-review-tool')));
+      ed.Ed.feedKey('<cmd:read-tool-question>');
       for (let i = 0; i < 1000 && !ed.E.mini; i++) await new Promise(resolve => setImmediate(resolve));
       assert.match(ed.E.mini?.prompt, /^Run this tool\? /);
       ed.Ed.render();

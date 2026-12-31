@@ -19,14 +19,19 @@
 (for-each (lambda (name) (put name 'permanent-local #t)) '(ai-chat--running ai-chat--latest))
 
 (define (ai-chat-state)
-  "What the model does for this buffer: ready, waiting, writing, tool (it uses one) or error (the last request failed)."
+  "What the model does for this buffer: ready, waiting, writing, tool (it uses one), asking (it waits for your yes before it
+does) or error (the last request failed)."
   (let ((status (assq-ref (ai-chat-info) 'status)))
-    (if (memq status '(waiting writing tool error)) status 'ready)))
+    (cond ((ai-chat--asks) 'asking) ((memq status '(waiting writing tool error)) status) (else 'ready))))
 (define (ai-chat-info)
   "What is known of the latest request from this buffer, as an alist: status (waiting, writing, tool, or how it ended: done,
-length, cancelled, error), backend, model, recipient, input-tokens, output-tokens, error (a text), and markers: point, where
-point was when you asked, and start and end around the answer written here. Empty before the first."
+length, cancelled, error), ticket (as ai-send gives it), backend, model, recipient, input-tokens, output-tokens, error (a
+text), and markers: point, where point was when you asked, and start and end around the answer written here. Empty before the
+first."
   (if ai-chat--latest (ai-chat-answer-info ai-chat--latest) '()))
+;; The ticket of the latest request from this buffer, when a tool of it waits for your yes.
+(define (ai-chat--asks)
+  (let ((ticket (assq-ref (ai-chat-info) 'ticket))) (and ticket (%ai-asks ticket))))
 
 (define (ai-chat-cancel answer)
   "End ANSWER, which ai-chat-request gave. #f when it was over."
@@ -80,13 +85,13 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
              (settings (ai-chat-effective-settings given (if prompt '((comment) (topic)) here)))
              (answer (ai-chat--answer (current-buffer)
                                       (map (lambda (key) (cons key #f))
-                                           '(status backend model recipient input-tokens output-tokens error point start end)) #f))
+                                           '(status ticket backend model recipient input-tokens output-tokens error point start end)) #f))
              (respond (if callback (ai-chat--caller answer callback (assq-ref settings 'stream))
                           (ai-chat--writer answer settings (ai-chat--place here prompt options)))))
         (ai-chat--note! answer 'point (copy-marker (point)))
         (ai-chat--send answer (ai-chat--last-turns turns (and (not prompt) (assq-ref settings 'num-messages))) settings respond
                        (if prompt '() (assq-ref here 'warnings)))
-        (set! ai-chat--next '())
+        (unless prompt (set! ai-chat--next '())) ; what the menu sets for one request is for what you send
         answer))))
 
 ;; The turns of CONVERSATION, if the last one is yours.
@@ -102,7 +107,7 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
   (when (buffer-read-only? (current-buffer)) (user-error "The answer cannot be written here: this buffer is read-only"))
   (define (markers from to) (cons (copy-marker from) (copy-marker to)))
   (let* ((selection (ai-chat--selected)) (turn (cons (assq-ref conversation 'start) (assq-ref conversation 'end)))
-         (over (and (assq-ref options 'in-place) (if prompt selection turn))))
+         (over (and (assq-ref options 'in-place) (if prompt (and selection (ai-chat--without-line-end selection)) turn))))
     (list (cons 'at (copy-marker (cond ((assq-ref options 'position)) (over (cdr over)) ((not prompt) (assq-ref conversation 'answer))
                                        (selection (cdr selection)) (else (point)))))
           (cons 'over (and over (markers (car over) (cdr over))))
@@ -161,6 +166,7 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
                                     (cons 'resources (if (null? tools) '() (ai-chat--tool-buffers context (setting 'tool-buffers)))))
                               (map (lambda (name) (assq name settings)) '(backend model temperature max-tokens effort stream confirm-tools)))
                       tools event!)))
+        (ai-chat--note! answer 'ticket ticket)
         (ai-chat--answer-cancel! answer (lambda () (ai-cancel ticket)))))
     (ai-chat--note! answer 'status 'waiting)
     (set! ai-chat--latest answer)
@@ -237,10 +243,11 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
              (set-marker end behind)
              (set-marker behind #f))
            (unless over
-             (write! (here) (if (or marked? comment?) (ai-chat--new-line separator (here)) separator) #f)
-             (write! (here) (ai-chat--by-mode (setting 'response-prefix)) #f)
-             (when (and (or marked? comment?) (< (here) (point-max)) (not (eqv? (char-after (here)) #\newline)))
-               (replace-region end end "\n\n" #t)))
+             (let* ((comment? (or marked? comment?)) (behind (if comment? "\n\n" (if (= (here) (md-bol (here))) separator ""))))
+               (write! (here) (if comment? (ai-chat--new-line separator (here)) separator) #f)
+               (write! (here) (ai-chat--by-mode (setting 'response-prefix)) #f)
+               ;; the next line of the text stays one
+               (unless (or (= (here) (point-max)) (eqv? (char-after (here)) #\newline)) (replace-region end end behind #t))))
            (ai-chat--note! answer 'start (copy-marker end))))
     (set! empty? #f)
     (set! open? #t))
@@ -288,7 +295,8 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
 ;;;; Commands
 
 (define (ai-chat--check-free)
-  (when (pair? ai-chat--running) (user-error "The model is still answering here. ai-chat-abort stops it")))
+  (cond ((ai-chat--asks) (user-error "The model waits for your yes here: C-c a, then y"))
+        ((pair? ai-chat--running) (user-error "The model is still answering here: C-c a, then k, stops it"))))
 
 (define-command (ai-chat #!optional menu)
   "Ask the model: send the region, or else what stands before point. The answer is written behind it while it comes, and your
@@ -310,14 +318,17 @@ next turn goes after that. ai-chat-abort stops it. With C-u choose first how to 
 ;; The new text for a part of this buffer: (TEXT START END OLD), with two markers.
 (defvar-local ai-chat--rewrite #f)
 
+;; REGION, START and END, without the line end behind its last line, which stays whatever the model writes.
+(define (ai-chat--without-line-end region)
+  (cons (car region) (+ (car region) (string-length (regexp-replace (regexp "\\n+$") (buffer-substring (car region) (cdr region)) "")))))
 (define (ai-chat--rewrite-region)
-  (let ((region (or (ai-chat--selected) (user-error "Select the text to rewrite"))))
+  (let ((region (ai-chat--without-line-end (or (ai-chat--selected) (user-error "Select the text to rewrite")))))
     (ai-chat--check-free)
     (when (buffer-read-only? (current-buffer)) (user-error "This buffer is read-only"))
     (list (copy-marker (car region)) (copy-marker (cdr region) #t) (buffer-substring (car region) (cdr region)))))
 
 (define-command (ai-chat-rewrite region instruction)
-  "Have the model write the region anew. You see the change with ai-review-rewrite before it is made."
+  "Have the model write the region anew. ai-review shows the change, and only yes makes it."
   ;; The text is taken before the question: another client may edit the buffer while it is open.
   (interactive (let ((region (ai-chat--rewrite-region)))
                  (list region (completing-read "Rewrite how: " '()))))
@@ -328,18 +339,26 @@ next turn goes after that. ai-chat-abort stops it. With C-u choose first how to 
                      ':callback
                      (lambda (response info)
                        (when (string? response)
-                         (let ((new (ai-chat-filter response settings)))
+                         (let ((new (regexp-replace (regexp "\\n+$") (ai-chat-filter response settings) "")))
                            (cond ((string-null? new) (message "The model gave an empty answer"))
                                  ((equal? new old) (message "The model gave the same text"))
                                  (else (set! ai-chat--rewrite (cons new region))
-                                       (message "The new text is ready: M-x ai-review-rewrite in this buffer")))))))
+                                       (message "The new text is ready: C-c a, then y, in this buffer")))))))
     (ai-chat--deselect)
     #f))
 
-(define-command (ai-review-rewrite)
-  "Show the change the model wrote for this buffer. Only yes makes it."
+(define (ai-chat-waiting)
+  "What waits for your yes, and ai-review shows: tool, the model wants to use one; rewrite, a new text for this buffer; or
+nothing."
+  (cond ((ai-chat--asks) 'tool) (ai-chat--rewrite 'rewrite) ((%ai-asks) 'tool) (else 'nothing)))
+(define-command (ai-review)
+  "Show what waits for your yes, what the model wants to do with a tool or the new text it wrote for this buffer, and ask."
   (interactive)
-  (unless ai-chat--rewrite (user-error "No new text from the model waits in this buffer"))
+  (case (ai-chat-waiting)
+    ((tool) (%ai-review-tool (or (ai-chat--asks) (%ai-asks))))
+    ((rewrite) (ai-chat--review-rewrite))
+    (else (user-error "Nothing waits for your yes here"))))
+(define (ai-chat--review-rewrite)
   (let* ((rewrite ai-chat--rewrite) (new (car rewrite)) (start (cadr rewrite)) (end (caddr rewrite)) (old (cadddr rewrite))
          (buffer (current-buffer)))
     (define (check)
@@ -347,11 +366,11 @@ next turn goes after that. ai-chat-abort stops it. With C-u choose first how to 
         (set! ai-chat--rewrite #f)
         (user-error "The text has changed since: ask for the rewrite again")))
     (check)
-    (let ((answer (%ai-review "Make this change? (yes or no; C-v/M-v scroll) "
-                              (%ai-rewrite-diff (buffer-name) old new (marker-position start)))))
+    (let ((answer (%ai-review "Make this change? (y or n; C-v/M-v scroll) "
+                              (%ai-rewrite-diff (buffer-name) old new (line-number-at-pos (marker-position start) #t)))))
       (with-current-buffer buffer
         (set! ai-chat--rewrite rewrite)
-        (when (equal? answer "yes")
+        (when (member answer '("y" "yes"))
           (check)
           (let ((from (marker-position start)))
             (replace-region from end new #t)
@@ -368,7 +387,7 @@ next turn goes after that. ai-chat-abort stops it. With C-u choose first how to 
   (set-default 'ai-chat-model #f)
   (message "Signed in. C-c i asks ~a" (ai-chat-model-label (cons name (assq-ref (ai-backend-info name) 'model)))))
 
-(for-each set-command-cooperative! '(ai-chat ai-login ai-chat-rewrite ai-review-rewrite))
+(for-each set-command-cooperative! '(ai-chat ai-login ai-chat-rewrite ai-review))
 
 ;;;; Kept in the file
 

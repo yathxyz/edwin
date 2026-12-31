@@ -621,6 +621,25 @@ test('wiki-copy-ref puts ((Name › Heading ¶N "quote")) on the kill ring and t
   assert.equal(ev('(markdown-page-name)'), 'Notes');
 });
 
+test('Return after a word that begins another one makes a new line, and takes a proposal only when you moved to it', async () => {
+  ev('(set! corfu-auto #t)');
+  try {
+    await page();
+    await ed.type('iTwo turnings');
+    await ed.keys('RET'); await ed.type('and one turn');
+    assert.equal(ed.E.corfu.cands[0].text, 'turnings', 'the popup is there');
+    await ed.keys('RET'); await ed.type('x');
+    assert.equal(ed.text(), 'Two turnings\nand one turn\nx');
+    await ed.type(' turn'); await ed.keys('TAB');
+    assert.equal(ed.text(), 'Two turnings\nand one turn\nx turnings');
+    await ed.type(' tur');
+    const second = ed.E.corfu.cands[1].text;
+    await ed.keys('C-n RET');
+    assert.equal(ed.text(), `Two turnings\nand one turn\nx turnings ${second}`);
+    await ed.keys('ESC');
+  } finally { ev('(set! corfu-auto #f)'); }
+});
+
 test('wiki-capf: candidates from wiki-candidates and the open pages after [[, closed with ]], also by itself while typing', async () => {
   ev('(set! wiki-candidates \'("Alpha" "Alps" "Beta"))');
   ev('(set! corfu-auto #t) (set! electric-pair-enabled #f)');

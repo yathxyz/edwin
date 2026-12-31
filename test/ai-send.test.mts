@@ -21,7 +21,7 @@ const echoes = (message: string) => until(() => ai.E.echo === message, `"${messa
 const messages = (): string => ai.Ed.getBuffer('*Messages*').text;
 /* Answer the question about a tool that waits in the frame. Gives what was shown. */
 async function review(answer: string, before?: (shown: string) => unknown) {
-  await until(() => { if (!ai.E.mini) ai.Ed.feedKey('<cmd:ai-review-tool>'); return ai.E.mini; }, 'the question');
+  await until(() => { if (!ai.E.mini) ai.Ed.feedKey('<cmd:ai-review>'); return ai.E.mini; }, 'the question');
   const shown: string = (ai.E.frame ?? ai.E.implicit).preview.buffer.text;
   await before?.(shown);
   for (const k of [...answer, 'RET']) ai.Ed.feedKey(k);
@@ -255,15 +255,15 @@ test('a question goes away when its request is cancelled, open or not', async ()
     const x = await arrived;
     x.call('k', 'keep', { line: 'x', times: 1 }).end('tools');
     await r.until('tool-call');
-    await until(() => messages().endsWith('M-x ai-review-tool\n') || /ai-review-tool\s*$/.test(messages()), 'the announcement');
-    if (open) { ai.Ed.feedKey('<cmd:ai-review-tool>'); await until(() => ai.E.mini, 'the question'); }
+    await until(() => messages().endsWith('C-c a, then y\n'), 'the announcement');
+    if (open) { ai.Ed.feedKey('<cmd:ai-review>'); await until(() => ai.E.mini, 'the question'); }
     ai.frame(`(ai-cancel ${r.ticket})`);
     assert.equal((await r.until('stop')).reason, 'cancelled');
     await until(() => !ai.E.mini, 'the prompt to close');
     await ai.Ed.whenIdle();
     const log = messages().length;
-    ai.Ed.feedKey('<cmd:ai-review-tool>'); await ai.Ed.whenIdle();
-    assert.match(messages().slice(log), /No AI tool waits/);
+    ai.Ed.feedKey('<cmd:ai-review>'); await ai.Ed.whenIdle();
+    assert.match(messages().slice(log), /Nothing waits for your yes here/);
   }
   assert.equal(await runs(), '()');
 });

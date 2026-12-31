@@ -344,17 +344,17 @@ fn standalone_ai_chat_asks_before_a_tool_runs() {
     t.ready().keys_until(" gl", b"s sends, q closes");
     t.keys_until("p", b"Preset: ");
     t.keys_until("editing\r", b"s sends, q closes");
-    t.keys("qA, change it").keys_until("\x03i", b"M-x ai-review-tool");
-    t.keys_until("\x1bxai-review-tool\r", b"Run this tool?");
+    t.keys("qA, change it").keys_until("\x03i", b"C-c a, then y");
+    t.keys_until("\x1bxai-review\r", b"Run this tool?");
     t.keys_until("no\r", b"Tool round completed.");
     assert!(result(2).contains("declined"), "{}", result(2));
     answered(&mut t);
 
     t.esc().keys_until(" ga", b"*Microagent*");
     t.wait_for(0, b"Preset: editing");
-    t.keys("Change the word").keys_until("\x03i", b"M-x ai-review-tool");
+    t.keys("Change the word").keys_until("\x03i", b"C-c a, then y");
     let review = t.out.len();
-    t.keys_until("\x1bxai-review-tool\r", b"Run this tool?");
+    t.keys_until("\x1bxai-review\r", b"Run this tool?");
     t.wait_for(review, b"- before-fixture");
     t.wait_for(review, b"+ after-fixture");
     t.keys_until("yes\r", b"Tool round completed.");
@@ -411,7 +411,7 @@ fn standalone_ai_rewrite_replaces_the_selection_only_after_review() {
         assert_eq!(turns[0], json!({ "role": "user", "content": "old wording" }));
         assert_eq!(turns[2], json!({ "role": "user", "content": "Much shorter" }));
         let review = t.out.len();
-        t.esc().keys_until("\x1bxai-review-rewrite\r", b"Make this change?");
+        t.esc().keys_until("\x1bxai-review\r", b"Make this change?");
         t.wait_for(review, b"- old wording");
         t.wait_for(review, b"+ chat-head-marker");
         t.keys(&format!("{answer}\r"));
@@ -726,9 +726,9 @@ fn standalone_ai_agent_reviews_scoped_edits_before_execution() {
     ];
     for (round, (prompt, approve)) in reviews.into_iter().enumerate() {
         t.keys_until("\x1bxtool-fixture\r", b"Tool fixture:");
-        t.keys_until(&format!("{prompt}\r"), b"M-x ai-review-tool");
+        t.keys_until(&format!("{prompt}\r"), b"C-c a, then y");
         let review = t.out.len();
-        t.keys_until("\x1bxai-review-tool\r", b"Run this tool?");
+        t.keys_until("\x1bxai-review\r", b"Run this tool?");
         t.wait_for(review, b"- before-fixture");
         t.wait_for(review, b"+ after-fixture");
         assert_eq!(read(&file), "before-fixture\n");
@@ -825,9 +825,9 @@ fn standalone_ai_tools_start_programs_as_an_agent() {
 
 fn review_brain(t: &mut Pty, provider: &Provider, prompt: &str) {
     t.keys_until("\x1bxmemory-fixture\r", b"Brain fixture:");
-    t.keys_until(&format!("{prompt}\r"), b"M-x ai-review-tool");
+    t.keys_until(&format!("{prompt}\r"), b"C-c a, then y");
     let from = t.out.len();
-    t.keys_until("\x1bxai-review-tool\r", b"Run this tool?");
+    t.keys_until("\x1bxai-review\r", b"Run this tool?");
     t.wait_for(from, b"Separate second-brain recipient:");
     t.wait_for(from, provider.origin.trim().as_bytes());
     t.wait_for(from, b"fixture-actor-original");

@@ -136,8 +136,8 @@ a text, a list of texts, yours and the model's in turn, a list of messages, or `
 | `:buffer`, `:position` | The buffer it belongs to, and where the answer is written there. |
 | `:in-place` | `#t` writes the answer over the selection or over your turn. |
 
-`(ai-chat-state)` is what the model does for this buffer: `ready`, `waiting`, `writing`, `tool` or
-`error`. `(ai-chat-info)` has the provider, model, tokens, error and place of the last answer,
+`(ai-chat-state)` is what the model does for this buffer: `ready`, `waiting`, `writing`, `tool`,
+`asking` (a tool waits for your yes) or `error`. `(ai-chat-info)` has the provider, model, tokens, error and place of the last answer,
 and `(ai-chat-conversation)` what would be sent from here.
 
 ## ai-send
