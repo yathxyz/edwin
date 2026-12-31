@@ -11,6 +11,7 @@
   writeShellScript,
   nodejs,
   python3,
+  openssl, # the certificate of the provider in the account test
   perl,
   tzdata,
   git,
@@ -266,6 +267,7 @@ rustPlatform.buildRustPackage {
       ../modules/index.json
       ../modules/example
       ../docs/changes.md
+      ../docs/ai-chat.md
     ]) (
       lib.fileset.unions [
         (lib.fileset.maybeMissing ../native/target)
@@ -320,6 +322,7 @@ rustPlatform.buildRustPackage {
     nodejs
     bash
     python3
+    openssl
     git
   ] ++ lib.optionals withGui [
     xvfb

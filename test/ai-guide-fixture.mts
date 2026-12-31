@@ -142,7 +142,7 @@ export const effects: Record<string, (r: Reader) => Promise<void>> = {
     r.type('ESC'); r.type('1'); r.type('SPC g a'); // a page of its own
     await r.shows(/^ .* \/ .* {3}Ready {3}/m);
     r.type('one two three');
-    await r.shows(/^ .* \/ .* {3}Ready.* {3}3 words$/m);
+    await r.shows(/^ .* \/ .* {3}Ready.* {3}13 characters$/m);
   },
   async 'A line in the menu'(r) {
     r.buffer('Rewrite this');

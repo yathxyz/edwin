@@ -120,6 +120,14 @@ fn chat_turns(request: &Value) -> Value {
     turns.into()
 }
 
+/// Wait until the answer in the current buffer is whole. fixture-state is in the init.scm of the fixture.
+fn answered(t: &mut Pty) {
+    let from = t.out.len();
+    while !contains(&t.out[from..], b"state ready") {
+        t.keys("\x1bxfixture-state\r").pump(100);
+    }
+}
+
 #[test]
 fn standalone_ai_chat_writes_the_reply_while_it_comes() {
     let provider = Provider::start("standalone-ai-chat", true);
@@ -228,6 +236,27 @@ esac
     assert_eq!(t.exit(), 0);
 }
 
+/// Through an HTTPS proxy, as the program that talks to Pi would reach ChatGPT from behind one.
+#[test]
+fn standalone_ai_renews_a_token_that_has_run_out() {
+    let provider = Provider::start_with("standalone-ai-account", &["--account"]);
+    provider.init("(set! ai-chat-backend \"pi-openai-codex\")\n");
+    let certificate = provider.home.join("account.pem");
+    let mut t = Pty::spawn(&provider.home, &["-nw"], &[("HTTPS_PROXY", provider.origin.trim()), ("NODE_USE_ENV_PROXY", "1"),
+        ("NODE_EXTRA_CA_CERTS", certificate.to_str().unwrap())]);
+    t.ready().keys("iAsk here").keys_until("\x03i", b"account-answer-marker");
+    answered(&mut t);
+    let account: Value = serde_json::from_str(&read(provider.home.join(".pi/agent/auth.json"))).unwrap();
+    assert_eq!(account["openai-codex"]["refresh"], "new-refresh");
+    let bearer = format!("Bearer {}", account["openai-codex"]["access"].as_str().unwrap());
+    let asked = json!({ "path": "/backend-api/codex/responses", "authorization": bearer });
+    assert_eq!(provider.requests(), [json!({ "path": "/oauth/token", "renewed": "old-refresh" }), asked.clone()]);
+    t.esc().keys("GoAgain\x03i");
+    assert_eq!(provider.wait_for_requests(&mut t, 3)[2..], [asked], "the new token serves the next turn too");
+    t.esc().keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+}
+
 #[test]
 fn standalone_ai_uses_a_key_from_the_environment() {
     let home = workdir("standalone-ai-env");
@@ -252,6 +281,7 @@ fn standalone_ai_scratch_needs_no_note_or_project() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(chat_turns(&requests[0]), json!([{ "role": "user", "content": "Ask here" }]));
+    answered(&mut t);
     t.esc().keys("GoAgain").keys_until("\x03i", b"second-answer-marker");
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
@@ -275,6 +305,7 @@ fn standalone_ai_microagent_sends_the_page_that_is_typed() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(chat_turns(&requests[0]), json!([{ "role": "user", "content": "## Context\nMara\nAsk here" }]));
+    answered(&mut t);
     // Point is on an empty line below the answer.
     t.keys("Again").keys_until("\x03i", b"second-answer-marker");
     let turns = json!([{ "role": "user", "content": "## Context\nMara\nAsk here" },
@@ -293,6 +324,54 @@ fn standalone_ai_microagent_sends_the_page_that_is_typed() {
     assert_eq!(requests.len(), 3);
     assert_eq!(chat_turns(&requests[2]).as_array().unwrap().len(), 5);
     assert_eq!(chat_turns(&requests[2])[4], json!({ "role": "user", "content": "Once more" }));
+    t.esc().keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+}
+
+/// A preset of init.scm, a no in an ordinary buffer and a yes on the page, which keeps the call for the next start.
+#[test]
+fn standalone_ai_chat_asks_before_a_tool_runs() {
+    let provider = Provider::start("standalone-ai-chat-tool", false);
+    provider.init("(ai-chat-make-preset 'editing :tools '(edit_buffer) :tool-buffers '(\"tool.txt\"))\n");
+    let mut t = provider.editor(&["-nw", "tool.txt"]);
+    let result = |number: usize| {
+        let requests = provider.requests();
+        assert_eq!(requests.len(), number);
+        let body = &requests[number - 1]["body"];
+        assert_eq!(body["tools"][0]["function"]["name"], "edit_buffer");
+        body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string()
+    };
+    t.ready().keys_until(" gl", b"s sends, q closes");
+    t.keys_until("p", b"Preset: ");
+    t.keys_until("editing\r", b"s sends, q closes");
+    t.keys("qA, change it").keys_until("\x03i", b"M-x ai-review-tool");
+    t.keys_until("\x1bxai-review-tool\r", b"Run this tool?");
+    t.keys_until("no\r", b"Tool round completed.");
+    assert!(result(2).contains("declined"), "{}", result(2));
+    answered(&mut t);
+
+    t.esc().keys_until(" ga", b"*Microagent*");
+    t.wait_for(0, b"Preset: editing");
+    t.keys("Change the word").keys_until("\x03i", b"M-x ai-review-tool");
+    let review = t.out.len();
+    t.keys_until("\x1bxai-review-tool\r", b"Run this tool?");
+    t.wait_for(review, b"- before-fixture");
+    t.wait_for(review, b"+ after-fixture");
+    t.keys_until("yes\r", b"Tool round completed.");
+    assert!(result(4).contains("Replaced 14 characters with 13"), "{}", result(4));
+    answered(&mut t);
+    t.esc().keys_until(":w page.md\r", b"Wrote page.md");
+    t.keys_until(":b tool.txt\r", b"after-fixture, change it");
+    t.keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+
+    let mut t = provider.editor(&["-nw", "page.md"]);
+    t.ready().keys_until("\x1bxmicroagent-mode\r", b"openai / fixture-chat");
+    t.keys("GoThanks").keys_until("\x03i", b"second-answer-marker");
+    let turns = chat_turns(&provider.requests()[4]);
+    let roles: Vec<_> = turns.as_array().unwrap().iter().map(|turn| turn["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "assistant", "user"]);
+    assert_eq!(turns[1]["tool_calls"][0]["function"]["name"], "edit_buffer");
     t.esc().keys(":qa!\r");
     assert_eq!(t.exit(), 0);
 }
@@ -405,7 +484,8 @@ fn standalone_ai_menu_shows_and_changes_what_is_sent() {
     t.keys("Page").esc().keys_until(" gl", b"s sends, q closes");
     t.keys_until("s", b"chat-tail-marker");
     assert_eq!(sent(2), (json!("fixture-large"), json!(0.5), json!("Page")));
-    t.esc().keys_until(" gl", b"s sends, q closes");
+    answered(&mut t);
+    t.esc().keys_until("\x03a", b"s sends, q closes");
     t.keys("q:qa!\r");
     assert_eq!(t.exit(), 0);
 }
@@ -432,6 +512,42 @@ fn attached_ai_menu_shows_and_changes_what_is_sent() {
     let requests = provider.requests();
     assert_eq!((requests.len(), &requests[0]["body"]["temperature"]), (1, &json!(0.5)));
     t.keys(":q!\r");
+    assert_eq!(t.exit(), 0);
+    up.finish();
+}
+
+/// A conversation in a terminal attached to edwind: it comes in parts, stops half way, goes on, and stands in the file.
+#[test]
+fn attached_ai_conversation_from_the_first_key_to_the_saved_page() {
+    if !have_node() {
+        return;
+    }
+    let provider = Provider::start_with("attached-ai-conversation", &["--no-key", "--gate-chat"]);
+    let up = EdwindUp::start_with_init(Some(&r#"
+(set! ai-chat-backend (ai-make-backend "Mine" 'openai-chat :url "@" :models '("fixture-chat")))
+(define-command (fixture-state) (message "state ~a" (ai-chat-state)))
+"#.replace("@", provider.origin.trim())));
+    let d = workdir("attached-ai-conversation-client");
+    let mut t = Pty::spawn_program(&d, &client(&d), &["--socket", &up.socket, "-nw", "ask.txt"], &[]);
+    t.ready().keys("iAsk here").keys_until("\x03i", b"chat-head-marker");
+    t.esc().keys_until(" gk", b"The answer was stopped");
+    assert!(!contains(&t.out, b"chat-tail-marker"));
+    t.wait_until("the end of the request at the provider", |_| provider.home.join("chat-closed-1").exists().then_some(()));
+
+    t.keys_until(" ga", b"*Microagent*");
+    std::fs::write(provider.home.join("chat-continue"), "").unwrap();
+    t.keys("Ask the page").keys_until("\x03i", b"chat-tail-marker");
+    answered(&mut t);
+    t.keys("Again").keys_until("\x03i", b"second-answer-marker");
+    answered(&mut t);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(chat_turns(&requests[2]), json!([{ "role": "user", "content": "Ask the page" },
+        { "role": "assistant", "content": "chat-head-marker chat-tail-marker" }, { "role": "user", "content": "Again" }]));
+    let page = d.join("page.md");
+    t.esc().keys_until(&format!(":w {}\r", page.display()), b"Wrote ");
+    assert!(read(&page).ends_with("<!-- ai:assistant -->\nchat-head-marker second-answer-marker\n<!-- ai:end -->\n"));
+    t.keys(":qa!\r");
     assert_eq!(t.exit(), 0);
     up.finish();
 }
@@ -480,6 +596,30 @@ fn standalone_ai_init_file_says_how_to_ask() {
     t.keys("iAsk").keys("\x1bxfixture-story\r").keys("\x1bxai-chat\r");
     t.wait_for(other, b"CHAT-TAIL-MARKER");
     assert_eq!(sent(3), (json!([{ "role": "system", "content": "Base. Story." }, { "role": "user", "content": "Ask" }]), json!(1), json!(50)));
+    t.esc().keys(":qa!\r");
+    assert_eq!(t.exit(), 0);
+}
+
+/// Every piece of init.scm in the guide at once. test/ai-guide.test.mts tries each of them in a frame of edwind.
+#[test]
+fn standalone_ai_takes_every_piece_of_the_guide() {
+    let provider = Provider::start_with("standalone-ai-guide", &["--no-key"]);
+    let guide = read(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/ai-chat.md"));
+    let pieces: Vec<_> = guide.split("```scheme\n").skip(1).map(|rest| rest.split("```").next().unwrap()).collect();
+    assert_eq!(pieces.len(), guide.matches("\n### ").count());
+    provider.init(&pieces.concat().replace("http://127.0.0.1:8080", provider.origin.trim()));
+    let mut t = provider.editor(&["-nw", "story.txt"]);
+    t.ready().keys("iAsk here").keys_until("\x03i", b"chat-tail-marker");
+    let body = |number: usize| provider.requests()[number - 1]["body"].clone();
+    assert_eq!(body(1)["model"], "small");
+    assert_eq!(body(1)["tools"][0]["function"]["name"], "count_words");
+    assert!(body(1)["messages"][0]["content"].as_str().unwrap().starts_with("You write with me."));
+    t.keys_until("\x03w", b"Word: ");
+    t.keys_until("gloaming\r", b"chat-tail-marker");
+    assert_eq!(body(2)["messages"], json!([{ "role": "system", "content": "Explain the word in one short sentence." },
+        { "role": "user", "content": "gloaming" }]));
+    t.esc().keys_until(" gl", b"Rewrite the selection");
+    t.keys_until("q ga", b"0 characters");
     t.esc().keys(":qa!\r");
     assert_eq!(t.exit(), 0);
 }

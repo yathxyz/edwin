@@ -201,10 +201,9 @@ All that the menu and this line say is one list, `ai-chat-screen`. A change show
 time they are drawn. A part of the line is a procedure and its text:
 
 ```scheme
-(define (page-words settings)
-  (length (string-split (string-trim (buffer-string)) " ")))
+(define (page-size settings) (buffer-size))
 (set! ai-chat-screen
-  (append ai-chat-screen '((header page-words "~a words"))))
+  (append ai-chat-screen '((header page-size "~a characters"))))
 ```
 
 ### A line in the menu
