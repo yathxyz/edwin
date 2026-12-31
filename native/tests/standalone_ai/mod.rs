@@ -311,6 +311,7 @@ fn standalone_ai_microagent_sends_the_page_that_is_typed() {
     let turns = json!([{ "role": "user", "content": "## Context\nMara\nAsk here" },
         { "role": "assistant", "content": "chat-head-marker chat-tail-marker" }, { "role": "user", "content": "Again" }]);
     assert_eq!(chat_turns(&provider.requests()[1]), turns);
+    answered(&mut t);
     t.esc().keys_until(":w talk.md\r", b"Wrote talk.md");
     t.keys(":qa!\r");
     assert_eq!(t.exit(), 0);
