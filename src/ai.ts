@@ -315,7 +315,11 @@ D('%ai-read-files', 'BACKEND FILES PROCEDURE', 'Read FILES for BACKEND, #f for t
   const names = L.arr(files).map(str), frame = E.frame;
   const tell = (texts: unknown, problem: string | false) => {
     const run = () => L.apply(L.toFn(procedure), [texts ? listOf(names.map((name, i) => L.cons(name, (texts as string[])[i]))) : false, problem]);
-    Ed.deferCommand(() => { Ed.runTimer(() => { if (frame && E.frames.includes(frame)) Ed.withFrame(frame, run); else run(); }); });
+    Ed.deferCommand(() => { Ed.runTimer(() => {
+      if (frame && E.frames.includes(frame)) return Ed.withFrame(frame, run);
+      if (frame) { texts = null; problem = 'The window closed before anything was sent'; }
+      run();
+    }); });
   };
   askOwner('ai-files', [backend, names]).then(texts => tell(texts, false), e => tell(null, Ed.errorText(e)));
   return false;

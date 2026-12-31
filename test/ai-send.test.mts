@@ -165,6 +165,47 @@ test('closing the frame or losing the connection cancels at the provider', { tim
   await until(() => ai.sync.state === 'online', 'the connection to come back');
 });
 
+/* A second window of the frame's process, selected, that shows the buffer NAME with TEXT. */
+function openWindow(name: string, text: string) {
+  const buffer = ai.Ed.getBufferCreate(name), main = ai.E.frame;
+  buffer.text = text;
+  const frame = ai.Ed.makeFrame(null, { buffer, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  ai.Ed.selectFrame(frame);
+  return { buffer, close() { ai.Ed.deleteFrame(frame); if (main) ai.Ed.selectFrame(main); } };
+}
+const working = async () => ((await ai.cli.call('thread-list')).value as Msg[]).filter(t => /^AI /.test(t.name)).length;
+
+test('a window that closes while files are read for it asks nothing, and its buffer is free again', async () => {
+  const file = path.join(ai.dir.dirs.notes, note('fact.txt', 'The dish is blue')), count = ai.provider.requests.length;
+  const window = openWindow('*asked*', 'Ask');
+  ai.frame(`(begin (goto-char (point-max)) (ai-chat-set-setting! 'context (list ${q(file)}) 'request) (ai-chat))`);
+  const state = () => ai.L.S.write(ai.frame('(with-current-buffer "*asked*" (ai-chat-state))'));
+  assert.equal(state(), 'waiting');
+  window.close();
+  await until(() => state() !== 'waiting' || ai.provider.requests.length > count, 'the end of the request');
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(ai.provider.requests.length, count);
+  assert.equal(window.buffer.text, 'Ask');
+  assert.equal(state(), 'error');
+});
+
+test('a window that closes with a question about a tool leaves nothing at work in edwind', async () => {
+  for (const open of [false, true]) {
+    const window = openWindow('*questioned*', ''), arrived = ai.provider.next(), r = ai.send(said('Keep'), "'()", "'(keep)");
+    (await arrived).call('k', 'keep', { line: 'x', times: 1 }).end('tools');
+    await r.until('tool-call');
+    await until(() => ai.L.truthy(ai.frame('(%ai-asks)')), 'the question');
+    if (open) { ai.Ed.feedKey('<cmd:ai-review>'); await until(() => ai.E.mini, 'the review'); }
+    assert.equal(await working(), 1);
+    window.close();
+    assert.equal((await r.until('stop')).reason, 'cancelled');
+    assert.equal(await working(), 0);
+    assert.equal(ai.frame('(%ai-asks)'), false);
+    await ai.Ed.whenIdle();
+  }
+  assert.equal(await runs(), '()');
+});
+
 test('two requests run at once in two buffers, and each buffer gets its own reply', async () => {
   const one = ai.Ed.getBufferCreate('*one*'), two = ai.Ed.getBufferCreate('*two*'), exchanges = [];
   for (const [b, text] of [[one, 'First'], [two, 'Second']]) {
