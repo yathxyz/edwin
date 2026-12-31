@@ -217,6 +217,26 @@ test('prefixes are per mode, stand around the turns and are not sent', async () 
   } finally { ai.frame('(begin (set! ai-chat-prompt-prefix "") (set! ai-chat-response-prefix ""))'); }
 });
 
+test('what a preset says of prefixes, answers and marks counts for the text that is read as well, whoever names it', async () => {
+  ai.frame(`(begin (define worked 0)
+    (ai-chat-make-preset 'mine :track-response #f :prompt-prefix (list ':function (lambda (old) (set! worked (+ worked 1)) "Q: ")) :response-prefix "A: "))`);
+  for (const [text, set] of [['Ask', "(ai-chat-request #f :preset 'mine)"], ['# One\n<!-- ai:topic preset="mine" -->\nAsk', '(ai-chat)'], ['<!-- ai:preset name="mine" -->\nAsk', '(ai-chat)']]) {
+    const b = await show(text, 'markdown-mode');
+    ai.frame(`(begin (set! worked 0) ${set})`); await over();
+    assert.equal(b.text, `${text}\n\nA: A reply.\n\nQ: `); assert.equal(write('worked'), '1');
+    ai.frame(`(begin (goto-char (point-max)) (insert "More") ${set})`); await over();
+    assert.deepEqual(turns().map((t: string[]) => [t[0], t[1].replace('# One\n', '')]), [['user', 'Ask\n\nA: A reply.\n\nQ: More']], text);
+  }
+  await show('<!-- ai:preset name="own-turns" -->\nAsk', 'markdown-mode');
+  ai.frame("(begin (ai-chat-make-preset 'own-turns :parents 'mine :track-response #t) (ai-chat))"); await over();
+  await send('(goto-char (point-max)) (insert "More")');
+  assert.deepEqual(turns(), [['user', 'Ask'], ['assistant', 'A reply.'], ['user', 'More']]);
+  ai.frame("(ai-chat-make-preset 'marks :mark-turns #t)");
+  const b = await show('Ask', 'markdown-mode');
+  ai.frame("(ai-chat-request #f :preset 'marks)"); await over();
+  assert.equal(b.text, '<!-- ai:user -->\nAsk\n<!-- ai:end -->\n<!-- ai:assistant -->\nA reply.\n<!-- ai:end -->');
+});
+
 test('hooks run before, during and after an answer, with its place', async () => {
   await show('Ask');
   ai.frame(`(begin (define log '()) (define (log! x) (set! log (append log (list x))))

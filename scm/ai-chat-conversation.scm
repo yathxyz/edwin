@@ -297,16 +297,28 @@ ATTRIBUTES is an alist of symbols and strings, TEXT a string. Without :read the 
                         (else (warn #f (string-append "A comment cannot set " (symbol->string name) " to \"" (ai-chat-write-value text) "\"")) #f))))
               attributes))
 
-(define (ai-chat-conversation #!optional given)
+(define (ai-chat-conversation #!optional given sent?)
   "What ai-chat would send from here, as an alist. GIVEN, an alist, has settings that count more than those of the buffer.
+SENT? is as for ai-chat-effective-settings.
+ settings  every setting of the request
  messages  the turns, as for ai-send
  comment   the settings that comments give this turn, and topic, those of the topic
  start     where your last turn begins, #f when there is none, and end, where it ends
  answer    where the answer goes
  marked?   the turns of this buffer stand between comments, and mark?, your last one does not yet
  warnings  what is wrong with comments, as texts"
-  (define (setting name) (cdr (or (assq name (or given '())) (cons name (ai-chat-setting name)))))
   (%ai-take-roles)
+  ;; What the comments say has to be known before the text can be read as they say.
+  (let* ((yours (ai-chat-effective-settings given '((comment) (topic)))) (page (ai-chat--read yours))
+         (settings (ai-chat-effective-settings given page sent?)))
+    (append (list (cons 'settings settings) (assq 'comment page) (assq 'topic page))
+            (if (every (lambda (name) (equal? (assq-ref yours name) (assq-ref settings name)))
+                       '(prompt-prefix response-prefix track-response mark-turns))
+                page
+                (ai-chat--read settings)))))
+;; What ai-chat-conversation gives but for the settings, with the text read as EFFECTIVE says.
+(define (ai-chat--read effective)
+  (define (setting name) (assq-ref effective name))
   (define before (string-trim (ai-chat--by-mode (setting 'prompt-prefix))))
   (define after (string-trim (ai-chat--by-mode (setting 'response-prefix))))
   (define warnings '())
@@ -407,8 +419,8 @@ from where its backend does, if that counts more. CONVERSATION is as for ai-chat
   "Every setting of a request from here as an alist: those of GIVEN count most, then those set for this request, by comments, for
 this buffer, by the topic, and for all buffers. CONVERSATION is what ai-chat-conversation gave, when it is known already. The
 procedures of a preset that a comment names run only when the request is SENT?."
-  (let ((conversation (or conversation (ai-chat-conversation given))))
-    (ai-chat--merge (map cdr (ai-chat--layers given conversation sent?)))))
+  (if conversation (ai-chat--merge (map cdr (ai-chat--layers given conversation sent?)))
+      (assq-ref (ai-chat-conversation given sent?) 'settings)))
 
 (define (ai-chat-asked-model settings models)
   "The provider and the model that SETTINGS ask, as a pair. MODELS, a list as ai-models gives it, says what they are where

@@ -66,7 +66,7 @@ for ai-chat-effective-settings."
           (else (ai-chat-menu--words value)))))
 
 (define (ai-chat-menu--draw columns)
-  (let* ((conversation (ai-chat-conversation)) (settings (ai-chat-effective-settings '() conversation))
+  (let* ((conversation (ai-chat-conversation)) (settings (assq-ref conversation 'settings))
          (entries (ai-chat-screen-rows 'menu)))
     (define (width column) (+ 2 (apply max (map (lambda (entry) (string-length (column entry))) entries))))
     (define widths (map width (list car cadr caddr)))
@@ -100,7 +100,7 @@ it. When it does not, because of a comment for example, give a text that says so
                 (for-each (lambda (entry) (ai-chat-unset-setting! (car entry) stronger)) (ai-chat--preset-settings (ai-chat--preset-line value)))))
             (case ai-chat-menu-scope ((request) '()) ((buffer) '(request)) (else '(request buffer))))
   (ai-chat-set-setting! name value ai-chat-menu-scope)
-  (let* ((conversation (ai-chat-conversation)) (now (assq-ref (ai-chat-effective-settings '() conversation) name)))
+  (let* ((conversation (ai-chat-conversation)) (now (assq-ref (assq-ref conversation 'settings) name)))
     (if (equal? now value) #f
         (ai-chat-menu--say 'kept (ai-chat-menu--words now) (ai-chat-menu--say (ai-chat-setting-source name conversation))))))
 
