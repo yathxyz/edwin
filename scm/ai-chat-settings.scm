@@ -88,6 +88,8 @@ or #f), string, (number LOW HIGH), (integer LOW), (choice VALUE ...), functions,
 (defvar-local ai-chat--next '())
 ;; What the preset of a scope replaced: rows (NAME NEW OLD), OLD a list of the value or #f.
 (defvar ai-chat-preset-undo '())
+;; The preset that the state comment named when the file was opened.
+(defvar-local ai-chat--saved-preset #f)
 
 (define (ai-chat--variable name) (symbol-append 'ai-chat- name))
 ;; A list of the value NAME has in SCOPE itself, or #f.
@@ -170,7 +172,8 @@ OPTIONS may give any setting of ai-chat-settings, and
  :description  one line for the menu
  :parents      a preset, or a list of them, whose settings come first
  :pre, :post   procedures run before and after ai-chat-apply-preset sets it
-A value (:append X) or (:prepend X) adds to the text or list that is set already, and (:function F) is what F makes of it."
+A value (:append X) or (:prepend X) adds to the text or list that is set already, and (:function F) is what F makes of it.
+When a comment names the preset, the procedures run as you send, and its :confirm-tools counts only where it asks more often."
   (let ((name (if (string? name) (string->symbol name) name)))
     (set! ai-chat-presets
           (append (remove (lambda (preset) (eq? (car preset) name)) ai-chat-presets)
@@ -185,24 +188,24 @@ A value (:append X) or (:prepend X) adds to the text or list that is set already
 (define (ai-chat--preset-run line key)
   (for-each (lambda (preset) (let ((run (assq-ref (cdr preset) key))) (when run (run)))) line))
 
-;; What VALUE of a preset makes of OLD, the value that NAME has.
-(define (ai-chat--preset-value name value old)
+;; What VALUE of a preset makes of OLD, the value that NAME has. Unless RUN? a procedure is not asked, and OLD stays.
+(define (ai-chat--preset-value name value old run?)
   (if (and (pair? value) (memq (car value) '(:append :prepend :function)))
       (let ((given (cadr value)))
         (case (car value)
           ((:append) (if (string? given) (string-append (ai-chat--text-of old) given) (append (or old '()) given)))
           ((:prepend) (if (string? given) (string-append given (ai-chat--text-of old)) (append given (or old '()))))
-          (else (given old))))
+          (else (if run? (given old) old))))
       value))
 (define (ai-chat--text-of value)
   (cond ((string? value) value) ((not value) "") (else (car (ai-chat--system-parts value)))))
 
-;; The settings of LINE as an alist, a later preset over an earlier one.
-(define (ai-chat--preset-settings line)
+;; The settings of LINE as an alist, a later preset over an earlier one. RUN? is as for ai-chat--preset-value.
+(define (ai-chat--preset-settings line #!optional run?)
   (fold (lambda (entry settings)
           (let* ((name (car entry)) (now (assq name settings)))
             (if (memq name '(description parents pre post)) settings
-                (cons (cons name (ai-chat--preset-value name (cdr entry) (if now (cdr now) (ai-chat-setting name))))
+                (cons (cons name (ai-chat--preset-value name (cdr entry) (if now (cdr now) (ai-chat-setting name)) run?))
                       (remove (lambda (e) (eq? (car e) name)) settings)))))
         '() (append-map cdr line)))
 
@@ -212,7 +215,7 @@ taken back first. What you set afterwards counts more."
   (let ((scope (or scope 'global)) (line (ai-chat--preset-line name)))
     (ai-chat-remove-preset scope)
     (ai-chat--preset-run line 'pre)
-    (let ((settings (ai-chat--preset-settings line)))
+    (let ((settings (ai-chat--preset-settings line #t)))
       (ai-chat--put! 'preset-undo (map (lambda (entry) (list (car entry) (cdr entry) (ai-chat--get (car entry) scope))) settings) scope)
       (for-each (lambda (entry) (ai-chat--put! (car entry) (cdr entry) scope)) settings)
       (ai-chat--put! 'preset name scope))
@@ -227,14 +230,26 @@ taken back first. What you set afterwards counts more."
                   (when (equal? (ai-chat--get name scope) (list new))
                     (if old (ai-chat--put! name (car old) scope) (ai-chat--drop! name scope)))))
               (or (and undo (car undo)) '()))
+    (when (eq? scope 'buffer) (set! ai-chat--saved-preset #f))
     (ai-chat--drop! 'preset-undo scope)
     (ai-chat--drop! 'preset scope)))
 
-;; SETTINGS of one request with those of the preset they name under them.
-(define (ai-chat--with-preset settings)
+;; SETTINGS of one request with those of the preset they name under them. Its procedures run only when the request is SENT?.
+(define (ai-chat--with-preset settings sent?)
   (let ((name (assq-ref settings 'preset)))
     (if (not name) settings
-        (append settings (ai-chat--preset-settings (ai-chat--preset-line name))))))
+        (let ((line (ai-chat--preset-line name)))
+          (when sent? (ai-chat--preset-run line 'pre))
+          (let ((all (append settings (ai-chat--preset-settings line sent?))))
+            (when sent? (ai-chat--preset-run line 'post))
+            all)))))
+;; SETTINGS of a document without a confirm-tools that asks no more often than LAYERS do without them.
+(define (ai-chat--no-looser settings layers)
+  (define (strictness layer) (length (or (memv (assq-ref layer 'confirm-tools) '(#t auto #f)) '())))
+  (if (and (assq 'confirm-tools settings)
+           (<= (strictness settings) (strictness (find (lambda (layer) (assq 'confirm-tools layer)) layers))))
+      (remove (lambda (entry) (eq? (car entry) 'confirm-tools)) settings)
+      settings))
 
 ;; Every setting of a request, as a new alist. LAYERS are alists, the strongest first. A model goes with the backend it was
 ;; set for: one from a weaker layer than the backend is left out.

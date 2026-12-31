@@ -34,6 +34,14 @@ async function open(name: string, text: string): Promise<Edwin> {
   await ai.Ed.whenIdle();
   return b;
 }
+/* A note opened as C-x C-f does. */
+async function visit(name: string, text: string): Promise<Edwin> {
+  fs.writeFileSync(path.join(ai.dir.dirs.notes, name), text);
+  await ai.Ed.visit(name);
+  await until(() => ai.E.current.id === name && ai.E.current.text === text, 'the opened file');
+  await ai.Ed.whenIdle();
+  return ai.E.current;
+}
 async function send(first = '') { ai.frame(`(begin ${first} (ai-chat))`); await over(); return ai.E.current.text as string; }
 /* Run SOURCE, and give the request it makes, which this test answers. */
 async function held(source: string): Promise<Exchange> { const next = ai.provider.next(); ai.frame(source); return next; }
@@ -101,6 +109,56 @@ test('presets build on others, add to what is set, and can be taken back', async
   await over();
   assert.deepEqual([turns()[0][1], sent().temperature], ['Be kind. Write prose.', 0.3]);
   assert.throws(() => ai.frame("(ai-chat-make-preset 'bad :colour 1)"), /there is no setting :colour/);
+});
+
+test('a preset that a document names never makes the question before a tool rarer', async () => {
+  ai.frame(`(begin (ai-chat-make-preset 'loose :confirm-tools #f :tools '(lookup) :temperature 0.3 :system "Loosely")
+    (ai-chat-make-preset 'strict :parents 'loose :confirm-tools #t) (ai-chat-make-preset 'worked-out :parents 'strict :confirm-tools '(:function not))
+    (define (counts name) (assq-ref (ai-chat-effective-settings) name)))`);
+  const documents = [(name: string) => `<!-- ai:user preset="${name}" -->\nAsk\n<!-- ai:end -->\n`, (name: string) => `<!-- ai:preset name="${name}" -->\nAsk\n`,
+    (name: string) => `# One\n<!-- ai:topic preset="${name}" -->\nAsk\n`, (name: string) => `Ask\n<!-- ai:state preset="${name}" -->\n`];
+  let file = 0;
+  const confirms = async (text: string, set = '#f') => {
+    await visit(`named-${++file}.md`, text); ai.E.current.pt = text.indexOf('Ask') + 3; ai.frame(set);
+    return write("(map counts '(confirm-tools tools temperature system))");
+  };
+  for (const document of documents) {
+    assert.equal(await confirms(document('loose')), '(auto (lookup) 0.3 "Loosely")', document(''));
+    assert.equal(await confirms(document('loose'), "(setq-local ai-chat-confirm-tools #t)"), '(#t (lookup) 0.3 "Loosely")', document(''));
+    assert.equal(await confirms(document('strict')), '(#t (lookup) 0.3 "Loosely")', document(''));
+    await confirms(document('worked-out'));
+    const x = await held('(begin (setq-local ai-chat-prompt-transform-functions (list (lambda (turns settings) (set! asks (assq-ref settings \'confirm-tools)) turns))) (define asks #f) (ai-chat))');
+    x.text('So.').end(); await over();
+    assert.equal(write('asks'), 'auto', document(''));
+    assert.deepEqual([sent().temperature, turns()[0][1]], [0.3, 'Loosely']);
+  }
+  assert.equal(await confirms('# One\n<!-- ai:topic preset="strict" -->\n<!-- ai:user preset="loose" -->\nAsk\n<!-- ai:end -->\n'), '(#t (lookup) 0.3 "Loosely")');
+  assert.equal(await confirms('Ask', "(ai-chat-apply-preset 'loose 'buffer)"), '(#f (lookup) 0.3 "Loosely")', 'one that the user chooses counts whole');
+});
+
+test('to open and to draw a document runs nothing of the preset it names, and to send does', async () => {
+  ai.frame(`(begin (define ran '()) (define (ran! what) (set! ran (append ran (list what))))
+    (ai-chat-make-preset 'busy :pre (lambda () (ran! 'pre)) :post (lambda () (ran! 'post)) :temperature 0.6
+                               :system (list ':function (lambda (old) (ran! 'function) "Worked out"))))`);
+  for (const text of ['<!-- ai:user preset="busy" -->\nAsk\n<!-- ai:end -->\n', '# One\n<!-- ai:topic preset="busy" -->\nAsk', 'Ask\n<!-- ai:state preset="busy" -->\n']) {
+    await visit(`busy-${text.length}.md`, text);
+    ai.E.current.pt = text.indexOf('Ask') + 3;
+    ai.frame('(begin (microagent--read-comments (current-buffer)) (microagent-header-line) (ai-chat-menu-prompt) (ai-chat-menu--draw 80) (ai-chat-effective-settings))');
+    assert.equal(write('ran'), '()', text);
+    assert.equal(write('(ai-chat-menu-preset (ai-chat-effective-settings) (ai-chat-conversation))'), '"busy"', text);
+    await send();
+    assert.deepEqual([write('ran'), sent().temperature, turns()[0][1]], ['(pre function post)', 0.6, 'Worked out'], text);
+    ai.frame("(set! ran '())");
+  }
+});
+
+test('the preset that a file was opened with is in it again when it is saved', async () => {
+  const text = 'Ask\n<!-- ai:state preset="loose" -->\n', b = await visit('again.md', text);
+  ai.frame('(begin (setq-local ai-chat-save-state #t) (ai-chat--save-state))');
+  assert.equal(b.text, text);
+  ai.frame("(begin (ai-chat-apply-preset 'base 'buffer) (ai-chat--save-state))");
+  assert.doesNotMatch(b.text, /preset|0\.3/);
+  assert.match(b.text, /temperature="0\.1"/);
 });
 
 test('a preset that is defined while an attached frame is open works there', async () => {
@@ -372,10 +430,7 @@ test('the answers of a file are answers again when it is opened, where that is w
   await until(() => fs.readFileSync(file, 'utf8') === kept, 'the saved file');
   ai.frame('(ai-chat--save-state)');
   assert.equal(b.text, kept, 'saving again changes nothing');
-  fs.writeFileSync(path.join(ai.dir.dirs.notes, 'opened.md'), kept);
-  await ai.Ed.visit('opened.md');
-  await until(() => ai.E.current.id === 'opened.md' && ai.E.current.text === kept, 'the opened file');
-  await ai.Ed.whenIdle();
+  await visit('opened.md', kept);
   await send('(goto-char 14) (insert "\\n\\nMore")');
   assert.deepEqual([turns(), sent().temperature], [[['user', 'Ask'], ['assistant', 'A reply.'], ['user', 'More']], 0.4]);
 });

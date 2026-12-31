@@ -387,24 +387,28 @@ ATTRIBUTES is an alist of symbols and strings, TEXT a string. Without :read the 
           (cons 'marked? marked?) (cons 'mark? (and marked? (eq? kind 'text)))
           (cons 'warnings warnings))))
 
-;; What a request from here takes its settings from, the strongest first, each as (SOURCE . ALIST).
-(define (ai-chat--layers given conversation)
-  (list (cons 'request (ai-chat--with-preset (or given '())))
-        (cons 'request ai-chat--next)
-        (cons 'comment (ai-chat--with-preset (assq-ref conversation 'comment)))
-        (cons 'buffer (ai-chat--layer 'buffer))
-        (cons 'topic (ai-chat--with-preset (assq-ref conversation 'topic)))
-        (cons 'global (ai-chat--layer 'global))))
+;; What a request from here takes its settings from, the strongest first, each as (SOURCE . ALIST). SENT? is as for
+;; ai-chat--with-preset.
+(define (ai-chat--layers given conversation sent?)
+  (let* ((yours (list (ai-chat--with-preset (or given '()) sent?) ai-chat--next (ai-chat--layer 'buffer)))
+         (global (ai-chat--layer 'global))
+         (read (lambda (settings . weaker) (ai-chat--no-looser (ai-chat--with-preset settings sent?) (append yours weaker (list global)))))
+         (topic (read (assq-ref conversation 'topic)))
+         (saved (read (if ai-chat--saved-preset (list (cons 'preset ai-chat--saved-preset)) '()) topic))
+         (comment (read (assq-ref conversation 'comment) saved topic)))
+    (list (cons 'request (car yours)) (cons 'request (cadr yours)) (cons 'comment comment) (cons 'buffer (caddr yours))
+          (cons 'buffer saved) (cons 'topic topic) (cons 'global global))))
 (define (ai-chat-setting-source name #!optional conversation)
   "Where a request from here has the value of the setting NAME from: request, comment, buffer, topic or global. A model comes
 from where its backend does, if that counts more. CONVERSATION is as for ai-chat-effective-settings."
   (car (find (lambda (layer) (or (assq name (cdr layer)) (and (eq? name 'model) (assq 'backend (cdr layer)))))
-             (ai-chat--layers '() (or conversation (ai-chat-conversation))))))
-(define (ai-chat-effective-settings #!optional given conversation)
+             (ai-chat--layers '() (or conversation (ai-chat-conversation)) #f))))
+(define (ai-chat-effective-settings #!optional given conversation sent?)
   "Every setting of a request from here as an alist: those of GIVEN count most, then those set for this request, by comments, for
-this buffer, by the topic, and for all buffers. CONVERSATION is what ai-chat-conversation gave, when it is known already."
+this buffer, by the topic, and for all buffers. CONVERSATION is what ai-chat-conversation gave, when it is known already. The
+procedures of a preset that a comment names run only when the request is SENT?."
   (let ((conversation (or conversation (ai-chat-conversation given))))
-    (ai-chat--merge (map cdr (ai-chat--layers given conversation)))))
+    (ai-chat--merge (map cdr (ai-chat--layers given conversation sent?)))))
 
 (define (ai-chat-asked-model settings models)
   "The provider and the model that SETTINGS ask, as a pair. MODELS, a list as ai-models gives it, says what they are where

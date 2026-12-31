@@ -90,6 +90,9 @@ stands below the last one.
 | `ai:topic` | Below a heading: what stands above that heading and beside the way to the cursor is not sent. |
 | `ai:state` | What `save-state` keeps. |
 
+A preset that a comment names runs its procedures when you send, not when the file is opened or
+drawn, and its `confirm-tools` counts only where it asks more often than your own setting.
+
 `ai:user` and `ai:topic` can set `preset`, `backend`, `model`, `system`, `temperature`,
 `max-tokens`, `effort`, `stream`, `use-tools`, `include-tool-results`, `use-context` and
 `num-messages`:

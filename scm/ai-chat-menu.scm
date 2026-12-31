@@ -37,7 +37,7 @@
 for ai-chat-effective-settings."
   (let* ((preset (assq-ref settings 'preset)) (source (ai-chat-setting-source 'preset conversation))
          (given (cond ((not preset) '())
-                      ((memq source '(request buffer global)) (car (or (ai-chat--get 'preset-undo source) '(()))))
+                      ((and (memq source '(request buffer global)) (ai-chat--get 'preset-undo source)) => car)
                       (else (map (lambda (entry) (list (car entry) (cdr entry))) (ai-chat--preset-settings (ai-chat--preset-line preset))))))
          (without (filter-map (lambda (row) (and (not (equal? (cadr row) (assq-ref settings (car row)))) (ai-chat-menu--name (car row)))) given)))
     (cond ((not preset) #f)
