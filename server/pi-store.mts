@@ -150,8 +150,9 @@ export function piStore(file: string): CredentialStore {
       if (claudePlan(id, next)) throw new PiStoreError('Edwin does not use a Claude subscription. Use an Anthropic API key');
       return store(id, was, next, owned);
     }),
-    delete: (id, options) => locked(file, options?.signal, async () => {
+    delete: (id, options) => locked(file, options?.signal, async owned => {
       const { [id]: _, ...rest } = await entries();
+      if (!owned()) throw new PiStoreError('Another program took over Pi auth.json');
       writeEntries(file, rest);
     }),
   };

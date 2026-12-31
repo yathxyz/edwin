@@ -198,6 +198,24 @@ test('a token renewed while the lock was lost is stored, unless the account chan
   }
 });
 
+test('signing out writes nothing once the lock is lost', async t => {
+  const f = fixture(t, { 'openai-codex': expired, groq: { type: 'api_key', key: 'three-key-secret' } });
+  const renewed = { 'openai-codex': { ...expired, refresh: 'their-refresh-secret' }, groq: { type: 'api_key', key: 'three-key-secret' } };
+  const read = fs.readFileSync as (...args: unknown[]) => unknown;
+  let lost = false;
+  t.mock.method(fs, 'readFileSync', (...args: unknown[]) => {
+    const text = read(...args);
+    if (!lost) { lost = true; fs.writeFileSync(f.file, JSON.stringify(renewed)); piTakes(f.file + '.lock', 50); }
+    return text;
+  });
+  await assert.rejects(piStore(f.file).delete('groq'), /Another program took over Pi auth\.json/);
+  t.mock.restoreAll();
+  assert.deepEqual(f.accounts(), renewed);
+  await sleep(100);
+  await piStore(f.file).delete('groq');
+  assert.deepEqual(Object.keys(f.accounts()), ['openai-codex']);
+});
+
 test('keys and cloud files of the environment work without a stored account; a Claude subscription never does', async t => {
   const f = fixture(t, { openai: { type: 'api_key', key: '$FIXTURE_KEY' }, deepseek: { type: 'api_key', key: '!echo x' }, anthropic: { type: 'oauth', access: 'sk-ant-oat-key-secret', refresh: 'x', expires: Date.now() + 1e7 } });
   const adc = path.join(f.dir.root, 'adc.json');
