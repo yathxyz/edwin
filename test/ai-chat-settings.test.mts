@@ -313,6 +313,22 @@ test('an answer can take the place of the selection', async () => {
   assert.equal(b.text, 'Keep this old text here', 'one step takes it back');
 });
 
+test('what an answer writes over stays when it was changed meanwhile, or when the answer cannot be written', async () => {
+  const b = await show('Keep this old text here');
+  const x = await held('(begin (goto-char 11) (set-mark 19) (ai-chat-request #f :in-place #t))');
+  ai.frame('(begin (goto-char 11) (insert "very "))');
+  x.text('A reply.').end(); await over();
+  assert.equal(b.text, 'Keep this very old text here');
+  assert.match(messages(), /The text has changed since: ask again$/);
+  assert.equal(write('(ai-chat-state)'), 'error');
+  for (const filter of ['(lambda (text) (error "This filter is broken"))', '(lambda (text) #f)']) {
+    const b = await show('Keep this old text here');
+    ai.frame(`(begin (setq-local ai-chat-response-filter-functions (list ${filter})) (goto-char 11) (set-mark 19) (ai-chat-request #f :in-place #t))`); await over();
+    assert.equal(b.text, 'Keep this old text here', filter);
+    assert.equal(write('(ai-chat-state)'), 'error');
+  }
+});
+
 test('tools are written into the buffer when that is wished, and are read again', async () => {
   await show('Look');
   ai.frame("(begin (setq-local ai-chat-tools '(lookup)) (setq-local ai-chat-include-tool-results #t))");
@@ -405,6 +421,24 @@ for (const place of ['scratch', 'file']) test(`one undo takes a whole answer bac
   assert.deepEqual(turns().map((m: string[]) => m[0]), ['user', 'assistant', 'user'], 'the answer is still an answer');
 });
 
+for (const place of ['scratch', 'file']) for (const when of ['between two pieces', 'between two rounds', 'before the end']) test(`an answer that is taken back while it comes stops, and leaves no rest of it (${place}, ${when})`, async () => {
+  const b = place === 'file' ? await open(`back-${when.length}.txt`, 'Ask') : await show('Ask');
+  ai.frame(`(begin (setq-local ai-chat-tools '(lookup)) (setq-local ai-chat-confirm-tools #t) (setq-local ai-chat-prompt-prefix "Me: ") (define finished #f) (setq-local ai-chat-post-response-functions (list (lambda (start end) (set! finished #t)))))`);
+  const x = await held('(ai-chat)');
+  x.text('One'); await until(() => b.text === 'Ask\n\nOne', 'the first piece');
+  await new Promise(resolve => setTimeout(resolve, 60));
+  x.text(' two'); await until(() => b.text === 'Ask\n\nOne two', 'the second piece');
+  await ai.Ed.whenIdle();
+  ai.frame('(evil-undo 1)'); await until(() => b.text === 'Ask', `the undo, not ${b.text}`);
+  if (when === 'between two pieces') x.text(' three');
+  else if (when === 'before the end') x.end();
+  else x.call('a', 'lookup', { name: 'Mara' }).end('tools');
+  await over(); await ai.Ed.whenIdle();
+  assert.equal(b.text, 'Ask');
+  assert.equal(write('finished'), '#f');
+  assert.equal(write('(list (ai-chat-state) ai-chat--running)'), '(ready ())');
+});
+
 test('an edited answer stays one answer, also after its edit is undone', async () => {
   const b = await show('Ask', 'markdown-mode');
   ai.frame('(setq-local ai-chat-prompt-prefix "Me: ")');
@@ -485,6 +519,34 @@ test('the places of the answers are those of the text that is saved', async () =
   await keys('ESC C-x C-s');
   await until(() => !b.modified, 'the saved file');
   assert.equal(b.text, 'Ask\nmore\n\nA reply.\n<!-- ai:state answers="11-19" -->\n');
+});
+
+test('a request that cannot be sent leaves the buffer free to ask again', async () => {
+  const file = path.join(ai.dir.dirs.notes, 'free.txt');
+  fs.writeFileSync(file, 'A plan');
+  await show('Ask');
+  const count = ai.provider.requests.length;
+  assert.throws(() => ai.frame('(begin (setq-local ai-chat-effort car) (ai-chat))'), /plain data/);
+  assert.equal(write('(list (ai-chat-state) ai-chat--running)'), '(ready ())');
+  ai.frame(`(begin (setq-local ai-chat-context (list ${q(file)})) (ai-chat))`);
+  await until(() => write('(list (ai-chat-state) ai-chat--running)') === '(error ())', 'the end of the request');
+  assert.match(messages(), /plain data/);
+  assert.equal(ai.provider.requests.length, count);
+  await send('(kill-local-variable \'ai-chat-effort)');
+  assert.equal(ai.E.current.text, 'Ask\n\nA reply.');
+});
+
+test('the procedure of a request hears nothing more when its buffer is killed', async () => {
+  const kept = await show('Kept');
+  const gone = await show('Gone');
+  const x = await held(`(ai-chat-request "Hi" :stream #t :callback (lambda (response info) (unless (equal? response "One") (insert (format #f "~a" response)))))`);
+  x.text('One'); await until(() => write('(ai-chat-state)') === 'writing', 'the first piece');
+
+  ai.L.call('kill-buffer', [gone]); ai.E.current = kept;
+  let closed = false;
+  void x.closed.then(() => { closed = true; });
+  await until(() => closed, 'the end of the request'); await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(kept.text, 'Kept');
 });
 
 test('a backend that is not there is said, and nobody else is asked', async () => {

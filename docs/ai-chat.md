@@ -30,7 +30,7 @@ no project.
 
 The cursor stays where it is. To go on, type below the answer and send again: the model
 gets its own answers as its own. One undo takes a whole answer back, unless you typed while
-it came. When something fails, the bottom line says why.
+it came. To undo it while it still comes stops it. When something fails, the bottom line says why.
 
 A rewrite changes nothing by itself: when the new text is there, `C-c a` and then `y` shows it
 below the old one, and `y` puts it in place.

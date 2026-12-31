@@ -135,9 +135,9 @@ a text, a list of texts, yours and the model's in turn, a list of messages, or `
 
 | Option | |
 | --- | --- |
-| `:callback` | Gets the answer, and what is known of the request. The answer is a text (with `:stream #t` piece by piece and then `#t`), `(tool-call . CALL)`, `(tool-result . RESULT)`, `abort`, or `#f` when it failed. It cannot wait. |
+| `:callback` | Gets the answer, and what is known of the request. The answer is a text (with `:stream #t` piece by piece and then `#t`), `(tool-call . CALL)`, `(tool-result . RESULT)`, `abort`, or `#f` when it failed. It cannot wait, and it is not called once the buffer is killed. |
 | `:buffer`, `:position` | The buffer it belongs to, and where the answer is written there. |
-| `:in-place` | `#t` writes the answer over the selection or over your turn. |
+| `:in-place` | `#t` writes the answer over the selection or over your turn, if that has not changed meanwhile. |
 
 `(ai-chat-state)` is what the model does for this buffer: `ready`, `waiting`, `writing`, `tool`,
 `asking` (a tool waits for your yes) or `error`. `(ai-chat-info)` has the provider, model, tokens, error and place of the last answer,

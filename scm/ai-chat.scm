@@ -71,7 +71,8 @@ model's in turn; a list of messages as for ai-send; or #f for what ai-chat would
 of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
  :callback  a procedure (response info), called in the buffer. RESPONSE is a text of the answer: all of it, or with :stream #t
             each piece as it comes and then #t. It is (tool-call . CALL) or (tool-result . RESULT) when the model uses a tool,
-            abort when you ended the request, and #f when it failed. INFO is as ai-chat-info gives it. The procedure cannot wait.
+            abort when you ended the request, and #f when it failed. INFO is as ai-chat-info gives it. The procedure cannot wait,
+            and it is not called once the buffer is killed.
             Without :callback the answer is written into the buffer.
  :buffer    the buffer the request belongs to, the current one when left out
  :position  where the answer is written, point when left out
@@ -102,15 +103,17 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
            (user-error "Type your next turn after the answer, or select the text to ask about"))
           (else (user-error "Type a prompt, or select the text to ask about")))))
 
-;; Where an answer is written, as an alist: at, and what it writes over; marked?, and the turn it has to mark first.
+;; Where an answer is written, as an alist: at; over, the text it takes the place of and where that is; marked?, and the turn
+;; it has to mark first.
 (define (ai-chat--place conversation prompt options)
   (when (buffer-read-only? (current-buffer)) (user-error "The answer cannot be written here: this buffer is read-only"))
   (define (markers from to) (cons (copy-marker from) (copy-marker to)))
   (let* ((selection (ai-chat--selected)) (turn (cons (assq-ref conversation 'start) (assq-ref conversation 'end)))
-         (over (and (assq-ref options 'in-place) (if prompt (and selection (ai-chat--without-line-end selection)) turn))))
+         (over (and (assq-ref options 'in-place) (if prompt (and selection (ai-chat--without-line-end selection)) turn)))
+         (old (and over (buffer-substring (car over) (cdr over)))))
     (list (cons 'at (copy-marker (cond ((assq-ref options 'position)) (over (cdr over)) ((not prompt) (assq-ref conversation 'answer))
                                        (selection (cdr selection)) (else (point)))))
-          (cons 'over (and over (markers (car over) (cdr over))))
+          (cons 'over (and over (cons old (markers (car over) (cdr over)))))
           (cons 'marked? (and (not over) (assq-ref conversation 'marked?)))
           (cons 'turn (and (not over) (not prompt) (assq-ref conversation 'mark?) (markers (car turn) (cdr turn)))))))
 
@@ -143,7 +146,8 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
            (else
             (when (eq? (field 'reason) 'length) (message "The answer is not complete: it reached the most tokens it may have"))
             (respond #t))))))
-    (if (memq (ai-chat--answer-buffer answer) (buffer-list)) (with-current-buffer (ai-chat--answer-buffer answer) (handle)) (handle)))
+    (cond ((memq (ai-chat--answer-buffer answer) (buffer-list)) (with-current-buffer (ai-chat--answer-buffer answer) (handle)))
+          ((eq? (field 'kind) 'stop) (over! (field 'reason)))))
   (let* ((turns (fold (lambda (f turns) ((if (symbol? f) (eval f) f) turns settings)) turns (setting 'prompt-transform-functions)))
          (system (ai-chat--system-parts (setting 'system) (setting 'directives)))
          (turns (append (ai-chat--prompt-messages (cdr system)) turns))
@@ -171,8 +175,6 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
                       tools event!)))
         (ai-chat--note! answer 'ticket ticket)
         (ai-chat--answer-cancel! answer (lambda () (ai-cancel ticket)))))
-    (ai-chat--note! answer 'status 'waiting)
-    (set! ai-chat--latest answer)
     (if (null? files) (go! '() '())
         (let ((waiting? #t))
           (define (stop! reason text)
@@ -182,8 +184,12 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
           (ai-chat--answer-cancel! answer (lambda () (stop! 'cancelled #f)))
           (%ai-read-files (setting 'backend) (setting 'model) files
                           (lambda (problem texts settled)
-                            (cond (problem (stop! 'error problem) (message "~a" problem))
-                                  (waiting? (with-current-buffer (ai-chat--answer-buffer answer) (go! texts settled))))))))
+                            (when waiting?
+                              (guard (e (#t (stop! 'error (error-message e)) (message "~a" (error-message e))))
+                                (when problem (user-error "~a" problem))
+                                (with-current-buffer (ai-chat--answer-buffer answer) (go! texts settled))))))))
+    (ai-chat--note! answer 'status 'waiting)
+    (set! ai-chat--latest answer)
     (set! ai-chat--running (cons answer ai-chat--running))))
 
 ;; The buffers that the tools of a request may use.
@@ -225,7 +231,12 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
   (define open? #f)                     ; in a piece: the text of a round, or the comment of a tool
   (define text "")                      ; the text of this round
   (define shown "")                     ; what the buffer has of this piece
+  (define last #f)                      ; where the text before end begins that was written last
+  (define (taken-back?) (and last (= (marker-position last) (here))))
   (define (write! from text role)
+    (unless (and (= from (here)) (string-null? text))
+      (when last (set-marker last #f))
+      (set! last (and (not (string-null? text)) (copy-marker from))))
     (replace-region from end text #t)
     (set-marker end (+ from (string-length text)))
     (when (and role (not marked?)) (put-text-property from end 'ai-role role)))
@@ -241,7 +252,9 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
            (ai-chat--call-all (setting 'pre-response-hook))
            (let ((turn (assq-ref place 'turn)) (behind (copy-marker end #t)))
              (when turn (ai-chat--mark-turn! (car turn) (cdr turn)))
-             (when over (delete-region (car over) (cdr over)))
+             (when over
+               (unless (equal? (buffer-substring (cadr over) (cddr over)) (car over)) (user-error "The text has changed since: ask again"))
+               (delete-region (cadr over) (cddr over)))
              (set-marker end behind)
              (set-marker behind #f))
            (unless over
@@ -261,12 +274,14 @@ of ai-chat-settings, as in :model \"large\" :system \"Be brief\", and
       (show! (ai-chat--write-marker kind attributes body) 'tool)
       (end!)))
   (define (write-response! response)
-    (cond ((string? response)
+    (cond ((taken-back?) (ai-chat-cancel answer)) ; by an undo, for example
+          ((string? response)
            (set! text (string-append text response))
            (unless open? (set! part (+ part 1)))
-           (begin! #f)
-           (let ((text (ai-chat-filter text settings)) (attributes (if (= part 1) '() (list (cons 'part (number->string part))))))
-             (show! (if marked? (ai-chat--write-marker 'assistant attributes text) text) 'assistant))
+           (let* ((filtered (ai-chat-filter text settings)) (attributes (if (= part 1) '() (list (cons 'part (number->string part)))))
+                  (new (if marked? (ai-chat--write-marker 'assistant attributes filtered) (string-append filtered))))
+             (begin! #f)
+             (show! new 'assistant))
            (ai-chat--call-all (setting 'post-stream-hook)))
           ((pair? response)
            (let* ((event (cdr response)) (id (cons 'id (assq-ref event 'id))) (outcome (assq-ref event 'outcome)))
