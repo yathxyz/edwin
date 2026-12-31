@@ -1271,7 +1271,7 @@ test('list bound: both registries at their 1024-record limit reach every frame a
     for (let i = 0; i < 1024; i++) Object.assign(hub.add(`s${i}`), { kind: 'pty', updatedAt: i });
     for (let i = 0; i < 1024; i++) hub.observed.set(`o${i}`, { id: `o${i}`, host: 'remote', harness: 'codex', state: 'running', lastAt: i });
     const handle = hub.handle.bind(hub);
-    hub.handle = (req, res) => req.url === '/v1/stream' ? Promise.resolve(void res.destroy()) : handle(req, res);
+    hub.handle = (req, res) => req.url === '/v1/stream' ? Promise.resolve() : handle(req, res); // never answered: a lost one would write its own heading
   });
   assert.equal((await c.call('agent-sessions')).value, ROWS);
   const { rows } = await rowsOf(c);
