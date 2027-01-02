@@ -233,6 +233,7 @@ test('frame lifecycle: focus, resize and queued redisplay before boot', async t 
 test('frame lifecycle: a second boot is rejected without replacing the live window', async t => {
   const result = await inStandalonePage(t, `
     const f = Ed.E.frame, w = f.sel;
+    f.buffer.text = 'some text';
     f.setPoint(7);
     let error = '';
     try { Ed.boot({ host: Ed.host, frame: f }); } catch (e) { error = e.message; }
@@ -481,7 +482,6 @@ test('window keys of a page stop at the next window, and a hidden page cannot re
   const result = JSON.parse(await inStandalonePage(t, `
     const { E } = Ed;
     const press = async keys => { for (const k of keys.split(' ')) Ed.feedKey(k, true, undefined, true); await Ed.whenIdle(); Ed.render(); };
-    await press('q');
     const a = E.sel, b = Ed.splitWindow(a, 'below'), d = Ed.splitWindow(b, 'below'), c = Ed.splitWindow(b, 'right');
     const names = new Map([[a, 'a'], [b, 'b'], [c, 'c'], [d, 'd']]), visits = [];
     for (const from of [a, b, c, d]) {
@@ -512,7 +512,6 @@ test('widening and narrowing a window of a page by turns leaves the divider wher
   const result = JSON.parse(await inStandalonePage(t, `
     const { E } = Ed;
     const press = async keys => { for (const k of keys.split(' ')) Ed.feedKey(k, true, undefined, true); await Ed.whenIdle(); Ed.render(); };
-    await press('q');
     const a = E.sel, b = Ed.splitWindow(a, 'right');
     Ed.splitWindow(b, 'right'); Ed.splitWindow(b, 'below');
     Ed.selectWindow(a);
