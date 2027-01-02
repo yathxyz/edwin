@@ -260,9 +260,8 @@ text buffers can be compared without another file read.
 
 ## Pickers and startup
 
-Open the command palette with **`SPC SPC`** in Evil normal or visual state (also on the
-start screen), or **`C-]`** in the Emacs map. Results are grouped by source. Type a prefix to
-show just one group:
+Open the command palette with **`SPC SPC`** in Evil normal or visual state, or **`C-]`** in the
+Emacs map. Results are grouped by source. Type a prefix to show just one group:
 
 | Prefix | Source |
 | --- | --- |
@@ -298,14 +297,9 @@ fallback. Browser frames use their saved files or the attached daemon's workspac
 With `prescient-persist-mode` on, saved picks are merged across tabs sharing browser storage
 or desktop processes sharing a state directory, so one editor cannot erase another's counts.
 
-Starting standalone Edwin without a file or piped input opens `*Edwin*`: recent files and projects,
-actions for the current project, second-brain's agenda and next tasks when available, key hints and release
-highlights. `RET` runs the action at point, `1`–`9` open numbered items, and `q` goes to `*scratch*`.
-Scratch starts empty in Markdown mode; set `initial-major-mode` and `initial-scratch-message` in
-`init.scm` to customize it. The Keys section's **Getting started** entry has the Vim quick reference
-and Scheme examples (`M-x edwin-getting-started`).
-A restored session takes precedence. Recent projects use the same per-project tab setting as
-`SPC p p`. See [start screen customization](docs/start-screen.md) to reorder, extend or disable it.
+Edwin without a file or piped input opens `*scratch*`, empty and in Markdown mode, unless a session is restored.
+[Scratch options](docs/scratch.md) change its mode and text. `M-x edwin-getting-started` has the Vim quick reference
+and Scheme examples.
 
 `edwin .` and `edwin DIR` open a Dired listing. The same works in a native window with
 `edwin -g DIR`, and in a daemon client with `edwinclient DIR` or `edwinclient -c DIR`.

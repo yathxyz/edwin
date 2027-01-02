@@ -14,7 +14,7 @@ The E0 gate of the edwind spec (§17) passes: `edwin-scheme`, `edwin-headless` w
   `loadEdwin`; then `Ed.boot({host})`. Boot loads the shipped configuration and then the user's
   `~/.config/edwin/init.scm` when the host has one. The initial `*scratch*` is empty and uses Markdown
   by default; `markdown.scm` is evaluated when needed and `(require 'markdown)` does not load it again.
-  See [scratch options](start-screen.md) to choose a different mode or initial text.
+  See [scratch options](scratch.md) to choose a different mode or initial text.
 - **Frames (R9.2, headless part).** Page elements are parts of a frame made by `Ed.makeFrame(root, parts)` and read
   with `frame.el(name)`. `selected-frame` is `#f` with no page. Per-frame window trees and minibuffers come with E3.
 - **Language (R4.3–R4.10, R4.31–R4.34).** BigInt exact integers, R7RS ports and buffer ports

@@ -3,13 +3,11 @@
    saved by `put`, which sends only the fields that changed, on top of what was read. Files and addresses open as
    read-only records. The agenda is computed here from the open documents tagged issue. */
 interface BrainPickerRow { id: string; kind: string; title: string; annotation: string }
-interface BrainStartTask { id: string; title: string }
 declare var EdBrainPicker: {
   search(query?: string): Promise<readonly BrainPickerRow[]>;
   preview(id: string): Promise<string>;
   open(id: string): Promise<EdBuffer | false>;
   prepareOpen(id: string, active: () => boolean): Promise<(() => EdBuffer) | false>;
-  startAgenda(): Promise<{ today: BrainStartTask[]; next: BrainStartTask[] } | null>;
 };
 
 type BrainFields = Record<string, unknown>;
@@ -104,14 +102,14 @@ function said(x: unknown, via: BrainVia, write: boolean): BrainReply {
   const refused = code >= 400 && code < 500;
   return { via, error: { kind: code === 409 ? 'conflict' : refused ? 'refused' : 'unavailable', report, unknown: write && !refused, more: isObj(answer) ? answer.more : undefined } };
 }
-interface AskOptions { onCancel?: BrainCancel; maxMs?: number; via?: BrainVia }
+interface AskOptions { onCancel?: BrainCancel; via?: BrainVia }
 async function askProgram(method: string, path: string, body: unknown, o: AskOptions): Promise<BrainReply> {
-  const write = method !== 'GET', via = 'program', { onCancel, maxMs } = o;
+  const write = method !== 'GET', via = 'program', { onCancel } = o;
   const lost = (report: string): BrainReply => ({ via, error: { kind: 'unavailable', report, unknown: write } });
   let result: SchemeValue[];
   try {
     result = L.S.vec(await L.call('%brain-request', [method, path, write ? JSON.stringify(body) : false,
-      onCancel ? ([fn]: SchemeValue[]) => { onCancel(() => { L.apply(fn); }); return false; } : false, maxMs ?? false]));
+      onCancel ? ([fn]: SchemeValue[]) => { onCancel(() => { L.apply(fn); }); return false; } : false]));
   } catch (e) { return lost(L.S.liveErrorMessage(e)); }
   const problem = L.call('%brain-diagnostic', result.slice(0, 5));
   if (typeof problem === 'string') {
@@ -1309,20 +1307,6 @@ globalThis.EdBrainPicker = {
   async prepareOpen(id, active) {
     const n = await node(id), display = active() && await prepareNode(n);
     return active() && display;
-  },
-  async startAgenda() {
-    if (!useProgram()) return null;
-    const from = L.S.str(L.call('journal-day-string'));
-    // The start asks the program alone, and says nothing of what goes wrong.
-    const read = await openTasks({ maxMs: 1000, via: 'program' }).catch(() => null);
-    if (!read) return null;
-    const today: BrainStartTask[] = [], next: BrainStartTask[] = [], seen = new Set<string>();
-    for (const { task, section } of weekRows(read.tasks, from, 1)) {
-      if (section === 'overdue' || seen.has(task.id)) continue;
-      seen.add(task.id);
-      (section === 'next' ? next : today).push({ id: task.id, title: oneLine(task.title) || task.ref });
-    }
-    return { today, next };
   },
 };
 globalThis.Brain = {

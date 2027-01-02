@@ -699,11 +699,11 @@ async function start() {
   // The image owner logged this before the frame had its own echo area.
   else if (bootMessage && !view.echo) view.echo = bootMessage;
   const noFiles = !opts.files.length && !opts.stdin;
-  const restored = await Ed.layouts.start(attached?.socket, noFiles);
+  await Ed.layouts.start(attached?.socket, noFiles);
   if (opts.diff) {
     try { await EdSideDiff.openFiles(opts.files[0], opts.files[1], opts.readOnly); }
     catch (e) { finish(1, `${NAME}: ${Ed.errorText(e)}`); return; }
-  } else if (!restored && !edwind && noFiles) EdStartScreen.show();
+  }
   Ed.finishStartup();
   Ed.render();
   const recovery = globalThis.EdNativeRecovery;

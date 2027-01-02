@@ -38,7 +38,6 @@ pub const JS: &[(&str, &str)] = &[
     ("brain", include_str!("../../src/brain.js")),
     ("brain-status", include_str!("../../src/brain-status.js")),
     ("palette", include_str!("../../src/palette.js")),
-    ("start-screen", include_str!("../../src/start-screen.js")),
     ("agent-sessions", include_str!("../../src/agent-sessions.js")),
     (
         "agent-transcript",
@@ -193,7 +192,6 @@ pub const SCM: &[(&str, &str)] = &[
     ("babel.scm", include_str!("../../scm/babel.scm")),
     ("brain.scm", include_str!("../../scm/brain.scm")),
     ("calc.scm", include_str!("../../scm/calc.scm")),
-    ("changes.md", include_str!("../../docs/changes.md")),
     ("debug.scm", include_str!("../../scm/debug.scm")),
     ("dired-view.scm", include_str!("../../scm/dired-view.scm")),
     ("dired.scm", include_str!("../../scm/dired.scm")),

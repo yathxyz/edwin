@@ -1747,7 +1747,7 @@ interface EdHooks {
   servedRoot?: string;
   /* the files offered by find-file, and the file visits (stack.ts) */
   recentFiles?: (() => string[]) | null;
-  recentVisits?: ((verify?: boolean) => string[]) | null;
+  recentVisits?: (() => string[]) | null;
   /* the projects FILES belong to, in their order, at most MAX */
   recentProjects?: ((files: readonly string[], max: number) => string[]) | null;
   visited?: ((b: EdBuffer, name: string, fresh: boolean, displayed?: boolean) => void) | null;
@@ -3964,7 +3964,6 @@ declare var ropeSource: string;
 declare var EdHost: EdHost;
 /* editor-core.ts */
 declare var Ed: EdApi;
-declare var EdStartScreen: { show(): EdBuffer | false };
 /* evil-core.ts, evil-ex.ts */
 declare var EvilCore: EvilCoreApi;
 declare var EvilEx: EvilExApi;

@@ -69,7 +69,7 @@ class Terminal:
             argv = [*self.client, "-t", str(self.root / "notes" / "welcome.txt")]
             ready = "Notmuch attached terminal fixture."
         else:
-            argv, ready = [str(edwin), "-nw"], "*Edwin*"
+            argv, ready = [str(edwin), "-nw"], "*scratch*"
         self.tmux("new-session", "-d", "-s", "edwin", "-x", "180", "-y", "38", "--", *argv)
         self.expect("Frame ready", ready, log=False)
         self.mx("notmuch")

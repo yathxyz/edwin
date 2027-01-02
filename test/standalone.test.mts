@@ -3,17 +3,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { inStandalonePage } from './standalone.mts';
 
-test('the standalone start screen opens an empty Markdown scratch with working faces and fold keys', async t => {
+test('the standalone page opens an empty Markdown scratch with working faces and fold keys', async t => {
   const result = await inStandalonePage(t, `
-    if (Ed.E.current.name !== '*Edwin*') throw Error('Expected the start screen: ' + Ed.E.current.name);
-    const root = doc.querySelector('#windows'), start = root.innerText, keys = Ed.E.current.text;
-    const markdownBeforeScratch = win.L.evalText("(featurep 'markdown)");
+    const root = doc.querySelector('#windows');
     function send(key) {
       const ev = new win.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
       if (doc.activeElement.dispatchEvent(ev)) throw Error('Key not handled: ' + key);
     }
-    send('q');
-    await Ed.whenIdle();
     const b = Ed.E.current, scratch = [b.name, b.mode, b.text, b.modified];
     for (const key of ['i', ...'# Scratch heading', 'Enter', ...'Scratch body', 'Escape', 'g', 'g']) send(key);
     await Ed.whenIdle();
@@ -28,13 +24,9 @@ test('the standalone start screen opens an empty Markdown scratch with working f
     send('Tab');
     await Ed.whenIdle();
     Ed.render();
-    return JSON.stringify({ start, keys, markdownBeforeScratch, scratch, text: b.text, headingFace, body: [before, folded, bodyVisible()] });
+    return JSON.stringify({ scratch, text: b.text, headingFace, body: [before, folded, bodyVisible()] });
   `);
-  const { start, keys, markdownBeforeScratch, scratch, text, headingFace, body } = JSON.parse(result);
-  assert.match(start, /Edwin \d+\.\d+\.\d+/);
-  assert.match(start, /second-brain agenda unavailable\./);
-  assert.match(keys, /Command palette — SPC SPC/);
-  assert.equal(markdownBeforeScratch, false);
+  const { scratch, text, headingFace, body } = JSON.parse(result);
   assert.deepEqual(scratch, ['*scratch*', 'markdown-mode', '', false]);
   assert.equal(text, '# Scratch heading\nScratch body');
   assert.equal(headingFace, true);
@@ -55,8 +47,7 @@ test('the standalone page honors saved Scheme scratch settings before showing th
     const b = Ed.E.current, evaluate = Ed.lookupKey(Ed.kbd('C-j'), b);
     return JSON.stringify([b.name, b.mode, b.text, b.modified, evaluate === win.L.intern('eval-print-last-sexp')]);
   `, false, {
-    'lmacs:file:init.scm': `(set! edwin-start-screen #f)
-(set! initial-major-mode 'scheme-interaction-mode)
+    'lmacs:file:init.scm': `(set! initial-major-mode 'scheme-interaction-mode)
 (set! initial-scratch-message "(+ 1 2 3)\\n")`,
   });
   assert.deepEqual(JSON.parse(result), ['*scratch*', 'scheme-interaction-mode', '(+ 1 2 3)\n', false, true]);
@@ -81,7 +72,7 @@ test('a header line stands above the text of a page and takes its height from it
     win.L.evalText('(set! header-line-format #f)');
     Ed.render();
     return JSON.stringify({ plain, head, changed, gone: [w.el.firstElementChild === w.view, Ed.windowRows(w) === rows] });
-  `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
+  `);
   assert.deepEqual(JSON.parse(result), { plain: [true, 0], head: ['one <b>', true, true, true, true], changed: 'two', gone: [true, true] });
 });
 
@@ -99,27 +90,8 @@ test('a browser keydown interrupts an ordinary Scheme command on the frame', asy
     key({ key: 'g', code: 'KeyG', ctrlKey: true });
     await Ed.whenIdle();
     return JSON.stringify([Ed.E.echo, win.L.get('cleaned')]);
-  `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
+  `);
   assert.deepEqual(JSON.parse(result), ['Scheme command interrupted', 1]);
-});
-
-test('the standalone start screen uses Emacs keys and opens the file picker without a leader', async t => {
-  const result = await inStandalonePage(t, `
-    const start = Ed.E.current.text;
-    for (const key of ['x', 'f']) {
-      doc.activeElement.dispatchEvent(new win.KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true }));
-    }
-    await Ed.whenIdle();
-    return JSON.stringify([start, Ed.E.mini?.prompt]);
-  `, false, {
-    'lmacs:file:init.scm': '(set! evil-emacs-state-modes (list (quote edwin-start-screen-mode)))',
-  });
-  const [start, prompt] = JSON.parse(result);
-  assert.match(start, /Find file — C-x C-f/);
-  assert.match(start, /Project search — C-x p g/);
-  assert.match(start, /Command palette — C-\]/);
-  assert.doesNotMatch(start, /SPC SPC/);
-  assert.match(prompt, /Find file/);
 });
 
 test('the browser project picker streams saved files to the rendered minibuffer', async t => {
@@ -205,12 +177,12 @@ test('a fresh browser session restores its first live tab without opening the mi
   });
   const result = await inStandalonePage(t, `
     return JSON.stringify([Ed.E.current.name, Ed.E.frame.tabs.length, !!Ed.getBuffer('saved.txt'),
-      !!Ed.getBuffer('*Edwin*'), !!Ed.E.mini, Ed.getBuffer('*Messages*').text.includes('saved.txt')]);
+      !!Ed.getBuffer('*gone*'), !!Ed.E.mini, Ed.getBuffer('*Messages*').text.includes('saved.txt')]);
   `, false, {
     'lmacs:file:init.scm': '(set! layout-restore-last-session #t)',
     'lmacs:file:saved.txt': 'exists, but has not been visited',
     'edwin:layout:session-local': JSON.stringify({ version: 2, selected: 2, tabs: [
-      tab('buffer', '*Edwin*'), tab('buffer', '*scratch*'), tab('file', 'saved.txt'),
+      tab('buffer', '*gone*'), tab('buffer', '*scratch*'), tab('file', 'saved.txt'),
     ] }),
   });
   assert.deepEqual(JSON.parse(result), ['*scratch*', 1, false, false, false, true]);
@@ -297,11 +269,11 @@ test('the page tab bar sits above the panes and accepts click and middle click',
     const above = bar.getBoundingClientRect().bottom <= f.el('windows').getBoundingClientRect().top;
     const labels = [...tabs].map(tab => tab.textContent);
     tabs[0].click();
-    const selectedFirst = f.sel === first && Ed.E.current.name === '*Edwin*';
+    const selectedFirst = f.sel === first && Ed.E.current.name === '*scratch*';
     bar.querySelectorAll('[role=tab]')[1].dispatchEvent(new win.MouseEvent('auxclick', { bubbles: true, button: 1, cancelable: true }));
     return JSON.stringify([hiddenWithOne, above, labels, selectedFirst, bar.hidden, b.modified]);
   `);
-  assert.deepEqual(JSON.parse(result), [true, true, ['1: *Edwin*', '2*: web-tab'], true, true, true]);
+  assert.deepEqual(JSON.parse(result), [true, true, ['1: *scratch*', '2*: web-tab'], true, true, true]);
 });
 
 test('detached tabs drop loaded previews and rebuild only attachments that still exist', async t => {
@@ -372,7 +344,7 @@ test('multiple cursors show separately, select occurrences, and toggle on Alt+cl
     toggle(); const added = count();
     toggle(); const removed = count();
     return JSON.stringify([first, added, removed, b.pt === pt]);
-  `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
+  `);
   assert.deepEqual(JSON.parse(result), [[1, 1, true, true, true], 2, 1, true]);
 });
 
@@ -395,7 +367,7 @@ test('a secondary cursor reveals the source of a replacement image preview', asy
     const revealed = renderLink();
     win.L.call('remove-cursor', [9]);
     return JSON.stringify([replaced, revealed, renderLink()]);
-  `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
+  `);
   assert.deepEqual(JSON.parse(result), [[true, false, false], [true, true, true], [true, false, false]]);
 });
 
@@ -422,7 +394,7 @@ test('the standalone Vim search paints and clears its preview in the actual wind
     await Ed.whenIdle();
     Ed.render();
     return JSON.stringify([preview, cancelled, b.pt, !!doc.querySelector('#windows .ln .lz')]);
-  `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
+  `);
   assert.deepEqual(JSON.parse(result), [['target'], [[], 0], 4, true]);
 });
 
@@ -474,7 +446,6 @@ test('window keys move, resize, exchange and equalize the windows of a page', as
     const { E } = Ed;
     const press = async keys => { for (const k of keys.split(' ')) Ed.feedKey(k, true, undefined, true); await Ed.whenIdle(); Ed.render(); };
     const box = w => { const r = w.el.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; };
-    await press('q'); // On the start screen a digit opens an item; elsewhere it is a count.
     const a = E.sel, c = Ed.splitWindow(a, 'below'), b = Ed.splitWindow(a, 'right');
     const visits = [];
     for (const k of ['C-l', 'C-j', 'C-k', 'C-l', 'C-h']) { await press(k); visits.push([a, b, c].indexOf(E.sel)); }

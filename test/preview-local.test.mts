@@ -137,7 +137,6 @@ for (const root of [false, '/work/configured'] as const) {
     const inventory = Promise.withResolvers<void>();
     const started = Promise.withResolvers<Publish>();
     const origin = Ed.getBufferCreate('project picker origin');
-    if (!root) origin.mode = 'edwin-start-screen-mode';
     Ed.setWindowBuffer(origin);
     L.evalText('(evil-normal-state)');
     L.set('project-root', root);
