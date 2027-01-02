@@ -1,5 +1,11 @@
 # Edwin release highlights
 
+## 0.41.0
+
+- The start screen is gone: Edwin without a file opens an empty `*scratch*`. `edwin-start-screen` and
+  `edwin-start-screen-sections` no longer exist; take them out of `init.scm`. `SPC p p` lists the recent projects,
+  `SPC SPC` also finds recent files, and `M-x second-brain-status` shows what second-brain has.
+
 ## 0.40.1
 
 - Workbench can set an anchor on a page again, by its button or by a pen stroke. 0.40.0 refused it.

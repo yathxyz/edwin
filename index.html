@@ -281,11 +281,8 @@ const scmLoaded = (async () => {
     'scheme-repl', 'scheme-source',
     'saved-layouts', 'cursor-commands', 'evil-edit', 'kill-ring'
   ];
-  const [texts, changes] = await Promise.all([
-    Promise.all(SCM.map(async name => { const r = await fetch(`scm/${name}.scm`); if (!r.ok) throw new Error(`scm/${name}.scm: HTTP ${r.status}`); return r.text(); })),
-    fetch('docs/changes.md').then(r => r.ok ? r.text() : '').catch(() => ''),
-  ]);
-  return { ...Object.fromEntries(SCM.map((name, i) => [name + '.scm', texts[i]])), 'changes.md': changes };
+  const texts = await Promise.all(SCM.map(async name => { const r = await fetch(`scm/${name}.scm`); if (!r.ok) throw new Error(`scm/${name}.scm: HTTP ${r.status}`); return r.text(); }));
+  return Object.fromEntries(SCM.map((name, i) => [name + '.scm', texts[i]]));
 })();
 </script>
 <script src="src/host-browser.js"></script>
@@ -331,7 +328,6 @@ const scmLoaded = (async () => {
 <script src="src/browser-recovery.js"></script>
 <script src="src/brain.js"></script>
 <script src="src/palette.js"></script>
-<script src="src/start-screen.js"></script>
 <script src="src/agent-sessions.js"></script>
 <script src="src/agent-transcript.js"></script>
 <script src="src/agent-prompts.js"></script>
@@ -376,8 +372,7 @@ scmLoaded.then(async sources => {
   document.querySelector('[data-cmd="open-device-file"]').hidden = !EdHost.asyncFiles.supportsPicker('file');
   document.querySelector('[data-cmd="open-device-folder"]').hidden = !EdHost.asyncFiles.supportsPicker('directory');
   Ed.boot({ host: EdHost, deferScratchMode: true, frame: Ed.makeFrame(document.getElementById('frame'), { input: document.getElementById('input') }) });
-  Ed.layouts.start().then(restored => {
-    if (!restored) EdStartScreen.show();
+  Ed.layouts.start().then(() => {
     Ed.finishStartup();
     void EdBrowserRecovery.offer(true);
   });

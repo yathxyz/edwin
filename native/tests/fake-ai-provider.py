@@ -284,8 +284,7 @@ def main():
         }), encoding="utf-8")
         with (config / "init.scm").open("x", encoding="utf-8") as init:
             init.write(
-                f'''(set! edwin-start-screen #f)
-(set! corfu-auto #f)
+                f'''(set! corfu-auto #f)
 (set! ai-chat-backend "openai")
 (define-command (fixture-state) (message "state ~a" (ai-chat-state)))
 (set! ai-inline-controller

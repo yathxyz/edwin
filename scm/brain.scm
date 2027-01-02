@@ -52,7 +52,7 @@
 (define-key second-brain-capture-mode-map "C-c C-d" 'second-brain-capture-due)
 (define-key second-brain-capture-mode-map "C-c C-q" 'second-brain-capture-tags)
 
-(define (%brain-request method path body cancel #!optional max-ms)
+(define (%brain-request method path body cancel)
   "Ask second-brain for METHOD PATH with BODY (#f for none). CANCEL receives the cancellation procedure."
   (let ((prefix (cond ((not brain-program) '("second-brain"))
                       ((string? brain-program) (list brain-program))
@@ -62,9 +62,8 @@
       (user-error "Set brain-program to an executable name or a list of an executable and arguments"))
     (unless (and (real? brain-timeout) (> brain-timeout 0) (<= brain-timeout 3600))
       (user-error "Set brain-timeout to a positive number of seconds (at most 3600)"))
-    (let ((ms (* 1000 brain-timeout)))
-      (%brain-spawn (car prefix) (append (cdr prefix) (list "request" method path)) body
-                    (if (number? max-ms) (min ms max-ms) ms) cancel))))
+    (%brain-spawn (car prefix) (append (cdr prefix) (list "request" method path)) body
+                  (* 1000 brain-timeout) cancel)))
 
 (define (%brain-diagnostic status code stdout stderr detail)
   "Why the program gave no answer, or #f when it gave one."

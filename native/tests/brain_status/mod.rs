@@ -182,15 +182,11 @@ fn brain_path(dir: &Path) -> std::ffi::OsString {
 }
 
 #[test]
-fn palette_and_start_screen_share_brain_with_the_dashboard() {
+fn palette_shares_brain_with_the_dashboard() {
     let dir = setup("brain-surfaces");
-    fs::write(dir.join("seed-today"), "").unwrap();
     let path = brain_path(&dir);
     let mut t = Pty::spawn(&dir, &["-nw"], &[("PATH", path.to_str().unwrap())]);
     t.ready().resize(118, 32);
-    t.wait_for(0, b"Today's second-brain agenda");
-    t.wait_for(0, b"A task for today");
-
     action(&mut t, "  n:Recent note", b"Original note body");
     action(&mut t, "\x07", b"Quit");
     action(&mut t, "  t:Alpha", b"Original task body");

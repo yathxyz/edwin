@@ -1210,7 +1210,7 @@ fn session_restore_bounds_state_and_never_opens_unvisited_files() {
     std::fs::create_dir_all(d.join("config/edwin")).unwrap();
     std::fs::write(
         d.join("config/edwin/init.scm"),
-        "(set! edwin-start-screen #f)\n(set! layout-restore-last-session #t)\n",
+        "(set! layout-restore-last-session #t)\n",
     )
     .unwrap();
     let layouts = d.join("state/edwin/layouts");
@@ -3262,8 +3262,7 @@ fn native_init_sets_scheme_scratch_mode_and_contents() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(
         config.join("init.scm"),
-        r#"(set! edwin-start-screen #f)
-(set! initial-major-mode 'scheme-interaction-mode)
+        r#"(set! initial-major-mode 'scheme-interaction-mode)
 (set! initial-scratch-message "(+ 20 22)")
 "#,
     )
@@ -3433,8 +3432,7 @@ fn restored_commands_are_available_during_user_init() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(
         config.join("init.scm"),
-        r#"(set! edwin-start-screen #f)
-(set! initial-major-mode 'fundamental-mode)
+        r#"(set! initial-major-mode 'fundamental-mode)
 (if (and (command? 'undo-tree-visualize) (command? 'tab-new) (command? 'layout-save))
     (set! initial-scratch-message "History, tabs and layouts ready during init"))
 "#,
@@ -3616,7 +3614,7 @@ fn brain_fixture(name: &str, init: &str) -> PathBuf {
     std::fs::create_dir_all(d.join("config/edwin")).unwrap();
     std::fs::write(
         d.join("config/edwin/init.scm"),
-        format!("(set! edwin-start-screen #f)\n{init}"),
+        init,
     )
     .unwrap();
     let bin = d.join("fixture brain");

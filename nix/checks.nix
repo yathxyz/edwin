@@ -19,7 +19,6 @@ let
     ../modules/notmuch/1.0.0/notmuch.scm
     ../modules/notmuch/1.0.0/LICENSE
     ../tsconfig.json
-    ../docs/changes.md
     ../docs/ai-chat.md
     ../docs/ai-requests.md
     ../docs/ai-backends.md
@@ -155,7 +154,7 @@ lib.mapAttrs (name: check:
     "scheme-waiting.test.mts"
     "kept-value.test.mts"
     "preview-local.test.mts"
-    "start-screen.test.mts"
+    "recent-projects.test.mts"
   ];
   edwin-history = suite "history" [
     "undo-tree.test.mts"

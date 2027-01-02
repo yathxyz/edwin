@@ -266,7 +266,6 @@ rustPlatform.buildRustPackage {
       ../native
       ../modules/index.json
       ../modules/example
-      ../docs/changes.md
       ../docs/ai-chat.md
     ]) (
       lib.fileset.unions [

@@ -359,14 +359,12 @@ function displayPath(s: string) {
 }
 
 /* Only saved visits, in MRU order. On a filesystem host do not enumerate the working tree for these. */
-H.recentVisits = (verify = true) => {
-  const fs = fsys(), names = new Set<string>();
+H.recentVisits = () => {
+  const names = new Set<string>();
   const max = limitOf(L.get('recentf-max-saved-items'), 300);
   for (let i = 0; i < recent.length && i < max; i++) {
     const f = recent[i];
-    if (H.remoteFiles?.isPath(f)) { names.add(f); continue; }
-    const n = label(f);
-    if (!names.has(n) && (!verify || (fs?.exists?.(f) ?? (host.asyncFiles || Ed.sync?.started || Ed.Store.get(n) !== null)))) names.add(n);
+    names.add(H.remoteFiles?.isPath(f) ? f : label(f));
   }
   return [...names];
 };
@@ -400,7 +398,7 @@ D('%known-projects', '', 'The projects of the recent files on this machine but t
   const file = b.directory && !b.directory.served ? b.directory.dir.replace(/\/*$/, '/-') : b.shared ? null : b.file;
   const [current] = typeof root === 'string' && root ? [root] : H.recentProjects!([fs.label(file ?? fs.cwd + '/-')], 1);
   const name = (dir: string) => H.remoteFiles?.isPath(dir) ? dir : fs.resolve(dir).replace(/\/*$/, '/');
-  return H.recentProjects!(H.recentVisits!(false), Infinity).filter(dir => !current || name(dir) !== name(current));
+  return H.recentProjects!(H.recentVisits!(), Infinity).filter(dir => !current || name(dir) !== name(current));
 });
 /* Saved files, the most recently visited first and the rest by name. */
 H.recentFiles = () => {
@@ -414,7 +412,7 @@ H.recentFiles = () => {
   for (const f of all) if (left.has(f)) out.push(f);
   return out;
 };
-D('recentf-list', '', 'The recently visited files, most recent first.', () => listOf(H.recentVisits!(false)));
+D('recentf-list', '', 'The recently visited files, most recent first.', () => listOf(H.recentVisits!()));
 /* After a command that leaves point in a file buffer elsewhere than remembered, outside the minibuffer, Scheme's
    save-place-to-alist decides whether to remember it. */
 {

@@ -31,10 +31,6 @@ else {
   task(5, 'Earlier done task', 'done', { resolved: '2026-11-02T08:00:00Z' });
   task(6, 'Latest done task', 'done', { resolved: '2026-11-03T20:00:00Z' });
   add(7, { title: 'Recent note', tags: ['note'], text: 'Original note body' });
-  if (existsSync('seed-today')) {
-    const now = new Date(), two = n => String(n).padStart(2, '0');
-    task(10, 'A task for today', 'todo', { due: `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}` });
-  }
 }
 if (existsSync('hides-nothing')) fake.key.sees = [];
 const once = name => edwin && kind === 'write' && existsSync(name) && (rmSync(name), true);

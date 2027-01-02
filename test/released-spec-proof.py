@@ -372,11 +372,11 @@ def check_brain(binary, root, env, init):
 
 def idle_info(binary):
     startup, rss, pss, threads = [], [], [], []
-    start_text = b"second-brain agenda unavailable."
+    start_text = b"*scratch*"
     for sample in range(1, IDLE_RUNS + 1):
         try:
             with fresh_home() as (root, env, _), terminal(binary, root, env) as tty:
-                # Ignore setup frames; time the first completed frame showing the start screen.
+                # Ignore setup frames; time the first completed frame showing scratch.
                 _, shown = tty.wait(re.escape(start_text))
                 tty.wait(DRAWN, shown)
                 startup.append((time.monotonic() - tty.exec_started) * 1000)
@@ -401,7 +401,7 @@ def idle_info(binary):
 
     pss_stats = f"{stats(pss, 'MiB')} ({len(pss)}/{IDLE_RUNS} readable)" if pss else "unavailable"
     return (f"{IDLE_RUNS} runs, {IDLE_SECONDS}s idle; median (min–max): "
-            f"exec to first full start screen {stats(startup, 'ms')}, VmRSS {stats(rss, 'MiB')}, "
+            f"exec to first full frame {stats(startup, 'ms')}, VmRSS {stats(rss, 'MiB')}, "
             f"Pss {pss_stats}, threads {stats(threads, 'threads')}; "
             f"screen: {start_text.decode()!r}; earlier daemon baseline: 347 MiB idle")
 
